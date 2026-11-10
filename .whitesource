@@ -1,6 +1,7 @@
 {
   "settingsInheritedFrom": "lakehouse/whitesource-config@master",
   "scanSettings": {
+    "configMode": "LOCAL",
     "configExcludes": [
       "kubernetes/operator/**"
     ]
