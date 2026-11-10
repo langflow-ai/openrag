@@ -1,7 +1,7 @@
 {
   "settingsInheritedFrom": "lakehouse/whitesource-config@master",
   "scanSettings": {
-    "excludes": [
+    "configExcludes": [
       "kubernetes/operator/**"
     ]
   }
