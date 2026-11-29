@@ -23,8 +23,10 @@ interface FailedDocumentsDialogProps {
 }
 
 /**
- * Lists documents that failed bucket ingestion with their last error, and lets
- * the user clear a failure ("Retry") so the next sync attempts the file again.
+ * Lists documents that failed bucket ingestion with their last error. "Retry"
+ * clears a failure and resets its attempt allowance; it does not start an
+ * ingestion. A document that failed before it was indexed is not part of
+ * Knowledge Sync, so the user has to ingest its bucket again from Add Knowledge.
  * A file that changes at the source is retried automatically.
  */
 export function FailedDocumentsDialog({
@@ -46,8 +48,8 @@ export function FailedDocumentsDialog({
       const result = await clearMutation.mutateAsync(request);
       toast.success(
         result.cleared === 1
-          ? "Cleared 1 failed document. Run a sync to retry it."
-          : `Cleared ${result.cleared} failed documents. Run a sync to retry them.`,
+          ? "Cleared 1 failed document. It has not been ingested yet: ingest its bucket again from Add Knowledge to retry it."
+          : `Cleared ${result.cleared} failed documents. They have not been ingested yet: ingest their buckets again from Add Knowledge to retry them.`,
       );
     } catch (err) {
       toast.error(
@@ -65,7 +67,9 @@ export function FailedDocumentsDialog({
             Documents that could not be ingested.
             {maxAttempts
               ? ` After ${maxAttempts} failed attempts a document is skipped on later syncs until it changes at the source or you retry it.`
-              : ""}
+              : ""}{" "}
+            Retry resets a document's attempts but does not start ingestion. To
+            try it again, ingest its bucket from Add Knowledge.
           </DialogDescription>
         </DialogHeader>
 

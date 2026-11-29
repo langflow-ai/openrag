@@ -25,7 +25,7 @@ async function clearFailedIngestions({
   return response.data;
 }
 
-/** "Retry" / "Clear failure state": forget failures so the next sync tries them again. */
+/** "Retry" / "Clear failure state": forget failures and reset their attempt allowance. This does not start an ingestion. */
 export const useClearFailedIngestions = () => {
   const queryClient = useQueryClient();
 

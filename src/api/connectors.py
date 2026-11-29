@@ -3126,7 +3126,12 @@ async def clear_failed_ingestions(
     user: User = Depends(require_permission("connectors:use")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Forget failed documents so the next sync tries them again ("Retry")."""
+    """Forget failed documents and reset their retry allowance ("Retry").
+
+    This does not start an ingestion. A document that failed before it was
+    indexed is not covered by Knowledge Sync, so it is attempted again by the
+    next full ingest of its bucket.
+    """
     from db.repositories import FailedIngestionRepo
 
     if body.file_id and not body.connector_type:

@@ -92,6 +92,16 @@ describe("FailedDocumentsDialog", () => {
     ).toBeInTheDocument();
   });
 
+  it("says Retry does not start ingestion and where to retry from", async () => {
+    renderDialog([makeFailure()]);
+
+    expect(
+      await screen.findByText(
+        /Retry resets a document's attempts but does not start ingestion\. To try it again, ingest its bucket from Add Knowledge\./,
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("falls back to the file id when the filename is unknown", async () => {
     renderDialog([makeFailure({ filename: null, last_error: null })]);
 
@@ -145,7 +155,7 @@ describe("FailedDocumentsDialog", () => {
 
     await waitFor(() =>
       expect(toastMocks.success).toHaveBeenCalledWith(
-        "Cleared 1 failed document. Run a sync to retry it.",
+        "Cleared 1 failed document. It has not been ingested yet: ingest its bucket again from Add Knowledge to retry it.",
       ),
     );
     expect(body).toEqual({
@@ -179,7 +189,7 @@ describe("FailedDocumentsDialog", () => {
 
     await waitFor(() =>
       expect(toastMocks.success).toHaveBeenCalledWith(
-        "Cleared 2 failed documents. Run a sync to retry them.",
+        "Cleared 2 failed documents. They have not been ingested yet: ingest their buckets again from Add Knowledge to retry them.",
       ),
     );
     expect(body).toEqual({});

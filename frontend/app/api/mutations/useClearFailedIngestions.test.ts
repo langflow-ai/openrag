@@ -1,6 +1,6 @@
 /**
  * Tests for useClearFailedIngestions: the "Retry" / "Retry all" mutation that
- * forgets failures so the next sync attempts the files again.
+ * forgets failures and resets their attempt allowance (it starts no ingestion).
  */
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
