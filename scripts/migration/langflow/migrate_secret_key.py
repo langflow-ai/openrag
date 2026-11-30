@@ -22,13 +22,14 @@ Usage:
 import argparse
 import base64
 import binascii
+import hashlib
 import json
 import os
 import platform
 import random
 import secrets
 import sys
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
@@ -37,7 +38,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from platformdirs import user_cache_dir
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect, make_url, text
 
 MINIMUM_KEY_LENGTH = 32
 SENSITIVE_AUTH_FIELDS = ["oauth_client_secret", "api_key"]
@@ -328,7 +329,12 @@ def get_default_database_url(config_dir: Path) -> str | None:
     return None
 
 
-DATABASE_URL_DISPLAY_LENGTH = 50
+def key_fingerprint(key: str) -> str:
+    """First 12 hex characters of SHA-256: identifies a key without revealing it."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+
+PENDING_KEY_FILE = "secret_key.pending"
 
 
 def migrate(
@@ -361,13 +367,16 @@ def migrate(
         print("  Use --old-key to provide it explicitly")
         sys.exit(1)
 
-    # Determine new key
+    # Determine new key. Keys are never printed: only fingerprints.
     if not new_key:
         new_key = secrets.token_urlsafe(32)
-        print(f"Generated new secret key: {new_key}")
+        print(f"Generated new secret key (fingerprint {key_fingerprint(new_key)})")
+        if not dry_run:
+            # Keep the generated key recoverable if the run fails after the database commit.
+            write_secret_key_to_file(config_dir, new_key, PENDING_KEY_FILE)
+            print(f"  Saved to {config_dir / PENDING_KEY_FILE} until the migration completes")
     else:
-        print(f"Using provided new key: {new_key}")
-    print("  (Save this key - you'll need it if the migration fails after database commit)")
+        print(f"Using provided new key (fingerprint {key_fingerprint(new_key)})")
 
     if old_key == new_key:
         print("Error: Old and new secret keys are the same")
@@ -375,12 +384,7 @@ def migrate(
 
     print("\nConfiguration:")
     print(f"  Config dir: {config_dir}")
-    db_display = (
-        f"{database_url[:DATABASE_URL_DISPLAY_LENGTH]}..."
-        if len(database_url) > DATABASE_URL_DISPLAY_LENGTH
-        else database_url
-    )
-    print(f"  Database: {db_display}")
+    print(f"  Database: {make_url(database_url).render_as_string(hide_password=True)}")
     print(f"  Dry run: {dry_run}")
 
     if dry_run:
@@ -551,6 +555,7 @@ def migrate(
         print(f"\n6. Backed up old key to: {backup_file}")
         write_secret_key_to_file(config_dir, new_key)
         print(f"7. Saved new secret key to: {config_dir / 'secret_key'}")
+        (config_dir / PENDING_KEY_FILE).unlink(missing_ok=True)
     else:
         print("\n6. [DRY RUN] Would backup old key")
         print(f"7. [DRY RUN] Would save new key to: {config_dir / 'secret_key'}")

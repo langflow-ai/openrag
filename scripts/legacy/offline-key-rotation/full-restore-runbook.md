@@ -199,7 +199,7 @@ hx sh -c 'cat > /tmp/rot.py' <<'ROT_PY'
 Environment: DATA (data dir), CFG (config dir), optional WORK (default /tmp/work).
 Usage: rot.py inventory | tar | copy DEST | workcopy | promote | restore DIR
 """
-import glob, json, os, shutil, sqlite3, sys, tarfile
+import glob, json, os, shutil, sqlite3, stat, sys, tarfile
 
 DATA, CFG = os.environ["DATA"], os.environ["CFG"]
 WORK = os.environ.get("WORK", "/tmp/work")
@@ -211,12 +211,37 @@ def die(msg):
     sys.exit("STOP: " + msg)
 
 
+def referenced_caches():
+    """token_file paths from connections.json that live inside DATA, at any depth."""
+    path = os.path.join(DATA, "connections.json")
+    if not os.path.isfile(path):
+        return []
+    doc = json.load(open(path))
+    recs = doc.get("connections", []) if isinstance(doc, dict) else doc
+    root = os.path.abspath(DATA) + os.sep
+    found = []
+    for r in recs if isinstance(recs, list) else []:
+        tf = (r.get("config") or {}).get("token_file") if isinstance(r, dict) else None
+        if isinstance(tf, str) and os.path.abspath(tf).startswith(root) and os.path.isfile(tf):
+            found.append(os.path.relpath(os.path.abspath(tf), DATA))
+    return found
+
+
 def files():
+    """Data files to back up and rotate, as paths relative to DATA."""
     names = ["connections.json"] if os.path.isfile(os.path.join(DATA, "connections.json")) else []
     for pat in PATTERNS:
         names += sorted(os.path.basename(p) for p in glob.glob(os.path.join(DATA, pat))
                         if not p.endswith(".backup"))
+    names += [n for n in referenced_caches() if n not in names]
     return names
+
+
+def copy_rel(name, dest):
+    """Copy DATA/name to dest/name, keeping subfolders, mode and timestamps."""
+    target = os.path.join(dest, name)
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    shutil.copy2(os.path.join(DATA, name), target)
 
 
 def config_rel():
@@ -239,11 +264,21 @@ def require_offline_db():
 
 
 def snapshot_db(dest):
-    src = sqlite3.connect("file:" + os.path.join(DATA, "openrag.db") + "?mode=ro", uri=True)
+    source = os.path.join(DATA, "openrag.db")
+    src = sqlite3.connect("file:" + source + "?mode=ro", uri=True)
     dst = sqlite3.connect(dest)
     src.backup(dst)
     dst.close()
     src.close()
+    # A new file gets the umask's mode; keep the live database's mode and owner,
+    # because promote() copies this file's metadata onto the live database.
+    info = os.stat(source)
+    os.chmod(dest, stat.S_IMODE(info.st_mode))
+    if (os.stat(dest).st_uid, os.stat(dest).st_gid) != (info.st_uid, info.st_gid):
+        try:
+            os.chown(dest, info.st_uid, info.st_gid)
+        except PermissionError:
+            die("cannot keep openrag.db's owner; run the helper as the backend user")
 
 
 def inventory():
@@ -280,7 +315,7 @@ def copy(dest):
     dest = os.path.join(DATA, dest)
     os.makedirs(dest, mode=0o700)          # fails if it exists: never overwrites
     for n in files():
-        shutil.copy2(os.path.join(DATA, n), dest)
+        copy_rel(n, dest)
     if config_rel():
         shutil.copytree(CFG, os.path.join(dest, "config"))
     snapshot_db(os.path.join(dest, "openrag.db"))
@@ -296,7 +331,7 @@ def workcopy():
     os.chmod(WORK, 0o700)
     snapshot_db(os.path.join(WORK, "data", "openrag.db"))
     for n in files():
-        shutil.copy2(os.path.join(DATA, n), os.path.join(WORK, "data"))
+        copy_rel(n, os.path.join(WORK, "data"))
     if config_rel():
         shutil.copytree(CFG, os.path.join(WORK, "config"), dirs_exist_ok=True)
     for r, _, fs in os.walk(WORK):
@@ -305,13 +340,16 @@ def workcopy():
 
 
 def put_back(src_dir, label):
-    for f in sorted(os.listdir(src_dir)):
-        if f == "config":
-            continue
-        tmp = os.path.join(DATA, ".new." + f)
-        shutil.copy2(os.path.join(src_dir, f), tmp)
-        os.replace(tmp, os.path.join(DATA, f))
-        print(label, f)
+    for root, dirs, names in os.walk(src_dir):
+        if root == src_dir:
+            dirs[:] = [d for d in dirs if d != "config"]
+        for f in sorted(names):
+            rel = os.path.relpath(os.path.join(root, f), src_dir)
+            target = os.path.join(DATA, rel)
+            tmp = os.path.join(os.path.dirname(target), ".new." + os.path.basename(target))
+            shutil.copy2(os.path.join(root, f), tmp)
+            os.replace(tmp, target)
+            print(label, rel)
 
 
 def promote():
