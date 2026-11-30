@@ -297,6 +297,7 @@ class TaskProcessor:
         allow_anonymous_delete: bool,
         shared: bool = False,
         claim_holder: str | None = None,
+        file_task: FileTask | None = None,
     ) -> Literal["proceed", "skip", "skip_in_flight", "replaced"]:
         """Single duplicate-filename policy shared by every processor.
 
@@ -325,6 +326,10 @@ class TaskProcessor:
 
         ``allow_anonymous_delete`` is handed to ``delete_document_by_filename``
         and, like there, has no default: see that docstring.
+
+        On replace, the filters the old chunks belonged to are merged into
+        ``file_task.filter_ids`` before they are deleted, so the replacement
+        keeps its memberships.
         """
         if claim_holder is not None and not filename_claims.claim(
             claim_holder, filename, owner_user_id=owner_user_id, shared=shared
@@ -339,6 +344,10 @@ class TaskProcessor:
             return "skip"
 
         logger.info(f"Replacing existing document: {filename}")
+        if file_task is not None:
+            from services.collection_membership import carry_over_memberships
+
+            await carry_over_memberships(file_task, filename, owner_user_id)
         deleted = await self.delete_document_by_filename(
             filename,
             opensearch_client,
@@ -1052,6 +1061,7 @@ class DocumentFileProcessor(TaskProcessor):
                 owner_user_id=self.owner_user_id,
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
+                file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
                 self.mark_duplicate_skipped(upload_task, file_task)
@@ -1482,6 +1492,7 @@ class ConnectorFileProcessor(TaskProcessor):
                 shared=shared,
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
+                file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
                 # Only for a real duplicate. The reconcile rewrites owner fields
@@ -1822,6 +1833,7 @@ class S3FileProcessor(TaskProcessor):
                 owner_user_id=self.owner_user_id,
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
+                file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
                 self.mark_duplicate_skipped(upload_task, file_task)
@@ -1936,6 +1948,7 @@ class LangflowFileProcessor(TaskProcessor):
                 owner_user_id=self.owner_user_id,
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
+                file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
                 self.mark_duplicate_skipped(upload_task, file_task)

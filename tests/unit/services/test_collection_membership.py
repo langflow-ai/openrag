@@ -28,14 +28,18 @@ USER = User(user_id="user-1", email="u@example.com", name="User", jwt_token="Bea
 
 
 class _FilterService:
-    def __init__(self, visible: set[str]):
+    def __init__(self, visible: set[str], query_data: dict[str, str] | None = None):
         self.visible = visible
+        self.query_data = query_data or {}
         self.calls: list[str] = []
 
     async def get_knowledge_filter(self, filter_id, user_id=None, jwt_token=None):
         self.calls.append(filter_id)
         if filter_id in self.visible:
-            return {"success": True, "filter": {"id": filter_id}}
+            doc = {"id": filter_id}
+            if filter_id in self.query_data:
+                doc["query_data"] = self.query_data[filter_id]
+            return {"success": True, "filter": doc}
         return {"success": False, "error": "Knowledge filter not found"}
 
 
@@ -86,6 +90,43 @@ async def test_validate_rejects_caller_without_edit_permission_with_403(monkeypa
 
     assert result.status_code == 403
     assert service.calls == []
+
+
+@pytest.mark.asyncio
+async def test_validate_rejects_a_filter_with_another_scope_with_400(monkeypatch):
+    # Members must match every condition, so they would never come back from a
+    # filter scoped by, say, connector type (like the onboarding docs filter).
+    _allow(monkeypatch, True)
+    service = _FilterService(
+        {"f1"},
+        {"f1": json.dumps({"filters": {"connector_types": ["openrag_docs"], "owners": ["*"]}})},
+    )
+
+    result = await validate_ingest_filter_ids(
+        ["f1"], request=Mock(), user=USER, rbac=Mock(), knowledge_filter_service=service
+    )
+
+    assert result.status_code == 400
+    assert json.loads(result.body)["scoped_by"] == ["connector_types"]
+
+
+@pytest.mark.asyncio
+async def test_validate_accepts_a_filter_scoped_only_by_membership(monkeypatch):
+    _allow(monkeypatch, True)
+    service = _FilterService(
+        {"f1"},
+        {
+            "f1": json.dumps(
+                {"filters": {"data_sources": ["*"], "labels": ["collection:f1"]}, "limit": 5}
+            )
+        },
+    )
+
+    result = await validate_ingest_filter_ids(
+        ["f1"], request=Mock(), user=USER, rbac=Mock(), knowledge_filter_service=service
+    )
+
+    assert result is None
 
 
 def test_normalize_filter_ids_drops_blanks_and_duplicates():
@@ -203,6 +244,25 @@ class _FakeOpenSearch:
         self.ubq_responses = list(ubq_responses or [])
         # Runs once, between the read and the conditional write of a filter.
         self.before_write = None
+        # filename -> {"document_id", "labels"} for documents user-1 owns.
+        self.owned: dict[str, dict] = {}
+        self.search_calls: list[dict] = []
+
+    async def search(self, index, body):
+        self.search_calls.append(body)
+        name_clause, owner_clause = body["query"]["bool"]["filter"]
+        owner = owner_clause.get("term", {}).get("owner")
+        doc = next(
+            (self.owned[n] for n in name_clause["terms"]["filename"] if n in self.owned),
+            None,
+        )
+        if owner != "user-1":
+            doc = None
+        if "aggs" in body:
+            labels = doc["labels"] if doc else []
+            return {"aggregations": {"labels": {"buckets": [{"key": label} for label in labels]}}}
+        hits = [{"_source": {"document_id": doc["document_id"]}}] if doc else []
+        return {"hits": {"hits": hits}}
 
     async def get(self, index, id):
         assert index == "knowledge_filters"
@@ -219,7 +279,7 @@ class _FakeOpenSearch:
         self.update_by_query_calls.append({"index": index, "body": body, **kwargs})
         if self.ubq_responses:
             return self.ubq_responses.pop(0)
-        return {"updated": 1, "version_conflicts": 0, "failures": []}
+        return {"total": 1, "updated": 1, "version_conflicts": 0, "failures": []}
 
     def edit(self, id, **fields):
         """A concurrent writer, e.g. someone saving the filter."""
@@ -349,6 +409,115 @@ async def test_failed_label_write_leaves_file_completed_with_a_warning(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_label_write_matching_none_of_the_callers_chunks_warns(monkeypatch):
+    # Same content already indexed, but as another user's (or shared) document.
+    fake = _FakeOpenSearch(
+        {"f1": {"query_data": _query_data()}},
+        ubq_responses=[{"total": 0, "updated": 0, "version_conflicts": 0, "failures": []}],
+    )
+    _install(monkeypatch, fake)
+    ft = _file("a", TaskStatus.SKIPPED, document_id="doc-theirs")
+
+    await apply_collection_labels(_task(ft), "user-1")
+
+    assert not ft.collection_labels_applied
+    assert "collection_warning" in ft.result
+    assert fake.filter_updates == []
+
+
+@pytest.mark.asyncio
+async def test_filename_duplicate_joins_through_the_callers_existing_document(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.owned["report.pdf"] = {"document_id": "doc-old", "labels": []}
+    _install(monkeypatch, fake)
+    ft = FileTask(
+        file_path="/tmp/x", filename="report.pdf", status=TaskStatus.SKIPPED, filter_ids=("f1",)
+    )
+
+    await apply_collection_labels(_task(ft), "user-1")
+
+    assert ft.document_id == "doc-old"
+    stamped = fake.update_by_query_calls[0]["body"]["query"]["bool"]["filter"][0]
+    assert stamped == {"term": {"document_id": "doc-old"}}
+    assert ft.collection_labels_applied
+
+
+@pytest.mark.asyncio
+async def test_filename_duplicate_the_caller_does_not_own_warns(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    ft = FileTask(
+        file_path="/tmp/x", filename="report.pdf", status=TaskStatus.SKIPPED, filter_ids=("f1",)
+    )
+
+    await apply_collection_labels(_task(ft), "user-1")
+
+    assert fake.update_by_query_calls == []
+    assert not ft.collection_labels_applied
+    assert "collection_warning" in ft.result
+
+
+@pytest.mark.asyncio
+async def test_filter_lookup_error_warns_instead_of_counting_as_deleted(monkeypatch):
+    fake = _FakeOpenSearch({"f2": {"query_data": _query_data()}})
+    real_get = fake.get
+
+    async def flaky_get(index, id):
+        if id == "f1":
+            raise ConnectionError("opensearch unavailable")
+        return await real_get(index, id)
+
+    fake.get = flaky_get
+    _install(monkeypatch, fake)
+    only_f1 = _file("a", TaskStatus.COMPLETED, document_id="doc-a", filter_ids=("f1",))
+    both = _file("b", TaskStatus.COMPLETED, document_id="doc-b", filter_ids=("f1", "f2"))
+
+    await apply_collection_labels(_task(only_f1, both), "user-1")
+
+    for ft in (only_f1, both):
+        assert not ft.collection_labels_applied
+        assert "collection_warning" in ft.result
+    # The filter that did load still gets its member.
+    labels = [c["body"]["script"]["params"]["labels"] for c in fake.update_by_query_calls]
+    assert labels == [["collection:f2"]]
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_file_keeps_its_earlier_memberships(monkeypatch):
+    from models.processors import TaskProcessor
+
+    fake = _FakeOpenSearch({})
+    fake.owned["report.pdf"] = {
+        "document_id": "doc-old",
+        "labels": ["collection:f1", "project:x"],
+    }
+    _install(monkeypatch, fake)
+    monkeypatch.setattr("models.processors.clients", SimpleNamespace(opensearch=AsyncMock()))
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(return_value=True)
+
+    async def delete(*args, **kwargs):
+        # The old memberships were read before the chunks were deleted.
+        assert fake.search_calls
+        return 3
+
+    processor.delete_document_by_filename = AsyncMock(side_effect=delete)
+    ft = FileTask(file_path="/tmp/x", filename="report.pdf", filter_ids=("f2",))
+
+    result = await processor.resolve_duplicate_filename(
+        "report.pdf",
+        AsyncMock(),
+        replace=True,
+        owner_user_id="user-1",
+        allow_anonymous_delete=False,
+        file_task=ft,
+    )
+
+    assert result == "replaced"
+    assert ft.filter_ids == ("f2", "f1")
+
+
+@pytest.mark.asyncio
 async def test_files_without_filter_ids_cost_nothing(monkeypatch):
     fake = _FakeOpenSearch({})
     _install(monkeypatch, fake)
@@ -398,7 +567,7 @@ async def test_condition_write_keeps_an_edit_made_since_the_read(monkeypatch):
 async def test_version_conflicted_chunks_are_retried(monkeypatch):
     fake = _FakeOpenSearch(
         {"f1": {"query_data": _query_data()}},
-        ubq_responses=[{"updated": 2, "version_conflicts": 1, "failures": []}],
+        ubq_responses=[{"total": 3, "updated": 2, "version_conflicts": 1, "failures": []}],
     )
     _install(monkeypatch, fake)
     ft = _file("a", TaskStatus.COMPLETED, document_id="doc-a")
@@ -412,7 +581,7 @@ async def test_version_conflicted_chunks_are_retried(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_persistent_conflicts_leave_file_unlabeled_and_filter_unchanged(monkeypatch):
-    conflicted = {"updated": 0, "version_conflicts": 1, "failures": []}
+    conflicted = {"total": 1, "updated": 0, "version_conflicts": 1, "failures": []}
     fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}}, ubq_responses=[conflicted] * 3)
     _install(monkeypatch, fake)
     ft = _file("a", TaskStatus.COMPLETED, document_id="doc-a")
@@ -544,6 +713,61 @@ async def test_task_appended_to_while_labeling_stays_running(monkeypatch):
     await service.background_custom_processor("user1", "t1", ["/a"])
 
     assert task.status == TaskStatus.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_task_stays_running_while_an_appended_batch_is_still_labeling(monkeypatch):
+    import asyncio
+
+    from services.task_service import TaskService
+
+    monkeypatch.setattr("config.settings.clients", SimpleNamespace(opensearch=MagicMock()))
+    monkeypatch.setattr(
+        "config.settings.clients.opensearch.indices.refresh", AsyncMock(), raising=False
+    )
+    service = TaskService(document_service=Mock(), ingestion_timeout=2)
+    b_labeling = asyncio.Event()
+    release_b = asyncio.Event()
+    batch_b: list[asyncio.Task] = []
+
+    async def fake_apply(upload_task, user_id):
+        if "/b" not in upload_task.file_tasks:
+            # Batch A's finalizer: a second upload joins the task, runs, and
+            # is partway through labeling when A finishes.
+            upload_task.file_tasks["/b"] = FileTask(file_path="/b", filename="b")
+            upload_task.total_files += 1
+            batch_b.append(
+                asyncio.create_task(service.background_custom_processor("user1", "t1", ["/b"]))
+            )
+            await b_labeling.wait()
+            return
+        b_labeling.set()
+        await release_b.wait()
+
+    monkeypatch.setattr(collection_membership, "apply_collection_labels", fake_apply)
+
+    class _Processor:
+        async def process_item(self, upload_task, item, file_task):
+            file_task.status = TaskStatus.COMPLETED
+            upload_task.successful_files += 1
+
+    task = UploadTask(
+        task_id="t1",
+        total_files=1,
+        file_tasks={"/a": FileTask(file_path="/a", filename="a")},
+        processor=_Processor(),
+    )
+    service.task_store.setdefault("user1", {})["t1"] = task
+
+    await service.background_custom_processor("user1", "t1", ["/a"])
+
+    assert task.processed_files == task.total_files == 2
+    assert task.status == TaskStatus.RUNNING
+
+    release_b.set()
+    await batch_b[0]
+
+    assert task.status == TaskStatus.COMPLETED
 
 
 # --- scoped search -----------------------------------------------------------

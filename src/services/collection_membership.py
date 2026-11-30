@@ -116,7 +116,35 @@ async def validate_ingest_filter_ids(
                 {"error": f"Knowledge filter {filter_id} not found", "filter_id": filter_id},
                 status_code=404,
             )
+        scoped_by = filter_scope(result.get("filter") or {})
+        if scoped_by:
+            return JSONResponse(
+                {
+                    "error": (
+                        f"Knowledge filter {filter_id} is also scoped by "
+                        f"{', '.join(scoped_by)}. Documents can only be added to a "
+                        "filter that has no other conditions."
+                    ),
+                    "filter_id": filter_id,
+                    "scoped_by": scoped_by,
+                },
+                status_code=400,
+            )
     return None
+
+
+def filter_scope(filter_doc: dict) -> list[str]:
+    """The conditions, other than membership, that narrow what a filter matches.
+
+    Search requires a document to match every condition, so a member must also
+    fall inside this scope to be returned. Ingest rejects filters that have one
+    rather than adding members the filter would not return.
+    """
+    from api.v1._filter_resolution import _strip_wildcards
+
+    filters = _query_data(filter_doc).get("filters")
+    concrete = _strip_wildcards(filters if isinstance(filters, dict) else None)
+    return sorted(key for key in concrete if key != LABELS_FIELD)
 
 
 def build_own_document_chunks_query(document_id: str, user_id: str | None) -> dict:
@@ -142,14 +170,105 @@ def build_own_document_chunks_query(document_id: str, user_id: str | None) -> di
     }
 
 
+def _own_filename_query(filename: str, user_id: str | None) -> dict:
+    """Chunks indexed under ``filename`` (or one of its aliases) owned by ``user_id``."""
+    from utils.file_utils import get_filename_aliases
+    from utils.opensearch_queries import build_owner_or_shared_filter
+
+    if user_id in _ANONYMOUS_USER_IDS:
+        owner_clause = build_owner_or_shared_filter("anonymous")
+    else:
+        owner_clause = {"term": {"owner": user_id}}
+    names = get_filename_aliases(filename) or [filename]
+    return {"bool": {"filter": [{"terms": {"filename": names}}, owner_clause]}}
+
+
+async def carry_over_memberships(file_task: FileTask, filename: str, user_id: str | None) -> None:
+    """Before a replace deletes a file's chunks, keep the filters they belonged to.
+
+    The new chunks are labeled when the task completes, from
+    ``file_task.filter_ids``, so the old memberships are merged in there.
+    """
+    from config.settings import clients, get_index_name
+
+    if clients.opensearch is None:
+        return
+    try:
+        response = await clients.opensearch.search(
+            index=get_index_name(),
+            body={
+                "size": 0,
+                "query": _own_filename_query(filename, user_id),
+                "aggs": {
+                    "labels": {
+                        "terms": {
+                            "field": LABELS_FIELD,
+                            "include": f"{COLLECTION_LABEL_PREFIX}.*",
+                            "size": 1000,
+                        }
+                    }
+                },
+            },
+        )
+    except Exception as e:
+        logger.warning(
+            "Could not read filter memberships before replacing a document",
+            filename=filename,
+            error=str(e),
+        )
+        return
+    if not isinstance(response, dict):
+        return
+    buckets = (response.get("aggregations") or {}).get("labels", {}).get("buckets", [])
+    previous = [
+        key[len(COLLECTION_LABEL_PREFIX) :]
+        for key in (bucket.get("key") for bucket in buckets)
+        if isinstance(key, str) and key.startswith(COLLECTION_LABEL_PREFIX)
+    ]
+    if previous:
+        file_task.filter_ids = tuple(dict.fromkeys([*file_task.filter_ids, *previous]))
+
+
+async def _find_own_document_id(
+    os_client, index_name: str, filename: str, user_id: str | None
+) -> str | None:
+    response = await os_client.search(
+        index=index_name,
+        body={
+            "size": 1,
+            "_source": ["document_id"],
+            "query": _own_filename_query(filename, user_id),
+        },
+    )
+    hits = ((response or {}).get("hits") or {}).get("hits") or []
+    return (hits[0].get("_source") or {}).get("document_id") if hits else None
+
+
+def _wants_membership(file_task: FileTask) -> bool:
+    return bool(file_task.filter_ids) and not file_task.collection_labels_applied
+
+
 def _labelable(file_task: FileTask) -> bool:
-    if not file_task.filter_ids or file_task.collection_labels_applied:
-        return False
-    if not file_task.document_id:
+    if not _wants_membership(file_task) or not file_task.document_id:
         return False
     # SKIPPED with a document_id means identical content is already indexed:
     # it still belongs in the requested filters.
     return file_task.status in (TaskStatus.COMPLETED, TaskStatus.SKIPPED)
+
+
+def _skipped_by_filename(file_task: FileTask) -> bool:
+    """A filename duplicate: skipped before its document_id was known."""
+    return (
+        _wants_membership(file_task)
+        and file_task.status == TaskStatus.SKIPPED
+        and not file_task.document_id
+    )
+
+
+def _warn(file_task: FileTask) -> None:
+    result = file_task.result if isinstance(file_task.result, dict) else {}
+    result["collection_warning"] = "The document could not be added to its filters."
+    file_task.result = result
 
 
 def _is_version_conflict(error: Exception) -> bool:
@@ -276,6 +395,10 @@ async def _label_document_chunks(
         conflicts = response.get("version_conflicts") or 0
         if failures:
             raise RuntimeError(f"update_by_query reported {len(failures)} failure(s)")
+        if not response.get("total"):
+            # The content is indexed, but not as the caller's own document
+            # (another user's, shared, or sample data), so nothing joined.
+            raise RuntimeError("No chunks of the document are owned by the caller")
         if not conflicts:
             return
         logger.debug(
@@ -297,17 +420,24 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
     admin client: the caller's JWT may have expired by the time a long task
     finishes, and access was checked when the request came in.
 
-    A filter deleted since the request was accepted is skipped with a warning.
-    A failed label write (including chunks still conflicted after retries) is
-    logged and recorded as a warning on the file's result; the file stays
-    COMPLETED because its chunks were indexed, and is not marked labeled. A
-    filter gets its condition only from files whose writes were confirmed. A
-    failed condition write is handled the same way for every file labeled into
-    that filter, so a retry relabels the chunks (idempotent) and reloads and
-    merges the filter again; a successful retry clears the warning.
+    A file skipped as a filename duplicate joins through the caller's existing
+    document with that name. A filter deleted since the request was accepted is
+    skipped with a warning logged.
+
+    Anything else that keeps a file out of its filters is logged and recorded
+    as ``collection_warning`` on the file's result: no document of the caller's
+    to label, a filter that could not be loaded, a failed label write
+    (including chunks still conflicted after retries), or a failed condition
+    write. The file stays COMPLETED (or SKIPPED), because its chunks were
+    indexed, and is not marked labeled. Nothing retries it automatically: only
+    a later finalizer of the same task (files appended with
+    ``existing_task_id``) runs this again, and a success there clears the
+    warning. Every write is idempotent, so running again is safe.
     """
-    pending = [ft for ft in upload_task.file_tasks.values() if _labelable(ft)]
-    if not pending:
+    candidates = [
+        ft for ft in upload_task.file_tasks.values() if _labelable(ft) or _skipped_by_filename(ft)
+    ]
+    if not candidates:
         return
 
     from config.settings import clients, get_index_name
@@ -316,18 +446,48 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
     if os_client is None:
         logger.error("Cannot apply collection labels: OpenSearch client unavailable")
         return
+    index_name = get_index_name()
+
+    pending: list[FileTask] = []
+    for file_task in candidates:
+        if file_task.document_id:
+            pending.append(file_task)
+            continue
+        try:
+            document_id = await _find_own_document_id(
+                os_client, index_name, file_task.filename or "", user_id
+            )
+        except Exception as e:
+            logger.error(
+                "Failed to look up the document a duplicate file was skipped for",
+                task_id=upload_task.task_id,
+                filename=file_task.filename,
+                error=str(e),
+            )
+            document_id = None
+        if document_id:
+            file_task.document_id = document_id
+            pending.append(file_task)
+        else:
+            _warn(file_task)
+    if not pending:
+        return
 
     filter_docs: dict[str, dict | None] = {}
+    unavailable: set[str] = set()
     for filter_id in {fid for ft in pending for fid in ft.filter_ids}:
         try:
             filter_docs[filter_id] = await _load_filter(os_client, filter_id)
         except Exception as e:
+            # Not the same as deleted: the file keeps a warning instead of
+            # being marked applied.
             logger.error(
                 "Failed to load knowledge filter for collection labels",
                 filter_id=filter_id,
                 error=str(e),
             )
             filter_docs[filter_id] = None
+            unavailable.add(filter_id)
             continue
         if filter_docs[filter_id] is None:
             logger.warning(
@@ -336,21 +496,17 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
                 task_id=upload_task.task_id,
             )
 
-    def warn(file_task: FileTask) -> None:
-        result = file_task.result if isinstance(file_task.result, dict) else {}
-        result["collection_warning"] = "The document could not be added to its filters."
-        file_task.result = result
-
     # Files whose chunks were labeled, with the live filters they belong to. A
-    # file is marked applied only once each of those filters has its condition,
-    # so a failed condition write leaves the file retryable.
+    # file is marked applied only once each of those filters has its condition.
     labeled_files: list[tuple[FileTask, list[str]]] = []
     labeled_filters: set[str] = set()
-    index_name = get_index_name()
     for file_task in pending:
         live_ids = [fid for fid in file_task.filter_ids if filter_docs.get(fid) is not None]
         if not live_ids:
-            file_task.collection_labels_applied = True
+            if unavailable.intersection(file_task.filter_ids):
+                _warn(file_task)
+            else:
+                file_task.collection_labels_applied = True
             continue
         labels = [collection_label(fid) for fid in live_ids]
         try:
@@ -365,7 +521,7 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
                 filter_ids=live_ids,
                 error=str(e),
             )
-            warn(file_task)
+            _warn(file_task)
             continue
         labeled_files.append((file_task, live_ids))
         labeled_filters.update(live_ids)
@@ -383,8 +539,10 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
             )
 
     for file_task, live_ids in labeled_files:
-        if failed_conditions.intersection(live_ids):
-            warn(file_task)
+        if failed_conditions.intersection(live_ids) or unavailable.intersection(
+            file_task.filter_ids
+        ):
+            _warn(file_task)
             continue
         file_task.collection_labels_applied = True
         if isinstance(file_task.result, dict):

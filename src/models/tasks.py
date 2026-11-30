@@ -96,6 +96,9 @@ class UploadTask:
     background_task: asyncio.Task[None] | None = field(default=None, repr=False)
     temp_file_paths: list[str] | None = field(default=None, repr=False)
     preview_mode: bool = False
+    # Batches (the first plus any appended with existing_task_id) still running,
+    # including their finalizer. Only the last one to finish marks COMPLETED.
+    active_batches: int = 0
     _sequence_number: int = field(init=False, repr=False)
 
     def __post_init__(self):

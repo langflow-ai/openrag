@@ -796,6 +796,7 @@ class TaskService:
             upload_task: UploadTask = self.task_store[user_id][task_id]
             upload_task.status = TaskStatus.RUNNING
             upload_task.updated_at = time.time()
+            upload_task.active_batches += 1
 
             processor = processor or upload_task.processor
 
@@ -986,38 +987,47 @@ class TaskService:
                         self._file_tasks.pop((task_id, file_task.file_path), None)
 
             # Mark task as completed if all files (including appended ones) are done
-            if upload_task.processed_files >= upload_task.total_files:
-                # Force an index refresh BEFORE marking the task COMPLETED so that
-                # callers polling for COMPLETED status can immediately query or delete
-                # the newly indexed chunks without hitting the near-real-time refresh window.
-                if upload_task.successful_files > 0:
-                    try:
-                        from config.settings import clients, get_index_name
-
-                        await clients.opensearch.indices.refresh(index=get_index_name())
-                    except Exception as e:
-                        logger.debug("Index refresh after ingest failed (non-fatal)", error=str(e))
-
-                # Filter membership goes on after the refresh (update_by_query
-                # only sees refreshed chunks) and before COMPLETED, so a caller
-                # polling for COMPLETED can search the filter straight away.
-                from services.collection_membership import apply_collection_labels
-
-                try:
-                    await apply_collection_labels(upload_task, user_id)
-                except Exception as e:
-                    logger.error(
-                        "Applying collection labels failed",
-                        task_id=task_id,
-                        error=str(e),
-                    )
-
-                # Files can be appended (existing_task_id) while the awaits
-                # above run. Leave the task RUNNING for that batch's own
-                # finalizer instead of reporting it COMPLETED early.
+            try:
                 if upload_task.processed_files >= upload_task.total_files:
-                    upload_task.status = TaskStatus.COMPLETED
-                    upload_task.updated_at = time.time()
+                    # Force an index refresh BEFORE marking the task COMPLETED so that
+                    # callers polling for COMPLETED status can immediately query or delete
+                    # the newly indexed chunks without hitting the near-real-time refresh window.
+                    if upload_task.successful_files > 0:
+                        try:
+                            from config.settings import clients, get_index_name
+
+                            await clients.opensearch.indices.refresh(index=get_index_name())
+                        except Exception as e:
+                            logger.debug(
+                                "Index refresh after ingest failed (non-fatal)", error=str(e)
+                            )
+
+                    # Filter membership goes on after the refresh (update_by_query
+                    # only sees refreshed chunks) and before COMPLETED, so a caller
+                    # polling for COMPLETED can search the filter straight away.
+                    from services.collection_membership import apply_collection_labels
+
+                    try:
+                        await apply_collection_labels(upload_task, user_id)
+                    except Exception as e:
+                        logger.error(
+                            "Applying collection labels failed",
+                            task_id=task_id,
+                            error=str(e),
+                        )
+            finally:
+                upload_task.active_batches -= 1
+
+            # Files can be appended (existing_task_id) while the awaits above
+            # run, and an appended batch can still be finalizing. Leave the task
+            # RUNNING for the last batch to finish instead of reporting it
+            # COMPLETED early.
+            if (
+                upload_task.processed_files >= upload_task.total_files
+                and upload_task.active_batches == 0
+            ):
+                upload_task.status = TaskStatus.COMPLETED
+                upload_task.updated_at = time.time()
 
             # Clean up upload temps that are not retryable; keep local RETRYABLE
             # failures so retry can re-read the staged source file.
