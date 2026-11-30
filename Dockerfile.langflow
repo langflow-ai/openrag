@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1.4
 
-FROM langflowai/langflow:base-1.12.10
+FROM langflowai/langflow:base-1.13.4
 
 # Install uv, then pre-create the Langflow data directory as root.
-# Langflow 1.12's base image runs as uid=1000, but /app itself is not writable.
+# Langflow 1.13's base image runs as uid=1000, but /app itself is not writable.
 # The base image already ships pip 26.2.1, which patches CVE-2026-8643.
 RUN pip install --no-cache-dir uv
 
 USER root
-# Langflow 1.12.9 supplies the fixed lxml, OS, and Python dependencies. Its
+# Langflow 1.13.4 supplies the fixed lxml, OS, and Python dependencies. Its
 # bundled npm still contains an older nested undici, so replace that package
 # directly; installing a newer npm is unnecessary and would downgrade
 # ip-address below the fixed version supplied by the base image.
