@@ -285,6 +285,27 @@ def reencrypt_to_primary(payload: Any, tenant_id: str | None) -> Any:
     return {**payload, **_encrypt_with_key(plaintext, primary, tenant)}
 
 
+def reencrypt_tree_to_primary(value: Any, tenant_id: str | None) -> Any:
+    """Apply :func:`reencrypt_to_primary` to every envelope nested in dicts and lists.
+
+    Returns ``value`` itself when nothing changed, so callers can compare by identity.
+    """
+    if isinstance(value, dict):
+        if value.get("algorithm") == ENCRYPTION_ALGORITHM:
+            return reencrypt_to_primary(value, tenant_id)
+        changes = {}
+        for key, item in value.items():
+            updated = reencrypt_tree_to_primary(item, tenant_id)
+            if updated is not item:
+                changes[key] = updated
+        return {**value, **changes} if changes else value
+    if isinstance(value, list):
+        updated_list = [reencrypt_tree_to_primary(item, tenant_id) for item in value]
+        if any(new is not old for new, old in zip(updated_list, value, strict=True)):
+            return updated_list
+    return value
+
+
 async def read_encrypted_file(file_path: str) -> tuple[str | None, bool]:
     """
     Reads an encrypted or plaintext JSON/string file.

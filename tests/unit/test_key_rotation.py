@@ -330,3 +330,30 @@ async def test_status_command_failure_never_echoes_stored_values(deployment):
     assert result.returncode == 2
     assert "status failed:" in result.stderr
     assert "sk-plaintext-leak" not in result.stdout + result.stderr
+
+
+@pytest.mark.asyncio
+async def test_section_written_back_from_a_stale_read_stays_on_the_new_key(deployment, monkeypatch):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from db.repositories.workspace_config_repo import WorkspaceConfigRepo
+
+    _, _, _, url = deployment
+    use_keys(monkeypatch, NEW_KEY, OLD_KEY)
+    engine = create_async_engine(url)
+    try:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with sessions() as session:
+            # A request reads the section, the rotation moves the row, the request writes back.
+            stale = await WorkspaceConfigRepo(session).get_section("providers")
+            await key_rotation.rotate_until_converged(engine, pause=0)
+            await WorkspaceConfigRepo(session).upsert("providers", stale)
+            await session.commit()
+    finally:
+        await engine.dispose()
+
+    report = await status(url)
+    assert report.stores["workspace_config"].secondary == 0
+    use_keys(monkeypatch, NEW_KEY)
+    workspace = json.loads(stored(deployment[0], "SELECT value FROM workspace_config"))
+    assert encryption.decrypt_secret(workspace["openai"]["api_key"]) == "sk-workspace"

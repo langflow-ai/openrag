@@ -35,16 +35,13 @@ def _plugin_secret_keys(cls: type[BaseConnector] | None) -> set[str]:
 
 def _reencrypt_record(raw: Any) -> Any:
     """Move a quarantined record's envelopes to the primary key; everything else stays verbatim."""
-    from utils.encryption import reencrypt_to_primary
+    from utils.encryption import reencrypt_tree_to_primary
 
     settings = raw.get("config") if isinstance(raw, dict) else None
     if not isinstance(settings, dict):
         return raw
-    tenant_id = raw.get("user_id") or "openrag"
-    updated = {k: reencrypt_to_primary(v, tenant_id) for k, v in settings.items()}
-    if all(updated[k] is settings[k] for k in settings):
-        return raw
-    return {**raw, "config": updated}
+    updated = reencrypt_tree_to_primary(settings, raw.get("user_id") or "openrag")
+    return raw if updated is settings else {**raw, "config": updated}
 
 
 class _UnloadableConnection(Exception):
