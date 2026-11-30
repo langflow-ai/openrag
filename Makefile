@@ -17,6 +17,22 @@ hostname ?= 0.0.0.0
 # Add new vars here as they become required.
 REQUIRED_ENV_VARS := LANGFLOW_SUPERUSER LANGFLOW_SUPERUSER_PASSWORD OPENSEARCH_PASSWORD LANGFLOW_SECRET_KEY
 
+# Langflow is an optional compose profile. The master switch must let every
+# normal and local-development target run without Langflow credentials, image
+# work, or the Langflow data directory.
+LANGFLOW_DISABLE_VALUE := $(shell printf '%s' '$(DISABLE_LANGFLOW)' | tr '[:upper:]' '[:lower:]')
+ifneq ($(filter true 1 yes,$(LANGFLOW_DISABLE_VALUE)),)
+  LANGFLOW_DISABLED := true
+  LANGFLOW_PROFILE :=
+  LANGFLOW_BUILD_SERVICES := opensearch
+  LANGFLOW_INFRA_SERVICES := opensearch dashboards
+else
+  LANGFLOW_DISABLED := false
+  LANGFLOW_PROFILE := --profile langflow
+  LANGFLOW_BUILD_SERVICES := langflow opensearch
+  LANGFLOW_INFRA_SERVICES := opensearch dashboards langflow
+endif
+
 # Default values for dev-branch builds (can be overridden via command line)
 # Usage: make dev-branch BRANCH=test-openai-responses REPO=https://github.com/myorg/langflow.git
 BRANCH ?= main
@@ -114,8 +130,8 @@ endef
        azurite-up azurite-down \
        instana-agent-up instana-agent-down \
        shell-backend shell-frontend install \
-       test test-unit test-integration test-ci test-ci-local test-ci-suite test-sdk test-os-jwt lint \
-       eval-validate eval-run eval-baseline eval-compare \
+       test test-unit test-customer-connectors test-integration test-ci test-ci-local test-ci-suite test-sdk test-os-jwt lint \
+       eval-validate eval-check eval-cleanup eval-run eval-answers eval-baseline eval-compare eval-scores \
        ci-build-images ci-save-images \
        backend frontend docling docling-stop install-be install-fe build-be build-fe build-os build-lf logs-be logs-fe logs-lf logs-os \
        shell-be shell-lf shell-os restart status health db-reset clear-os-data flow-upload setup factory-reset \
@@ -149,15 +165,29 @@ check_tools: ## Verify required tools are installed with correct versions
 	@command -v node >/dev/null 2>&1 || { echo "$(RED)✗ Node.js is not installed. Aborting.$(NC)"; exit 1; }
 	@NODE_VERSION=$$(node --version | sed 's/v//'); \
 	NODE_MAJOR=$$(echo $$NODE_VERSION | cut -d. -f1); \
-	if [ "$$NODE_MAJOR" -lt 18 ]; then \
-		echo "$(RED)✗ Node.js $$NODE_VERSION found, but 18+ required$(NC)"; exit 1; \
+	NODE_MINOR=$$(echo $$NODE_VERSION | cut -d. -f2); \
+	case "$$NODE_MAJOR.$$NODE_MINOR" in \
+		*[!0-9.]*|.*|*.) echo "$(RED)✗ Could not determine Node.js version (got '$$NODE_VERSION'); ^24.15.0 required$(NC)"; exit 1;; \
+	esac; \
+	if [ "$$NODE_MAJOR" -ne 24 ] || [ "$$NODE_MINOR" -lt 15 ]; then \
+		echo "$(RED)✗ Node.js $$NODE_VERSION found, but ^24.15.0 required. Install the latest 24.x (nvm: cd frontend && nvm install)$(NC)"; exit 1; \
 	else \
 		echo "$(PURPLE)✓ Node.js $$NODE_VERSION$(NC)"; \
 	fi
-	@# Check npm
+	@# Check npm (must satisfy frontend/package.json engines: ^11.12.1)
 	@command -v npm >/dev/null 2>&1 || { echo "$(RED)✗ npm is not installed. Aborting.$(NC)"; exit 1; }
 	@NPM_VERSION=$$(npm --version 2>/dev/null || echo "unknown"); \
-	echo "$(PURPLE)✓ npm $$NPM_VERSION$(NC)"
+	NPM_MAJOR=$$(echo "$$NPM_VERSION" | cut -d. -f1); \
+	NPM_MINOR=$$(echo "$$NPM_VERSION" | cut -d. -f2); \
+	NPM_PATCH=$$(echo "$$NPM_VERSION" | cut -d. -f3 | cut -d- -f1); \
+	case "$$NPM_MAJOR.$$NPM_MINOR.$$NPM_PATCH" in \
+		*[!0-9.]*|.*|*..*|*.) echo "$(RED)✗ Could not determine npm version (got '$$NPM_VERSION'); ^11.12.1 required$(NC)"; exit 1;; \
+	esac; \
+	if [ "$$NPM_MAJOR" -ne 11 ] || [ "$$NPM_MINOR" -lt 12 ] || { [ "$$NPM_MINOR" -eq 12 ] && [ "$$NPM_PATCH" -lt 1 ]; }; then \
+		echo "$(RED)✗ npm $$NPM_VERSION found, but ^11.12.1 required. Install: npm install -g npm@11$(NC)"; exit 1; \
+	else \
+		echo "$(PURPLE)✓ npm $$NPM_VERSION$(NC)"; \
+	fi
 	@# Check container runtime
 	@command -v $(CONTAINER_RUNTIME) >/dev/null 2>&1 || { echo "$(RED)✗ $(CONTAINER_RUNTIME) is not installed. Aborting.$(NC)"; exit 1; }
 	@CONTAINER_VERSION=$$($(CONTAINER_RUNTIME) --version 2>/dev/null | head -1 || echo "unknown"); \
@@ -336,6 +366,7 @@ help_test: ## Show testing commands
 	@echo "$(PURPLE)Unit & Integration Tests:$(NC)"
 	@echo "  $(PURPLE)make test$(NC)            - Run all backend tests"
 	@echo "  $(PURPLE)make test-unit$(NC)       - Run unit tests only (tests/unit/)"
+	@echo "  $(PURPLE)make test-customer-connectors$(NC) - Run customer connector plug-in tests"
 	@echo "  $(PURPLE)make test-integration$(NC) - Run integration tests (requires infra)"
 	@echo ''
 	@echo "$(PURPLE)CI Tests:$(NC)"
@@ -349,11 +380,17 @@ help_test: ## Show testing commands
 	@echo ''
 	@echo "$(PURPLE)Retrieval Evaluation:$(NC)"
 	@echo "  $(PURPLE)make eval-validate$(NC)   - Check the eval corpus and questions (no stack needed)"
+	@echo "  $(PURPLE)make eval-check$(NC)      - Check that OPENRAG_URL is ready for a run, without uploading anything"
+	@echo "  $(PURPLE)make eval-cleanup$(NC)    - List documents interrupted runs left behind (CONFIRM=1 to delete them)"
 	@echo "  $(PURPLE)make eval-run$(NC)        - Score search quality (requires running OpenRAG and OPENRAG_API_KEY)"
 	@echo "                         (BASELINE=results/baseline.json to compare with an earlier run)"
+	@echo "  $(PURPLE)make eval-answers$(NC)    - Score chat answers and retrieval (opt-in LLM calls)"
 	@echo "  $(PURPLE)make eval-baseline$(NC)   - Run the eval and save it as results/baseline.json"
 	@echo "  $(PURPLE)make eval-compare$(NC)    - Compare two results files offline"
-	@echo "                         (BASELINE=... CURRENT=..., default baseline vs latest run)"
+	@echo "                         (BASELINE=... CURRENT=..., default baseline vs latest run;"
+	@echo "                          HTML=path also writes a visual report)"
+	@echo "  $(PURPLE)make eval-scores$(NC)     - Work out relevance-score thresholds from a run"
+	@echo "                         (RESULTS=..., default latest run; BASELINE=... to compare two runs)"
 	@echo ''
 	@echo "$(PURPLE)Diagnostic Tests:$(NC)"
 	@echo "  $(PURPLE)make test-os-jwt$(NC)     - Test JWT authentication against OpenSearch"
@@ -449,8 +486,7 @@ help_utils: ## Show utility commands
 ######################
 
 ensure-langflow-data: ## Create the langflow-data directory if it does not exist
-	@mkdir -p langflow-data
-	@chmod 777 langflow-data
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then mkdir -p langflow-data && chmod 777 langflow-data; fi
 
 ensure-backend-volumes: ## Create and permission backend volume directories
 	@mkdir -p flows keys config data openrag-documents
@@ -459,7 +495,7 @@ ensure-backend-volumes: ## Create and permission backend volume directories
 
 check-env: ## Verify required environment variables are set in .env
 	@missing=""; \
-	for var in $(REQUIRED_ENV_VARS); do \
+	for var in $(if $(filter true,$(LANGFLOW_DISABLED)),OPENSEARCH_PASSWORD,$(REQUIRED_ENV_VARS)); do \
 		val="$$(eval echo "\$$$$var")"; \
 		if [ -z "$$val" ]; then \
 			missing="$$missing $$var"; \
@@ -526,67 +562,67 @@ generate-langflow-password: ## Auto-generate and append Langflow superuser crede
 
 dev: ensure-langflow-data ensure-backend-volumes check-env ## Start full stack with GPU support
 	@echo "$(YELLOW)Starting OpenRAG with GPU support...$(NC)"
-	$(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.gpu.yml up -d
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.gpu.yml up -d
 	@echo "$(PURPLE)Services started!$(NC)"
 	@echo "   $(CYAN)Backend:$(NC)    http://openrag-backend"
 	@echo "   $(CYAN)Frontend:$(NC)   $(FRONTEND_LOCAL_URL)"
-	@echo "   $(CYAN)Langflow:$(NC)   http://localhost:$${LANGFLOW_PORT:-7860}"
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then echo "   $(CYAN)Langflow:$(NC)   http://localhost:$${LANGFLOW_PORT:-7860}"; fi
 	@echo "   $(CYAN)OpenSearch:$(NC) http://localhost:$${OPENSEARCH_PORT:-9200}"
 	@echo "   $(CYAN)Dashboards:$(NC) http://localhost:$${OPENSEARCH_DASHBOARDS_PORT:-5601}"
 
 dev-cpu: ensure-langflow-data ensure-backend-volumes check-env ## Start full stack with CPU only
 	@echo "$(YELLOW)Starting OpenRAG with CPU only...$(NC)"
-	$(COMPOSE_CMD) up -d $(SERVICES)
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) up -d $(SERVICES)
 	@echo "$(PURPLE)Services started!$(NC)"
 	@echo "   $(CYAN)Backend:$(NC)    http://openrag-backend"
 	@echo "   $(CYAN)Frontend:$(NC)   $(FRONTEND_LOCAL_URL)"
-	@echo "   $(CYAN)Langflow:$(NC)   http://localhost:$${LANGFLOW_PORT:-7860}"
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then echo "   $(CYAN)Langflow:$(NC)   http://localhost:$${LANGFLOW_PORT:-7860}"; fi
 	@echo "   $(CYAN)OpenSearch:$(NC) http://localhost:$${OPENSEARCH_PORT:-9200}"
 	@echo "   $(CYAN)Dashboards:$(NC) http://localhost:$${OPENSEARCH_DASHBOARDS_PORT:-5601}"
 
 dev-build: ensure-langflow-data ensure-backend-volumes check-env ## Start full stack with GPU support, building all images first
 	@echo "$(YELLOW)Building all OpenRAG images...$(NC)"
-	$(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.gpu.yml build
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.gpu.yml build
 	@echo "$(YELLOW)Starting OpenRAG with GPU support...$(NC)"
-	$(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.gpu.yml up -d
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.gpu.yml up -d
 	@echo "$(PURPLE)Services started!$(NC)"
 	@echo "   $(CYAN)Backend:$(NC)    http://openrag-backend"
 	@echo "   $(CYAN)Frontend:$(NC)   $(FRONTEND_LOCAL_URL)"
-	@echo "   $(CYAN)Langflow:$(NC)   http://localhost:$${LANGFLOW_PORT:-7860}"
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then echo "   $(CYAN)Langflow:$(NC)   http://localhost:$${LANGFLOW_PORT:-7860}"; fi
 	@echo "   $(CYAN)OpenSearch:$(NC) http://localhost:$${OPENSEARCH_PORT:-9200}"
 	@echo "   $(CYAN)Dashboards:$(NC) http://localhost:$${OPENSEARCH_DASHBOARDS_PORT:-5601}"
 
 dev-build-cpu: ensure-langflow-data ensure-backend-volumes check-env ## Start full stack with CPU only, building all images first
 	@echo "$(YELLOW)Building all OpenRAG images (CPU)...$(NC)"
-	$(COMPOSE_CMD) build
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) build
 	@echo "$(YELLOW)Starting OpenRAG with CPU only...$(NC)"
-	$(COMPOSE_CMD) up -d
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) up -d
 	@echo "$(PURPLE)Services started!$(NC)"
 	@echo "   $(CYAN)Backend:$(NC)    http://openrag-backend"
 	@echo "   $(CYAN)Frontend:$(NC)   $(FRONTEND_LOCAL_URL)"
-	@echo "   $(CYAN)Langflow:$(NC)   http://localhost:$${LANGFLOW_PORT:-7860}"
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then echo "   $(CYAN)Langflow:$(NC)   http://localhost:$${LANGFLOW_PORT:-7860}"; fi
 	@echo "   $(CYAN)OpenSearch:$(NC) http://localhost:$${OPENSEARCH_PORT:-9200}"
 	@echo "   $(CYAN)Dashboards:$(NC) http://localhost:$${OPENSEARCH_DASHBOARDS_PORT:-5601}"
 
 dev-local: ensure-langflow-data ensure-backend-volumes check-env ## Start infrastructure for local development
-	@echo "$(YELLOW)Building Langflow and OpenSearch images...$(NC)"
-	$(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.gpu.yml build langflow opensearch
+	@echo "$(YELLOW)Building local infrastructure images...$(NC)"
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.gpu.yml build $(LANGFLOW_BUILD_SERVICES)
 	@echo "$(YELLOW)Starting infrastructure only (for local development)...$(NC)"
-	$(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.host-backend.yml up -d opensearch dashboards langflow
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.host-backend.yml up -d $(LANGFLOW_INFRA_SERVICES)
 	@echo "$(PURPLE)Infrastructure started!$(NC)"
-	@echo "   $(CYAN)Langflow:$(NC)   http://localhost:$${LANGFLOW_PORT:-7860}"
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then echo "   $(CYAN)Langflow:$(NC)   http://localhost:$${LANGFLOW_PORT:-7860}"; fi
 	@echo "   $(CYAN)OpenSearch:$(NC) http://localhost:$${OPENSEARCH_PORT:-9200}"
 	@echo "   $(CYAN)Dashboards:$(NC) http://localhost:$${OPENSEARCH_DASHBOARDS_PORT:-5601}"
 	@echo ""
 	@echo "$(YELLOW)Now run 'make backend' and 'make frontend' in separate terminals$(NC)"
 
 dev-local-cpu: ensure-langflow-data ensure-backend-volumes check-env ## Start infrastructure for local development, with CPU only
-	@echo "$(YELLOW)Building Langflow and OpenSearch images (CPU)...$(NC)"
-	$(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.host-backend.yml build langflow opensearch
+	@echo "$(YELLOW)Building local infrastructure images (CPU)...$(NC)"
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.host-backend.yml build $(LANGFLOW_BUILD_SERVICES)
 	@echo "$(YELLOW)Starting infrastructure only (for local development)...$(NC)"
-	$(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.host-backend.yml up -d opensearch dashboards langflow
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.host-backend.yml up -d $(LANGFLOW_INFRA_SERVICES)
 	@echo "$(PURPLE)Infrastructure started!$(NC)"
-	@echo "   $(CYAN)Langflow:$(NC)   http://localhost:$${LANGFLOW_PORT:-7860}"
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then echo "   $(CYAN)Langflow:$(NC)   http://localhost:$${LANGFLOW_PORT:-7860}"; fi
 	@echo "   $(CYAN)OpenSearch:$(NC) http://localhost:$${OPENSEARCH_PORT:-9200}"
 	@echo "   $(CYAN)Dashboards:$(NC) http://localhost:$${OPENSEARCH_DASHBOARDS_PORT:-5601}"
 	@echo ""
@@ -599,74 +635,87 @@ dev-local-cpu: ensure-langflow-data ensure-backend-volumes check-env ## Start in
 #        make dev-branch BRANCH=feature-x REPO=https://github.com/myorg/langflow.git
 
 dev-branch: ensure-langflow-data ensure-backend-volumes check-env ## Build & run full stack with custom Langflow branch
-	@echo "$(YELLOW)Building Langflow from branch: $(BRANCH)$(NC)"
-	@echo "   $(CYAN)Repository:$(NC) $(REPO)"
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then \
+		echo "$(YELLOW)Building Langflow from branch: $(BRANCH)$(NC)"; \
+		echo "   $(CYAN)Repository:$(NC) $(REPO)"; \
+		echo ""; \
+		echo "$(YELLOW)This may take several minutes for the first build...$(NC)"; \
+		GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.dev.yml build langflow; \
+	fi
 	@echo ""
-	@echo "$(YELLOW)This may take several minutes for the first build...$(NC)"
-	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.dev.yml build langflow
-	@echo ""
-	@echo "$(YELLOW)Starting OpenRAG with custom Langflow build...$(NC)"
-	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.dev.yml up -d
+	@echo "$(YELLOW)Starting OpenRAG$(if $(filter true,$(LANGFLOW_DISABLED)), without Langflow,)$(NC)"
+	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.dev.yml up -d
 	@echo ""
 	@echo "$(PURPLE)Dev environment started!$(NC)"
-	@echo "   $(CYAN)Langflow ($(BRANCH)):$(NC) http://localhost:$${LANGFLOW_PORT:-7860}"
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then echo "   $(CYAN)Langflow ($(BRANCH)):$(NC) http://localhost:$${LANGFLOW_PORT:-7860}"; fi
 	@echo "   $(CYAN)Frontend:$(NC)              http://localhost:$${FRONTEND_PORT:-3000}"
 	@echo "   $(CYAN)OpenSearch:$(NC)            http://localhost:$${OPENSEARCH_PORT:-9200}"
 	@echo "   $(CYAN)Dashboards:$(NC)            http://localhost:$${OPENSEARCH_DASHBOARDS_PORT:-5601}"
 
 dev-branch-cpu: ensure-langflow-data ensure-backend-volumes check-env ## Build & run full stack with custom Langflow branch and CPU only mode
-	@echo "$(YELLOW)Building Langflow from branch: $(BRANCH)$(NC)"
-	@echo "   $(CYAN)Repository:$(NC) $(REPO)"
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then \
+		echo "$(YELLOW)Building Langflow from branch: $(BRANCH)$(NC)"; \
+		echo "   $(CYAN)Repository:$(NC) $(REPO)"; \
+		echo ""; \
+		echo "$(YELLOW)This may take several minutes for the first build...$(NC)"; \
+		GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.dev.yml build langflow; \
+	fi
 	@echo ""
-	@echo "$(YELLOW)This may take several minutes for the first build...$(NC)"
-	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.dev.yml build langflow
-	@echo ""
-	@echo "$(YELLOW)Starting OpenRAG (CPU only) with custom Langflow build...$(NC)"
-	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.dev.yml up -d
+	@echo "$(YELLOW)Starting OpenRAG (CPU only)$(if $(filter true,$(LANGFLOW_DISABLED)), without Langflow,)$(NC)"
+	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.dev.yml up -d
 	@echo ""
 	@echo "$(PURPLE)Dev environment started!$(NC)"
-	@echo "   $(CYAN)Langflow ($(BRANCH)):$(NC) http://localhost:$${LANGFLOW_PORT:-7860}"
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then echo "   $(CYAN)Langflow ($(BRANCH)):$(NC) http://localhost:$${LANGFLOW_PORT:-7860}"; fi
 	@echo "   $(CYAN)Frontend:$(NC)              http://localhost:$${FRONTEND_PORT:-3000}"
 	@echo "   $(CYAN)OpenSearch:$(NC)            http://localhost:$${OPENSEARCH_PORT:-9200}"
 	@echo "   $(CYAN)Dashboards:$(NC)            http://localhost:$${OPENSEARCH_DASHBOARDS_PORT:-5601}"
 
 dev-branch-local: ensure-langflow-data ensure-backend-volumes check-env ## Start infrastructure for local development with custom Langflow branch
-	@echo "$(YELLOW)Building Langflow from branch: $(BRANCH)$(NC)"
-	@echo "   $(CYAN)Repository:$(NC) $(REPO)"
-	@echo ""
-	@echo "$(YELLOW)This may take several minutes for the first build...$(NC)"
-	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.dev.yml build langflow
-	$(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.gpu.yml build opensearch
-	@echo "$(YELLOW)Starting infrastructure only (for local development) with custom Langflow build...$(NC)"
-	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.dev.yml -f docker-compose.host-backend.yml up -d opensearch dashboards langflow
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then \
+		echo "$(YELLOW)Building Langflow from branch: $(BRANCH)$(NC)"; \
+		echo "   $(CYAN)Repository:$(NC) $(REPO)"; \
+		echo ""; \
+		echo "$(YELLOW)This may take several minutes for the first build...$(NC)"; \
+		GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.dev.yml build langflow; \
+	fi
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.gpu.yml build opensearch
+	@echo "$(YELLOW)Starting infrastructure only (for local development)$(if $(filter true,$(LANGFLOW_DISABLED)), without Langflow,)$(NC)"
+	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.dev.yml -f docker-compose.host-backend.yml up -d $(LANGFLOW_INFRA_SERVICES)
 	@echo "$(PURPLE)Infrastructure started!$(NC)"
-	@echo "   $(CYAN)Langflow ($(BRANCH)):$(NC) http://localhost:$${LANGFLOW_PORT:-7860}"
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then echo "   $(CYAN)Langflow ($(BRANCH)):$(NC) http://localhost:$${LANGFLOW_PORT:-7860}"; fi
 	@echo "   $(CYAN)OpenSearch:$(NC)            http://localhost:$${OPENSEARCH_PORT:-9200}"
 	@echo "   $(CYAN)Dashboards:$(NC)            http://localhost:$${OPENSEARCH_DASHBOARDS_PORT:-5601}"
 	@echo ""
 	@echo "$(YELLOW)Now run 'make backend' and 'make frontend' in separate terminals$(NC)"
 
 dev-branch-local-cpu: ensure-langflow-data ensure-backend-volumes check-env ## Start infrastructure for local development, with CPU only and custom Langflow branch
-	@echo "$(YELLOW)Building Langflow from branch: $(BRANCH)$(NC)"
-	@echo "   $(CYAN)Repository:$(NC) $(REPO)"
-	@echo ""
-	@echo "$(YELLOW)This may take several minutes for the first build...$(NC)"
-	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.dev.yml build langflow
-	$(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.host-backend.yml build opensearch
-	@echo "$(YELLOW)Starting infrastructure only (for local development) with CPU only and custom Langflow build...$(NC)"
-	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.host-backend.yml up -d opensearch dashboards langflow
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then \
+		echo "$(YELLOW)Building Langflow from branch: $(BRANCH)$(NC)"; \
+		echo "   $(CYAN)Repository:$(NC) $(REPO)"; \
+		echo ""; \
+		echo "$(YELLOW)This may take several minutes for the first build...$(NC)"; \
+		GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.dev.yml build langflow; \
+	fi
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.host-backend.yml build opensearch
+	@echo "$(YELLOW)Starting infrastructure only (for local development, CPU only)$(if $(filter true,$(LANGFLOW_DISABLED)), without Langflow,)$(NC)"
+	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.host-backend.yml up -d $(LANGFLOW_INFRA_SERVICES)
 	@echo "$(PURPLE)Infrastructure started!$(NC)"
-	@echo "   $(CYAN)Langflow ($(BRANCH)):$(NC) http://localhost:$${LANGFLOW_PORT:-7860}"
+	@if [ "$(LANGFLOW_DISABLED)" != "true" ]; then echo "   $(CYAN)Langflow ($(BRANCH)):$(NC) http://localhost:$${LANGFLOW_PORT:-7860}"; fi
 	@echo "   $(CYAN)OpenSearch:$(NC)            http://localhost:$${OPENSEARCH_PORT:-9200}"
 	@echo "   $(CYAN)Dashboards:$(NC)            http://localhost:$${OPENSEARCH_DASHBOARDS_PORT:-5601}"
 	@echo ""
 	@echo "$(YELLOW)Now run 'make backend' and 'make frontend' in separate terminals$(NC)"
 
 build-langflow-dev: ## Build only the Langflow dev image (no cache)
+ifeq ($(LANGFLOW_DISABLED),true)
+	@echo "$(YELLOW)DISABLE_LANGFLOW=true; no Langflow image to build.$(NC)"
+
+else
 	@echo "$(YELLOW)Building Langflow dev image from branch: $(BRANCH)$(NC)"
 	@echo "   $(CYAN)Repository:$(NC) $(REPO)"
 	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) -f docker-compose.dev.yml build --no-cache langflow
 	@echo "$(PURPLE)Langflow dev image built!$(NC)"
+endif
 
 stop-dev: ## Stop dev environment containers
 	@echo "$(YELLOW)Stopping dev environment containers...$(NC)"
@@ -675,8 +724,8 @@ stop-dev: ## Stop dev environment containers
 
 restart-dev: ensure-langflow-data ensure-backend-volumes ## Restart dev environment
 	@echo "$(YELLOW)Restarting dev environment with branch: $(BRANCH)$(NC)"
-	$(COMPOSE_CMD) -f docker-compose.dev.yml down
-	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) -f docker-compose.dev.yml up -d
+	$(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.dev.yml down
+	GIT_BRANCH=$(BRANCH) GIT_REPO=$(REPO) $(COMPOSE_CMD) $(LANGFLOW_PROFILE) -f docker-compose.yml -f docker-compose.dev.yml up -d
 	@echo "$(PURPLE)Dev environment restarted!$(NC)"
 
 clean-dev: ## Stop dev containers and remove volumes
@@ -864,6 +913,13 @@ backend: ## Run backend locally
 	@$(call fix_backend_volume_ownership)
 	uv run python src/main.py
 
+backend-sharepoint-onprem: ## Run host backend with the opt-in SharePoint Server NTLM package
+	@echo "$(YELLOW)Starting backend with the SharePoint Server NTLM connector...$(NC)"
+	@if [ ! -f $(ENV_FILE) ]; then echo "$(RED)$(ENV_FILE) file not found. Copy .env.example to it first$(NC)"; exit 1; fi
+	@$(call fix_backend_volume_ownership)
+	OPENRAG_CONNECTOR_PLUGINS=sharepoint_onprem uv run --frozen \
+		--with-editable ./customer_connectors/sharepoint_onprem python src/main.py
+
 frontend: ## Run frontend locally
 	@echo "$(YELLOW)Starting frontend locally at $(FRONTEND_LOCAL_URL)...$(NC)"
 	@if [ ! -d "frontend/node_modules" ]; then echo "$(YELLOW)Installing frontend dependencies first...$(NC)"; cd frontend && npm install; fi
@@ -1029,6 +1085,15 @@ test-unit: ## Run unit tests only
 	@# the collection error is still reported and still fails the target.
 	uv run pytest tests/unit/ -v --continue-on-collection-errors
 	@echo "$(PURPLE)Unit tests complete.$(NC)"
+
+test-customer-connectors: ## Run customer connector plug-in tests (customer_connectors/)
+	@echo "$(YELLOW)Running customer connector plug-in tests...$(NC)"
+	@# The plug-in is not a backend dependency (absent from uv.lock). Layer it and
+	@# its requests-ntlm dependency over the locked environment for this run only,
+	@# leaving .venv untouched. CI (test-backend.yml) runs the same command.
+	uv run --locked --with-editable ./customer_connectors/sharepoint_onprem \
+		pytest customer_connectors -q
+	@echo "$(PURPLE)Customer connector plug-in tests complete.$(NC)"
 
 test-integration: ## Run integration tests (requires infrastructure)
 	@echo "$(CYAN)════════════════════════════════════════$(NC)"
@@ -1353,6 +1418,15 @@ CURRENT ?= $(OUTPUT_DIR)/results.json
 eval-validate: ## Check the retrieval eval corpus and questions (no stack needed)
 	cd $(EVAL_DIR) && uv run run_eval.py run --validate-only $(EVAL_ARGS)
 
+eval-check: ## Check that the stack at OPENRAG_URL is ready for a retrieval eval run (uploads nothing)
+	cd $(EVAL_DIR) && uv run run_eval.py check $(EVAL_ARGS)
+
+eval-cleanup: ## List documents interrupted retrieval eval runs left behind; CONFIRM=1 to delete them
+	cd $(EVAL_DIR) && uv run run_eval.py cleanup $(if $(filter 1 true yes,$(CONFIRM)),--yes) $(EVAL_ARGS)
+
+eval-answers: ## Score chat answers as well as retrieval (LLM calls); supports OUTPUT_DIR, BASELINE and EVAL_ARGS
+	cd $(EVAL_DIR) && uv run run_eval.py run --answers --output-dir $(OUTPUT_DIR) $(if $(BASELINE),--baseline $(BASELINE)) $(EVAL_ARGS)
+
 eval-run: ## Run the retrieval eval (requires running OpenRAG and OPENRAG_API_KEY); BASELINE=file to compare
 	cd $(EVAL_DIR) && uv run run_eval.py run --output-dir $(OUTPUT_DIR) $(if $(BASELINE),--baseline $(BASELINE)) $(EVAL_ARGS)
 
@@ -1361,8 +1435,11 @@ eval-baseline: ## Run the retrieval eval and save it as $(OUTPUT_DIR)/baseline.j
 	cd $(EVAL_DIR) && uv run run_eval.py run --output-dir $(OUTPUT_DIR) $(EVAL_ARGS) && cp $(OUTPUT_DIR)/results.json $(OUTPUT_DIR)/baseline.json
 	@echo "$(PURPLE)Saved $(EVAL_DIR)/$(OUTPUT_DIR)/baseline.json$(NC)"
 
-eval-compare: ## Compare two retrieval eval results files offline (BASELINE=..., CURRENT=...)
-	cd $(EVAL_DIR) && uv run run_eval.py compare $(or $(BASELINE),$(OUTPUT_DIR)/baseline.json) $(CURRENT)
+eval-compare: ## Compare two retrieval eval results files offline (BASELINE=..., CURRENT=..., HTML=report.html)
+	cd $(EVAL_DIR) && uv run run_eval.py compare $(or $(BASELINE),$(OUTPUT_DIR)/baseline.json) $(CURRENT) $(if $(HTML),--html $(HTML))
+
+eval-scores: ## Work out relevance-score thresholds from a retrieval eval run (RESULTS=..., BASELINE=... to compare)
+	cd $(EVAL_DIR) && uv run run_eval.py scores $(or $(RESULTS),$(CURRENT)) $(if $(BASELINE),--baseline $(BASELINE)) $(EVAL_ARGS)
 
 lint: ## Run linting checks
 	@echo "$(YELLOW)Running linting checks...$(NC)"

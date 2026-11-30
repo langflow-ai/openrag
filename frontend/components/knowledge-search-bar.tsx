@@ -7,6 +7,7 @@ import {
   useSyncAllConnectors,
   useSyncAllConnectorsPreview,
 } from "@/app/api/mutations/useSyncConnector";
+import { KnowledgeDateRangeFilter } from "@/components/knowledge-date-range-filter";
 import { KnowledgeDropdown } from "@/components/knowledge-dropdown";
 import { KnowledgeSearchInput } from "@/components/knowledge-search-input";
 import { KnowledgeSearchToolbar } from "@/components/knowledge-search-toolbar";
@@ -15,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { useIsCloudBrand } from "@/contexts/brand-context";
 import { useKnowledgeFilter } from "@/contexts/knowledge-filter-context";
 import { trackButton } from "@/lib/analytics";
+import { limitSearchInput } from "@/lib/limit-search-input";
 import { cn } from "@/lib/utils";
 import { filterAccentClasses } from "./knowledge-filter-panel";
 import { SyncConfirmDialog } from "./sync-confirm-dialog";
@@ -174,6 +176,7 @@ export const KnowledgeSearchBar = ({
           </span>
         </Button>
       </RequirePermission>
+      <KnowledgeDateRangeFilter />
       <div className="ml-auto">
         <KnowledgeDropdown />
       </div>
@@ -243,6 +246,7 @@ export const KnowledgeSearchBar = ({
           Delete
         </Button>
       )}
+      <KnowledgeDateRangeFilter />
       <div className="ml-auto">
         <KnowledgeDropdown />
       </div>
@@ -253,7 +257,11 @@ export const KnowledgeSearchBar = ({
     <>
       <KnowledgeSearchToolbar
         value={displayedValue}
-        onValueChange={controlled ? onSearch : setSearchQueryInput}
+        onValueChange={
+          controlled
+            ? onSearch
+            : (next) => setSearchQueryInput(limitSearchInput(next))
+        }
         onSubmit={handleSearch}
         onClear={handleReset}
         placeholder={placeholder}

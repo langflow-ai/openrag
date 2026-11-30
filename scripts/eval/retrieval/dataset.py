@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 REQUIRED_FIELDS = frozenset({"query", "expected_files"})
-OPTIONAL_FIELDS = frozenset({"id", "expected_text", "tags"})
+OPTIONAL_FIELDS = frozenset({"id", "expected_text", "expected_answer", "tags"})
 
 
 class DatasetError(ValueError):
@@ -29,6 +32,7 @@ class Query:
     expected_files: tuple[str, ...]
     expected_text: str | None = None
     tags: tuple[str, ...] = ()
+    expected_answer: str | None = None
 
 
 def list_corpus(corpus_dir: Path) -> list[str]:
@@ -87,6 +91,12 @@ def _parse_row(row: object, corpus_names: frozenset[str]) -> tuple[Query | None,
     ):
         problems.append("'expected_text' must be a non-empty string")
 
+    expected_answer = row.get("expected_answer")
+    if "expected_answer" in row and (
+        not isinstance(expected_answer, str) or not expected_answer.strip()
+    ):
+        problems.append("'expected_answer' must be a non-empty string")
+
     tags = row.get("tags", [])
     if tags != [] and not _is_string_list(tags):
         problems.append("'tags' must be a list of non-empty strings")
@@ -100,6 +110,7 @@ def _parse_row(row: object, corpus_names: frozenset[str]) -> tuple[Query | None,
             expected_files=tuple(expected_files),
             expected_text=expected_text,
             tags=tuple(tags),
+            expected_answer=expected_answer,
         ),
         [],
     )
@@ -110,11 +121,17 @@ def _normalize(text: str) -> str:
     return " ".join(text.casefold().split())
 
 
+# Cache marker for an expected file that is not UTF-8 text (a PDF, DOCX...).
+BINARY = "\0binary"
+
+
 def _snippet_problems(query: Query, corpus_dir: Path, cache: dict[str, str]) -> list[str]:
     """Expected files that do not contain the question's ``expected_text``.
 
     A snippet that is not in the source document can never be found in one of
-    its chunks, so the question would score zero on every run.
+    its chunks, so the question would score zero on every run. Files that are
+    not UTF-8 text, such as PDFs, cannot be read here; for those the snippet is
+    only checked at run time, against the text search returns.
     """
     if query.expected_text is None:
         return []
@@ -122,7 +139,12 @@ def _snippet_problems(query: Query, corpus_dir: Path, cache: dict[str, str]) -> 
     problems = []
     for name in query.expected_files:
         if name not in cache:
-            cache[name] = _normalize((corpus_dir / name).read_text(encoding="utf-8"))
+            try:
+                cache[name] = _normalize((corpus_dir / name).read_text(encoding="utf-8"))
+            except UnicodeDecodeError:
+                cache[name] = BINARY
+        if cache[name] is BINARY:
+            continue
         if needle not in cache[name]:
             problems.append(f"'expected_text' {query.expected_text!r} does not appear in {name}")
     return problems
@@ -193,3 +215,71 @@ def hash_corpus(corpus_dir: Path, corpus_names: list[str]) -> str:
         digest.update(hash_file(corpus_dir / name).encode("ascii"))
         digest.update(b"\n")
     return digest.hexdigest()
+
+
+# Every run uploads its documents as ``eval-<8 hex digits>-<corpus filename>``.
+RUN_ID_PATTERN = re.compile(r"^(eval-[0-9a-f]{8})-(.+)$")
+
+
+@dataclass(frozen=True)
+class Leftover:
+    """A document an earlier run uploaded and did not delete."""
+
+    filename: str
+    run_id: str
+    indexed_time: datetime | None  # None when the stack's timestamp could not be read
+
+
+def _parse_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def find_leftovers(
+    files: Iterable[tuple[str, str | None]], corpus_names: Collection[str]
+) -> list[Leftover]:
+    """Pick the eval uploads out of ``(filename, indexed_time)`` pairs from the stack.
+
+    A file counts only when its name is a run prefix followed by a corpus
+    filename, so a user document that merely starts with ``eval-`` is never
+    matched.
+    """
+    leftovers = []
+    for filename, indexed_time in files:
+        match = RUN_ID_PATTERN.match(filename)
+        if match and match.group(2) in corpus_names:
+            leftovers.append(Leftover(filename, match.group(1), _parse_time(indexed_time)))
+    return sorted(leftovers, key=lambda item: (item.run_id, item.filename))
+
+
+def old_enough(leftover: Leftover, now: datetime, min_age: timedelta) -> bool:
+    """Whether a leftover is old enough to delete safely.
+
+    A recent upload may belong to a run that is still going, possibly someone
+    else's on a shared stack, and a file without a readable timestamp cannot be
+    shown to be old, so both are kept.
+    """
+    return leftover.indexed_time is not None and now - leftover.indexed_time >= min_age
+
+
+def retrieval_queries_hash(path: Path) -> str:
+    """Hash the legacy question file without additive answer references.
+
+    Rows with no answer reference keep their exact bytes. Answer-labeled rows
+    use the existing JSONL formatting, so the tracked phase-1 baseline remains
+    comparable. The full file hash is recorded separately for provenance.
+    """
+    lines = []
+    for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+        if line.strip():
+            row = json.loads(line)
+            if "expected_answer" in row:
+                del row["expected_answer"]
+                line = json.dumps(row, ensure_ascii=False) + ("\n" if line.endswith("\n") else "")
+        lines.append(line)
+    return hashlib.sha256("".join(lines).encode()).hexdigest()

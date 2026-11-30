@@ -5,8 +5,8 @@ import threading
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+import agentd.patch as agentd_patch
 import httpx
-from agentd.patch import patch_openai_with_mcp
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from opensearchpy import AsyncOpenSearch
@@ -18,15 +18,23 @@ from utils.container_utils import determine_docling_host, get_container_host
 from utils.embedding_fields import build_knn_vector_field
 from utils.env_utils import get_env_float, get_env_int, get_env_set
 from utils.logging_config import get_logger
+from utils.openai_compat import install_agentd_response_event_compat
 from utils.upload_limits import max_upload_mb_from_env
 
 # Import configuration manager
 from .config_manager import config_manager
 
+DISABLE_LANGFLOW_ENV_VALUE = os.environ.get("DISABLE_LANGFLOW")
 load_dotenv(override=False)
 load_dotenv("../", override=False)
 
 logger = get_logger(__name__)
+
+# agentd builds Responses stream events with a model shape older than the
+# installed OpenAI SDK expects. Patch before the first patched client is built,
+# otherwise langflowless streaming chat dies on the first tool call.
+install_agentd_response_event_compat(agentd_patch)
+patch_openai_with_mcp = agentd_patch.patch_openai_with_mcp
 
 
 def get_legacy_embedding_provider_map_json() -> str | None:
@@ -132,6 +140,36 @@ LANGFLOW_URL = os.getenv("LANGFLOW_URL", f"http://localhost:{LANGFLOW_PORT}")
 # Optional: public URL for browser links (e.g., http://localhost:7860)
 LANGFLOW_PUBLIC_URL = os.getenv("LANGFLOW_PUBLIC_URL")
 LANGFLOW_CHAT_FLOW_ID = os.getenv("LANGFLOW_CHAT_FLOW_ID") or "1098eea1-6649-4e1d-aed1-b77249fb8dd0"
+
+
+DISABLE_LANGFLOW = (DISABLE_LANGFLOW_ENV_VALUE or "false").strip().lower() in (
+    "true",
+    "1",
+    "yes",
+)
+
+
+def get_disable_langflow_env_value() -> str | None:
+    """Return the process-level master override.
+
+    TUI .env parsing is intentionally non-mutating, so this remains the value
+    supplied by the process rather than a value from a previously loaded file.
+    """
+
+    return DISABLE_LANGFLOW_ENV_VALUE
+
+
+def get_process_environment() -> dict[str, str]:
+    """Return a copy of the inherited process environment for TUI consumers."""
+
+    return dict(os.environ)
+
+
+DISABLE_CHAT_WITH_LANGFLOW = os.getenv("DISABLE_CHAT_WITH_LANGFLOW", "false").lower() in (
+    "true",
+    "1",
+    "yes",
+)
 LANGFLOW_INGEST_FLOW_ID = (
     os.getenv("LANGFLOW_INGEST_FLOW_ID") or "5488df7c-b93f-4f87-a446-b67028bc0813"
 )
@@ -344,6 +382,19 @@ def is_dev_azure_blob_enabled() -> bool:
     return raw in ("true", "1", "yes", "on")
 
 
+def get_connector_plugin_allowlist() -> frozenset[str]:
+    """Operator allowlist of customer connector plugins to load.
+
+    ``OPENRAG_CONNECTOR_PLUGINS`` is a comma-separated list of
+    ``openrag.connectors.v1`` entry-point names (empty or unset = none). Read
+    at call time: the registry resolves it once at startup, and installed
+    wheels that are not listed are never imported. Names are validated by the
+    registry, which fails startup on an unknown or uninstalled entry.
+    """
+    raw = os.getenv("OPENRAG_CONNECTOR_PLUGINS", "")
+    return frozenset(name.strip() for name in raw.split(",") if name.strip())
+
+
 def is_dev_aws_s3_enabled() -> bool:
     """Local dev: enable the AWS S3 connector without IBM_AUTH_ENABLED.
 
@@ -392,6 +443,18 @@ def is_ingest_preview_flag_enabled() -> bool:
     by ``utils.ingest_preview_flag.is_ingest_preview_enabled()``.
     """
     raw = os.getenv("OPENRAG_INGEST_PREVIEW_ENABLED", "false").strip().lower()
+    return raw in ("true", "1", "yes", "on")
+
+
+def is_date_range_v2_flag_enabled() -> bool:
+    """Raw opt-in flag for the date range v2 experience.
+
+    Read per-call from the environment. Note that a running process does not see
+    its environment change, so turning the flag off still requires a restart or
+    redeploy. Run-mode gating is applied by
+    ``utils.date_range_flag.is_date_range_v2_enabled()``.
+    """
+    raw = os.getenv("OPENRAG_DATE_RANGE_V2_ENABLED", "false").strip().lower()
     return raw in ("true", "1", "yes", "on")
 
 
@@ -722,6 +785,37 @@ DISABLE_INGEST_WITH_LANGFLOW = os.getenv("DISABLE_INGEST_WITH_LANGFLOW", "false"
     "1",
     "yes",
 )
+
+# Generate nudges (suggested prompts) with one LLM gateway call instead of the
+# Langflow nudges flow. Part of running OpenRAG without Langflow.
+DISABLE_NUDGES_WITH_LANGFLOW = os.getenv("DISABLE_NUDGES_WITH_LANGFLOW", "false").lower() in (
+    "true",
+    "1",
+    "yes",
+)
+
+
+def is_langflow_env_disabled() -> bool:
+    """Whether deployment configuration makes Langflow unavailable.
+
+    The master switch is intentionally stronger than the legacy feature flags.
+    The legacy trio remains supported as a backwards-compatible no-Langflow
+    deployment declaration.
+    """
+
+    return DISABLE_LANGFLOW or (
+        DISABLE_CHAT_WITH_LANGFLOW and DISABLE_INGEST_WITH_LANGFLOW and DISABLE_NUDGES_WITH_LANGFLOW
+    )
+
+
+def is_langflow_disabled(config=None) -> bool:
+    """Whether this process must avoid every Langflow dependency."""
+
+    if is_langflow_env_disabled():
+        return True
+    if config is None:
+        config = get_openrag_config()
+    return getattr(config, "disable_langflow", False) is True
 
 
 def embedding_overflow_policy() -> str:
@@ -1268,6 +1362,10 @@ class AppClients:
 
         self._docling_service = DoclingService(httpx_client=self.docling_http_client)
 
+        if is_langflow_disabled():
+            logger.info("Langflow disabled; skipping Langflow client setup")
+            return self
+
         # Initialize Langflow HTTP client with extended timeouts for large documents
         # Must be created before wait_for_langflow / get_langflow_api_key
         # Use explicit timeout configuration to handle large PDF ingestion (300+ pages)
@@ -1348,6 +1446,8 @@ class AppClients:
 
     async def ensure_langflow_client(self):
         """Ensure Langflow client exists; try to generate key and create client lazily."""
+        if is_langflow_disabled():
+            return None
         if self.langflow_client is not None:
             return self.langflow_client
         # Try generating key again (with retries)
@@ -2193,7 +2293,7 @@ def get_embedding_model() -> str:
     """Return the currently configured embedding model."""
     return get_openrag_config().knowledge.embedding_model or (
         OPENAI_DEFAULT_EMBEDDING_MODEL
-        if get_openrag_config().knowledge.disable_ingest_with_langflow
+        if get_openrag_config().knowledge.disable_ingest_with_langflow or is_langflow_disabled()
         else ""
     )
 

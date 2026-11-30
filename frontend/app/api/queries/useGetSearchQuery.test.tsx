@@ -5,6 +5,7 @@ import { server } from "@/test-utils/msw/server";
 import { createQueryWrapper, renderHook, waitFor } from "@/test-utils/render";
 import {
   type ChunkResult,
+  resolveScoreThreshold,
   type SearchPayload,
   type SearchResultDisplayOptions,
   useGetSearchQuery,
@@ -66,9 +67,10 @@ async function runSearch(
   query: string,
   data?: ParsedQueryData | null,
   displayOptions?: SearchResultDisplayOptions,
+  dateRange?: { createdAfter?: string; createdBefore?: string },
 ) {
   const rendered = renderHook(
-    () => useGetSearchQuery(query, data, undefined, displayOptions),
+    () => useGetSearchQuery(query, data, undefined, displayOptions, dateRange),
     {
       wrapper: createQueryWrapper(),
     },
@@ -467,5 +469,62 @@ describe("useGetSearchQuery", () => {
       // retry: false is set explicitly so errors show immediately.
       expect(calls).toBe(1);
     });
+  });
+
+  describe("date bounds", () => {
+    const AFTER = "2026-10-07T07:00:00.000Z";
+    const BEFORE = "2026-10-11T06:59:59.999999Z";
+    const saved = () =>
+      queryData({
+        filters: {
+          data_sources: [],
+          document_types: ["application/pdf"],
+          owners: [],
+          connector_types: [],
+          created_after: AFTER,
+          created_before: BEFORE,
+        },
+      });
+
+    it("sends the effective bounds beside the PDF filter", async () => {
+      const seen = serveSearch({ results: [] });
+      await runSearch("term", saved(), undefined, {
+        createdAfter: AFTER,
+        createdBefore: BEFORE,
+      });
+      expect(seen.payload?.filters).toEqual({
+        document_types: ["application/pdf"],
+      });
+      expect(seen.payload?.created_after).toBe(AFTER);
+      expect(seen.payload?.created_before).toBe(BEFORE);
+    });
+
+    it("does not fall back to saved dates when the range was cleared", async () => {
+      const seen = serveSearch({ results: [] });
+      await runSearch("term", saved(), undefined, {});
+      expect(seen.payload?.created_after).toBeUndefined();
+      expect(seen.payload?.created_before).toBeUndefined();
+      expect(JSON.stringify(seen.payload)).not.toContain("created_");
+    });
+  });
+});
+
+describe("resolveScoreThreshold", () => {
+  it("lowers the threshold to 1.0 for a short single token", () => {
+    expect(resolveScoreThreshold("docl", 1.25)).toBe(1.0);
+    expect(resolveScoreThreshold("  ab ", 3)).toBe(1.0);
+  });
+
+  it("never raises a threshold that is already below 1.0", () => {
+    expect(resolveScoreThreshold("docl", 0.5)).toBe(0.5);
+  });
+
+  it.each([
+    ["docling", "longer than four characters"],
+    ["a b", "more than one token"],
+    ["*", "the wildcard"],
+    ["", "empty"],
+  ])("keeps the base threshold for %j (%s)", (query) => {
+    expect(resolveScoreThreshold(query, 1.25)).toBe(1.25);
   });
 });

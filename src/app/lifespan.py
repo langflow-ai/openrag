@@ -10,6 +10,7 @@ production (the ASGI server drives it) and in tests (which enter/exit
 """
 
 import asyncio
+from collections.abc import Callable
 
 from fastapi import FastAPI
 
@@ -27,6 +28,7 @@ from config.settings import (
     get_openrag_service_token,
     get_opensearch_password,
     get_opensearch_username,
+    is_langflow_disabled,
 )
 from services.startup_orchestrator import startup_tasks
 from utils.logging_config import get_logger, log_bootstrap_env
@@ -82,6 +84,9 @@ async def _periodic_backup(services):
             await asyncio.sleep(5 * 60)
 
             config = get_openrag_config()
+            if is_langflow_disabled(config):
+                logger.debug("Langflow disabled; skipping periodic flow backup")
+                continue
             if not config.edited:
                 logger.debug("Onboarding not completed yet, skipping periodic backup")
                 continue
@@ -141,6 +146,55 @@ async def _periodic_webhook_renewal(services):
         except Exception as e:
             logger.error(f"Error in webhook renewal task: {str(e)}")
         await asyncio.sleep(WEBHOOK_RENEWAL_INTERVAL_SECONDS)
+
+
+async def _migrate_langflow_history_in_background() -> None:
+    """Import legacy Langflow messages without delaying application readiness."""
+    try:
+        from db.engine import SessionLocal
+        from db.migrations_runtime import run_langflow_history_migration
+
+        if SessionLocal is None:
+            logger.warning("Skipping Langflow history import: database is unavailable")
+            return
+        async with SessionLocal() as session:
+            await run_langflow_history_migration(session)
+            await session.commit()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Background Langflow history import failed", error=str(exc))
+
+
+def ensure_langflow_maintenance_tasks(app: FastAPI) -> None:
+    """Start Langflow-only maintenance exactly once while Langflow is enabled."""
+
+    if is_langflow_disabled():
+        return
+
+    tasks = getattr(app.state, "langflow_maintenance_tasks", {})
+    app.state.langflow_maintenance_tasks = tasks
+    task_specs = {
+        "backup": lambda: _periodic_backup(app.state.services),
+        "history_migration": _migrate_langflow_history_in_background,
+    }
+
+    def remove_completed_task(task_name: str) -> Callable[[asyncio.Task], None]:
+        def callback(completed: asyncio.Task) -> None:
+            if tasks.get(task_name) is completed:
+                tasks.pop(task_name, None)
+
+        return callback
+
+    for name, factory in task_specs.items():
+        existing = tasks.get(name)
+        if existing is not None and not existing.done():
+            continue
+        task = asyncio.create_task(factory())
+        tasks[name] = task
+        app.state.background_tasks.add(task)
+        task.add_done_callback(app.state.background_tasks.discard)
+        task.add_done_callback(remove_completed_task(name))
 
 
 async def run_startup(app: FastAPI):
@@ -228,7 +282,7 @@ async def run_startup(app: FastAPI):
 
         if _SL is not None:
             async with _SL() as _session:
-                await run_runtime_migration(_session)
+                await run_runtime_migration(_session, run_langflow_history=False)
                 await _session.commit()
     except Exception as e:
         logger.error("Runtime DB migration failed", error=str(e))
@@ -362,10 +416,10 @@ async def run_startup(app: FastAPI):
     # Start periodic task cleanup scheduler
     services["task_service"].start_cleanup_scheduler()
 
-    # Start periodic flow backup task (every 5 minutes)
-    backup_task = asyncio.create_task(_periodic_backup(services))
-    app.state.background_tasks.add(backup_task)
-    backup_task.add_done_callback(app.state.background_tasks.discard)
+    if is_langflow_disabled():
+        logger.info("Langflow is disabled; skipping flow backup and history migration tasks")
+    else:
+        ensure_langflow_maintenance_tasks(app)
 
     # Start periodic webhook subscription renewal task
     renewal_task = asyncio.create_task(_periodic_webhook_renewal(services))

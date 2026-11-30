@@ -10,12 +10,18 @@ Standard library only, so it can be unit-tested without the SDK or a stack.
 
 from __future__ import annotations
 
+import importlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+
+# Imported both as a top-level script module (run_eval.py) and from the
+# scripts.eval.retrieval package (the tests); see html_report.py.
+diagnose = importlib.import_module(f"{__package__}.diagnose" if __package__ else "diagnose")
 
 SCHEMA_VERSION = 1
 EPSILON = 1e-9
@@ -64,19 +70,40 @@ def load_results(path: Path) -> dict[str, Any]:
     return data
 
 
+# A JSON array of numbers that json.dumps(indent=...) spread over several lines.
+# JSON strings cannot hold a raw newline, so this never matches inside a string.
+# Each part can match only one way: indentation is spaces only, which is all
+# json.dumps emits after a newline, and a number is one run of number
+# characters. That keeps a failed match linear instead of backtracking.
+_NUMBER_ARRAY = re.compile(r"\[\n *([-0-9.eE+]+(?:,\n *[-0-9.eE+]+)*)\n *\]")
+_ITEM_BREAK = re.compile(r",\n *")
+
+
+def dumps(results: Mapping[str, Any]) -> str:
+    """Indented JSON with each array of numbers on one line.
+
+    Chunk scores are thousands of short ``[file rank, score]`` pairs, which
+    plain indentation would spread over several lines each.
+    """
+    text = json.dumps(results, indent=2)
+    return _NUMBER_ARRAY.sub(lambda m: "[" + _ITEM_BREAK.sub(", ", m.group(1)) + "]", text) + "\n"
+
+
 def write_results(
     results: Mapping[str, Any],
     summary: str,
     output_dir: Path,
     started_at: datetime,
+    html: str | None = None,
 ) -> list[Path]:
-    """Write results and summary twice: as the latest run and as a timestamped copy."""
+    """Write results, summary and the HTML report twice: as the latest run and a timestamped copy."""
     stamp = started_at.astimezone(UTC).strftime("%Y%m%d_%H%M%S")
     output_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
     for stem, suffix, content in (
-        ("results", ".json", json.dumps(results, indent=2) + "\n"),
+        ("results", ".json", dumps(results)),
         ("summary", ".md", summary),
+        *((("report", ".html", html),) if html is not None else ()),
     ):
         for path in (output_dir / f"{stem}{suffix}", output_dir / f"{stem}_{stamp}{suffix}"):
             path.write_text(content, encoding="utf-8")
@@ -123,15 +150,40 @@ def _snippet_missing(query: Mapping[str, Any]) -> list[str]:
     ]
 
 
-def _mismatch_warnings(baseline: Mapping[str, Any], current: Mapping[str, Any]) -> list[str]:
+def _run_field_mismatches(
+    base_run: Mapping[str, Any],
+    cur_run: Mapping[str, Any],
+    fields: Sequence[tuple[str, str]],
+) -> list[str]:
     warnings: list[str] = []
-    base_run, cur_run = baseline["run"], current["run"]
-    for field, label in _COMPARABLE_RUN_FIELDS:
-        if base_run.get(field) != cur_run.get(field):
+    for field, label in fields:
+        base_value = base_run.get(field)
+        cur_value = cur_run.get(field)
+        if field == "queries_hash":
+            # Answer references do not change retrieval, so prefer the hash
+            # that leaves them out.
+            base_value = base_run.get("retrieval_queries_hash", base_value)
+            cur_value = cur_run.get("retrieval_queries_hash", cur_value)
+        if base_value != cur_value:
             warnings.append(
                 f"The {label} differs between the runs "
                 f"(baseline {_short(base_run.get(field))}, current {_short(cur_run.get(field))})."
             )
+    return warnings
+
+
+def dataset_mismatches(base_run: Mapping[str, Any], cur_run: Mapping[str, Any]) -> list[str]:
+    """Why two runs did not score the same corpus and questions, empty when they did.
+
+    Unlike a baseline diff, a threshold comparison expects the scoring, the
+    settings and the label to differ, so only the dataset is checked.
+    """
+    return _run_field_mismatches(base_run, cur_run, _COMPARABLE_RUN_FIELDS[:2])
+
+
+def _mismatch_warnings(baseline: Mapping[str, Any], current: Mapping[str, Any]) -> list[str]:
+    base_run, cur_run = baseline["run"], current["run"]
+    warnings = _run_field_mismatches(base_run, cur_run, _COMPARABLE_RUN_FIELDS)
     base_settings = baseline.get("settings") or {}
     cur_settings = current.get("settings") or {}
     if not base_settings or not cur_settings:
@@ -205,6 +257,7 @@ def diff_results(
                 "baseline": _snippet_missing(base),
                 "current": _snippet_missing(cur),
             },
+            "passage": {"baseline": _passage(base), "current": _passage(cur)},
         }
         (improved if direction > 0 else regressed).append(entry)
 
@@ -229,6 +282,47 @@ def diff_results(
             f"The baseline has no recall@{current['run']['primary_k']}, "
             f"so questions are compared on recall@{k}."
         )
+    # Notes are informational. Unlike warnings, they do not make the file scores
+    # incomparable, so the recall gate and baseline promotion ignore them.
+    notes: list[str] = []
+    base_label, cur_label = baseline["run"].get("label"), current["run"].get("label")
+    if base_label != cur_label:
+        notes.append(
+            f"The runs are labeled differently (baseline {base_label!r}, current {cur_label!r})."
+        )
+    if "passage_mrr" in cur_overall and "passage_mrr" not in base_overall:
+        notes.append(
+            "The baseline has no passage scores, so only file scores are compared. "
+            "Rerun the baseline to compare passages."
+        )
+    answer_changes = []
+    base_answers = any("answer" in q for q in baseline["queries"])
+    cur_answers = any("answer" in q for q in current["queries"])
+    if base_answers != cur_answers:
+        notes.append("Only one run has answer scores; answer quality cannot be compared.")
+    if base_answers and cur_answers:
+        if baseline.get("answer_settings") != current.get("answer_settings"):
+            notes.append(
+                "Answer settings differ (agent, prompt, judge or retrieval limit); answer scores may not be comparable."
+            )
+        for query_id, cur in cur_by_id.items():
+            base = base_by_id.get(query_id, {})
+            before = (base.get("answer", {}).get("judgement") or {}).get("correctness")
+            after = (cur.get("answer", {}).get("judgement") or {}).get("correctness")
+            if before is not None and after is not None and abs(after - before) >= 1:
+                answer_changes.append(
+                    {
+                        "id": query_id,
+                        "query": cur["query"],
+                        "baseline": before,
+                        "current": after,
+                        "delta": after - before,
+                    }
+                )
+    if (base_answers or cur_answers) and baseline["run"].get("queries_hash") != current["run"].get(
+        "queries_hash"
+    ):
+        notes.append("The full question file differs; answer references may have changed.")
     if added or removed:
         warnings.append(
             "The runs do not cover the same questions, so the aggregate deltas "
@@ -240,7 +334,9 @@ def diff_results(
         "current_run_id": current["run"].get("run_id"),
         "compare_metrics": metrics,
         "warnings": warnings,
+        "notes": notes,
         "aggregate": aggregate,
+        "answer_changes": answer_changes,
         "regressed": regressed,
         "improved": improved,
         "unchanged": unchanged,
@@ -249,14 +345,100 @@ def diff_results(
     }
 
 
+def recall_drop(diff: Mapping[str, Any]) -> float:
+    """How far the average recall fell at the compared cutoff; 0 if it held or rose."""
+    name = diff["compare_metrics"][0]
+    return max(0.0, -diff["aggregate"][name]["delta"])
+
+
+def recall_gate_failure(diff: Mapping[str, Any], max_drop: float) -> str | None:
+    """Why the recall gate fails, or None when it passes.
+
+    The gate fails when the runs are not like for like, because a score that
+    held up between two different setups says nothing about the search.
+    """
+    if diff["warnings"]:
+        return "the runs are not comparable, so recall cannot be checked: " + " ".join(
+            diff["warnings"]
+        )
+    drop = recall_drop(diff)
+    if drop > max_drop:
+        return (
+            f"average {diff['compare_metrics'][0]} fell by {drop:.3f}, "
+            f"more than the allowed {max_drop:.3f}"
+        )
+    return None
+
+
+def promotion_decision(
+    baseline: Mapping[str, Any] | None,
+    current: Mapping[str, Any],
+    min_gain: float = 0.0,
+) -> tuple[bool, str]:
+    """Whether ``current`` should replace ``baseline`` as the reference.
+
+    Yes when there is no baseline yet, or when average recall at the compared
+    cutoff rose by more than ``min_gain``. A pair that is not like for like
+    (different corpus, questions, cutoffs or stack settings) is never promoted,
+    because the gain would not mean the search got better. A run that did not
+    record the stack settings is never promoted either, since later runs could
+    not tell whether they match it.
+    """
+    if not current.get("settings"):
+        return False, "this run did not record the stack settings, so it cannot be a baseline"
+    if baseline is None:
+        return True, "no baseline yet"
+    if not baseline.get("settings"):
+        return (
+            False,
+            "the baseline did not record the stack settings, so the runs cannot be compared",
+        )
+    diff = diff_results(baseline, current)
+    if diff["warnings"]:
+        return False, "the runs are not comparable: " + " ".join(diff["warnings"])
+    name = diff["compare_metrics"][0]
+    gain = diff["aggregate"][name]["delta"]
+    if gain > min_gain:
+        return True, f"average {name} rose by {gain:.3f}"
+    return False, f"average {name} changed by {gain:+.3f}, which is not above {min_gain:.3f}"
+
+
 def _cell(text: object) -> str:
     return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+def lower_is_better(metric: str) -> bool:
+    """Metrics where a drop is the improvement."""
+    return metric.startswith("noise@")
 
 
 def _label(metric: str) -> str:
     if metric in ("mrr", "reciprocal_rank"):
         return "MRR" if metric == "mrr" else "Reciprocal rank"
-    return metric.replace("ndcg", "nDCG")
+    if metric in ("passage_mrr", "passage_rr"):
+        return "Passage MRR" if metric == "passage_mrr" else "Passage reciprocal rank"
+    answer_labels = {
+        "answer_cited": "Cites expected file",
+        "answer_has_phrase": "Contains answer phrase",
+        "answer_correct": "Answer correctness",
+        "answer_grounded": "Answer groundedness",
+    }
+    if metric in answer_labels:
+        return answer_labels[metric]
+    return (
+        metric.replace("ndcg", "nDCG")
+        .replace("passage_hit", "passage hit")
+        .replace("context_precision", "context precision")
+        .replace("capped_recall", "capped recall")
+    )
+
+
+def _passage(query: Mapping[str, Any]) -> str:
+    """Where the answer chunk ranked, for a question with an expected_text."""
+    if "passage_rank" not in query:
+        return "n/a"
+    rank = query["passage_rank"]
+    return "not returned" if rank is None else f"#{rank}"
 
 
 def _ranks(ranks: Mapping[str, int | None], snippet_missing: Sequence[str] = ()) -> str:
@@ -272,8 +454,10 @@ def _ranks(ranks: Mapping[str, int | None], snippet_missing: Sequence[str] = ())
 
 def _changed_table(entries: Sequence[Mapping[str, Any]], metrics: Sequence[str]) -> list[str]:
     lines = [
-        "| ID | Query | " + " | ".join(_label(m) for m in metrics) + " | Expected file ranks |",
-        "|---|---|" + "---|" * len(metrics) + "---|",
+        "| ID | Query | "
+        + " | ".join(_label(m) for m in metrics)
+        + " | Expected file ranks | Answer chunk rank |",
+        "|---|---|" + "---|" * len(metrics) + "---|---|",
     ]
     for entry in entries:
         cells = []
@@ -286,10 +470,12 @@ def _changed_table(entries: Sequence[Mapping[str, Any]], metrics: Sequence[str])
         missing = entry.get("snippet_missing", {})
         before = _ranks(ranks["baseline"], missing.get("baseline", ()))
         after = _ranks(ranks["current"], missing.get("current", ()))
+        passage = entry.get("passage", {})
         lines.append(
             f"| {_cell(entry['id'])} | {_cell(entry['query'])} | "
             + " | ".join(cells)
-            + f" | {_cell(before)} → {_cell(after)} |"
+            + f" | {_cell(before)} → {_cell(after)} "
+            + f"| {passage.get('baseline', 'n/a')} → {passage.get('current', 'n/a')} |"
         )
     return lines
 
@@ -309,13 +495,28 @@ def render_diff(diff: Mapping[str, Any]) -> str:
     ]
     for warning in diff["warnings"]:
         lines.append(f"> **Warning:** {warning}")
-    if diff["warnings"]:
+    for note in diff.get("notes", ()):
+        lines.append(f"> **Note:** {note}")
+    if diff["warnings"] or diff.get("notes"):
         lines.append("")
 
     lines += [f"### Regressed ({len(regressed)})", ""]
     lines += _changed_table(regressed, metrics) if regressed else ["No question regressed."]
     lines += ["", f"### Improved ({len(improved)})", ""]
     lines += _changed_table(improved, metrics) if improved else ["No question improved."]
+
+    if diff.get("answer_changes"):
+        lines += [
+            "",
+            "### Answer correctness changes (0–2)",
+            "",
+            "| ID | Question | Baseline | Current |",
+            "|---|---|---|---|",
+        ]
+        for entry in sorted(diff["answer_changes"], key=lambda item: item["delta"]):
+            lines.append(
+                f"| {_cell(entry['id'])} | {_cell(entry['query'])} | {entry['baseline']} | {entry['current']} |"
+            )
 
     if diff["aggregate"]:
         lines += [
@@ -350,6 +551,106 @@ def _settings_line(results: Mapping[str, Any]) -> str:
     )
 
 
+def _scores_line(results: Mapping[str, Any]) -> list[str]:
+    values = [pair[1] for q in results["queries"] for pair in q.get("chunk_scores") or ()]
+    if not values:
+        return []
+    return [
+        f"- **Chunk scores:** {len(values)} recorded, from {min(values):.4f} to "
+        f"{max(values):.4f}; `run_eval.py scores` tests thresholds on them"
+    ]
+
+
+def _diagnosis_detail(query: Mapping[str, Any]) -> str:
+    """The expected files behind a question's miss class, with where they landed."""
+    diagnosis = query["diagnosis"]
+    files = diagnose.chunk_files(query)
+    answers = diagnose.first_answer_positions(query, files)
+    parts = []
+    for name, cls in diagnosis["files"].items():
+        if cls is None:
+            continue
+        if cls == diagnose.PARAGRAPH_MISSED:
+            where = f"answer chunk #{answers[name]}" if name in answers else "answer not returned"
+        else:
+            where = f"first chunk #{files.index(name) + 1}" if name in files else "not returned"
+        parts.append(f"{name}: {where}")
+    return ", ".join(parts)
+
+
+def _meaning(miss_class: str, k: int) -> str:
+    return diagnose.MISS_MEANINGS[miss_class].replace("top k", f"top {k}")
+
+
+def render_diagnosis(results: Mapping[str, Any]) -> str:
+    """Markdown section on why questions missed, or "" for a run without a diagnosis."""
+    summary = results.get("diagnosis")
+    if not summary:
+        return ""
+    k = summary["k"]
+    overall = summary["overall"]
+    lines = [
+        f"## Why questions missed (top {k} chunks)",
+        "",
+        f"The context a chat answer is built from is the top {k} chunks, so each question is "
+        f"checked there: {overall['questions'] - sum(overall[c] for c in diagnose.MISS_CLASSES)} "
+        f"of {overall['questions']} have every expected file and answer chunk in it.",
+        "",
+        "| Cause | Questions | What it means |",
+        "|---|---|---|",
+    ]
+    lines += [
+        f"| {diagnose.MISS_LABELS[cls]} | {overall[cls]} | {_meaning(cls, k)} |"
+        for cls in diagnose.MISS_CLASSES
+    ]
+    if summary.get("skipped"):
+        lines += ["", f"{summary['skipped']} questions had no chunk scores and were skipped."]
+    if summary["by_tag"]:
+        lines += [
+            "",
+            "### By tag",
+            "",
+            "| Tag | Questions | "
+            + " | ".join(diagnose.MISS_LABELS[c] for c in diagnose.MISS_CLASSES)
+            + " |",
+            "|---|---|" + "---|" * len(diagnose.MISS_CLASSES),
+        ]
+        for tag, counts in summary["by_tag"].items():
+            lines.append(
+                f"| {_cell(tag)} | {counts['questions']} | "
+                + " | ".join(str(counts[c]) for c in diagnose.MISS_CLASSES)
+                + " |"
+            )
+    flagged = [q for q in results["queries"] if (q.get("diagnosis") or {}).get("class")]
+    if flagged:
+        flagged.sort(key=lambda q: (diagnose.MISS_CLASSES.index(q["diagnosis"]["class"]), q["id"]))
+        lines += ["", "### Questions", "", "| ID | Cause | Where it landed |", "|---|---|---|"]
+        lines += [
+            f"| {_cell(q['id'])} | {diagnose.MISS_LABELS[q['diagnosis']['class']]} "
+            f"| {_cell(_diagnosis_detail(q))} |"
+            for q in flagged
+        ]
+    holes = summary["label_holes"]
+    lines += ["", f"### Unlabeled files ranked above every expected file ({len(holes)})", ""]
+    if holes:
+        lines += [
+            "Each is either a confuser the ranking should push down or a relevant file the "
+            "question's labels are missing. Check a few before treating them as misses.",
+            "",
+            "| ID | Unlabeled files (file rank) |",
+            "|---|---|",
+        ]
+        lines += [
+            f"| {_cell(hole['id'])} | "
+            + _cell(", ".join(f"{f['filename']} (#{f['rank']})" for f in hole["files"]))
+            + " |"
+            for hole in holes
+        ]
+    else:
+        lines.append(f"No unlabeled file outranks every expected file in the top {k}.")
+    return "\n".join(lines) + "\n"
+
+
 def render_summary(results: Mapping[str, Any], diff: Mapping[str, Any] | None = None) -> str:
     """Markdown summary of one run, followed by the baseline comparison if given."""
     run = results["run"]
@@ -369,15 +670,30 @@ def render_summary(results: Mapping[str, Any], diff: Mapping[str, Any] | None = 
         f"{run['query_count']} questions (`{_short(run['queries_hash'])}`)",
         f"- **Search:** fetch limit {run['fetch_limit']}, score threshold {run['score_threshold']}",
         f"- **Settings:** {_settings_line(results)}",
+        *([f"- **Label:** {_cell(run['label'])}"] if run.get("label") else []),
+        *_scores_line(results),
         "",
         "## Overall",
         "",
         "| Metric | Score |",
         "|---|---|",
     ]
-    lines += [f"| {_label(name)} | {value:.3f} |" for name, value in overall.items()]
+    lines += [
+        f"| {_label(name)} | {value:.3f} |"
+        for name, value in overall.items()
+        if not name.startswith("answer_")
+    ]
+    if "passage_mrr" in overall:
+        lines += [
+            "",
+            f"Passage scores cover the {run.get('passage_questions', 'n/a')} of "
+            f"{run['query_count']} questions that have an expected_text. They rank the "
+            "first chunk holding that text among all chunks returned.",
+        ]
 
     if by_tag:
+        if f"passage_hit@{k}" in overall:
+            headline += [f"passage_hit@{k}", "passage_mrr"]
         lines += [
             "",
             "## By tag",
@@ -388,26 +704,102 @@ def render_summary(results: Mapping[str, Any], diff: Mapping[str, Any] | None = 
         for tag, scores in by_tag.items():
             lines.append(
                 f"| {_cell(tag)} | {scores['count']} | "
-                + " | ".join(f"{scores[m]:.3f}" for m in headline)
+                # A tag whose questions all lack an expected_text has no passage scores.
+                + " | ".join(f"{scores[m]:.3f}" if m in scores else "n/a" for m in headline)
                 + " |"
             )
+
+    diagnosis = render_diagnosis(results)
+    if diagnosis:
+        lines += ["", diagnosis.rstrip("\n")]
 
     missed = [q for q in results["queries"] if q["metrics"][f"recall@{k}"] < 1 - EPSILON]
     lines += ["", f"## Questions below full recall@{k} ({len(missed)})", ""]
     if missed:
         lines += [
-            f"| ID | Query | recall@{k} | Expected file ranks | Snippet found | Top files returned |",
-            "|---|---|---|---|---|---|",
+            f"| ID | Query | recall@{k} | Expected file ranks | Snippet found "
+            "| Answer chunk rank | Top files returned |",
+            "|---|---|---|---|---|---|---|",
         ]
         for q in missed:
             snippet = {True: "yes", False: "no", None: "n/a"}[q.get("snippet_found")]
             top = ", ".join(item["filename"] for item in q["ranked_files"][:3]) or "none"
             lines.append(
                 f"| {_cell(q['id'])} | {_cell(q['query'])} | {q['metrics'][f'recall@{k}']:.3f} "
-                f"| {_cell(_ranks(q['expected_ranks'], _snippet_missing(q)))} | {snippet} | {_cell(top)} |"
+                f"| {_cell(_ranks(q['expected_ranks'], _snippet_missing(q)))} | {snippet} "
+                f"| {_passage(q)} | {_cell(top)} |"
             )
     else:
         lines.append(f"Every question reached full recall@{k}.")
+
+    answer_rows = [q for q in results["queries"] if "answer" in q]
+    if answer_rows:
+        answer_names = [name for name in overall if name.startswith("answer_")]
+        errors = [q for q in answer_rows if q["answer"].get("judge_error")]
+        parse_errors = sum("could not be parsed" in q["answer"]["judge_error"] for q in errors)
+        judged = sum(q["answer"].get("judgement") is not None for q in answer_rows)
+        chat_failed = [q for q in answer_rows if q["answer"].get("chat_error")]
+        lines += [
+            "",
+            "## Answer quality",
+            "",
+            f"{len(answer_rows) - len(chat_failed)} answers; {len(chat_failed)} chat errors; "
+            f"{judged} usable judgements; {len(errors)} judge errors "
+            f"({parse_errors} failed to parse). Questions without an answer or judgement "
+            "are excluded from the averages.",
+            "",
+            "| Metric | Score |",
+            "|---|---|",
+        ]
+        lines += [f"| {_label(name)} | {overall[name]:.3f} |" for name in answer_names]
+        if by_tag:
+            lines += [
+                "",
+                "### Answer quality by tag",
+                "",
+                "| Tag | " + " | ".join(_label(m) for m in answer_names) + " |",
+                "|---|" + "---|" * len(answer_names),
+            ]
+            for tag, scores in by_tag.items():
+                lines.append(
+                    f"| {_cell(tag)} | "
+                    + " | ".join(f"{scores[m]:.3f}" if m in scores else "n/a" for m in answer_names)
+                    + " |"
+                )
+        wrong = [
+            q for q in answer_rows if (q["answer"].get("judgement") or {}).get("correctness") == 0
+        ]
+        lines += ["", f"### Answers judged wrong ({len(wrong)})", ""]
+        if wrong:
+            lines += ["| Question | Reference | Answer excerpt | Reason |", "|---|---|---|---|"]
+            for q in wrong:
+                answer = q["answer"]
+                lines.append(
+                    "| "
+                    + " | ".join(
+                        _cell(v)
+                        for v in (
+                            q["query"],
+                            q.get("expected_answer") or "n/a",
+                            answer["text"][:240],
+                            answer["judgement"]["reason"],
+                        )
+                    )
+                    + " |"
+                )
+        else:
+            lines.append("No answers judged wrong.")
+        if chat_failed:
+            lines += [
+                "",
+                f"### Chat errors ({len(chat_failed)})",
+                "",
+                "| ID | Error |",
+                "|---|---|",
+            ]
+            lines += [
+                f"| {_cell(q['id'])} | {_cell(q['answer']['chat_error'])} |" for q in chat_failed
+            ]
 
     text = "\n".join(lines) + "\n"
     if diff is not None:

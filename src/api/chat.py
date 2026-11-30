@@ -1,12 +1,17 @@
 from typing import Any
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from api.files import validate_date_filter_bounds
+from config.settings import DISABLE_CHAT_WITH_LANGFLOW
+from config.storage_mode import db_writes_enabled
 from dependencies import (
     get_chat_service,
+    get_rbac_service,
     get_session_manager,
+    has_effective_permission,
     require_permission,
 )
 from session_manager import User
@@ -15,10 +20,23 @@ from utils.logging_config import get_logger
 logger = get_logger(__name__)
 
 MAX_BULK_DELETE = 100
+NATIVE_CHAT_STORAGE_ERROR = (
+    "Native /chat requires OPENRAG_STORAGE_MODE=db and "
+    "OPENRAG_DISABLE_DB_WORKSPACE_CONFIG=false; native chat history is stored only in the database."
+)
+NATIVE_CHAT_UNAVAILABLE_ERROR = "Chat is temporarily unavailable. Please try again later."
 
 
 def _openrag_user_id(user: User) -> str:
     return getattr(user, "db_user_id", None) or user.user_id
+
+
+def _native_chat_storage_error() -> JSONResponse | None:
+    """Return a configuration error when native chat cannot persist history."""
+    if db_writes_enabled():
+        return None
+    logger.error("[CHAT] Native chat is unavailable", configuration_error=NATIVE_CHAT_STORAGE_ERROR)
+    return JSONResponse({"error": NATIVE_CHAT_UNAVAILABLE_ERROR}, status_code=503)
 
 
 async def _assert_owns(session_id: str | None, user_id: str) -> None:
@@ -37,6 +55,13 @@ async def _assert_owns(session_id: str | None, user_id: str) -> None:
         raise HTTPException(status_code=404, detail={"error": "session_not_found"})
     if owner != user_id:
         raise HTTPException(status_code=403, detail={"error": "session_forbidden"})
+
+
+async def _can_upload_knowledge(request: Request, user: User, rbac) -> bool:
+    """Return whether a chat request may persist URL content."""
+    if request is None:
+        return False
+    return await has_effective_permission(request, user, rbac, "knowledge:upload")
 
 
 class ChatBody(BaseModel):
@@ -61,19 +86,25 @@ async def chat_endpoint(
     chat_service=Depends(get_chat_service),
     session_manager=Depends(get_session_manager),
     user: User = Depends(require_permission("chat:use")),
+    request: Request = None,
+    rbac=Depends(get_rbac_service),
 ):
     """Handle chat requests"""
+    if response := _native_chat_storage_error():
+        return response
     if not body.prompt:
         return JSONResponse({"error": "Prompt is required"}, status_code=400)
 
     storage_user_id = _openrag_user_id(user)
     await _assert_owns(body.previous_response_id, storage_user_id)
+    can_upload_knowledge = await _can_upload_knowledge(request, user, rbac)
 
     jwt_token = user.jwt_token
 
     if body.filters:
         from auth_context import set_search_filters
 
+        validate_date_filter_bounds(body.filters)
         set_search_filters(body.filters)
 
     from auth_context import set_score_threshold, set_search_limit
@@ -91,6 +122,9 @@ async def chat_endpoint(
                 stream=True,
                 filter_id=body.filter_id,
                 storage_user_id=storage_user_id,
+                owner_name=user.name,
+                owner_email=user.email,
+                can_upload_knowledge=can_upload_knowledge,
             ),
             media_type="text/event-stream",
             headers={
@@ -107,6 +141,9 @@ async def chat_endpoint(
             stream=False,
             filter_id=body.filter_id,
             storage_user_id=storage_user_id,
+            owner_name=user.name,
+            owner_email=user.email,
+            can_upload_knowledge=can_upload_knowledge,
         )
         return JSONResponse(result)
 
@@ -116,20 +153,26 @@ async def langflow_endpoint(
     chat_service=Depends(get_chat_service),
     session_manager=Depends(get_session_manager),
     user: User = Depends(require_permission("chat:use")),
+    request: Request = None,
+    rbac=Depends(get_rbac_service),
 ):
     """Handle Langflow chat requests"""
+    if DISABLE_CHAT_WITH_LANGFLOW and (response := _native_chat_storage_error()):
+        return response
     if not body.prompt:
         return JSONResponse({"error": "Prompt is required"}, status_code=400)
 
     storage_user_id = _openrag_user_id(user)
     await _assert_owns(body.previous_response_id, storage_user_id)
     await _assert_owns(body.conversation_id, storage_user_id)
+    can_upload_knowledge = await _can_upload_knowledge(request, user, rbac)
 
     jwt_token = user.jwt_token
 
     if body.filters:
         from auth_context import set_search_filters
 
+        validate_date_filter_bounds(body.filters)
         set_search_filters(body.filters)
 
     from auth_context import set_score_threshold, set_search_limit
@@ -152,6 +195,7 @@ async def langflow_endpoint(
                     owner_name=user.name,
                     owner_email=user.email,
                     storage_user_id=storage_user_id,
+                    can_upload_knowledge=can_upload_knowledge,
                 ),
                 media_type="text/event-stream",
                 headers={
@@ -172,6 +216,7 @@ async def langflow_endpoint(
                 owner_name=user.name,
                 owner_email=user.email,
                 storage_user_id=storage_user_id,
+                can_upload_knowledge=can_upload_knowledge,
             )
             return JSONResponse(result)
 
@@ -185,6 +230,8 @@ async def chat_history_endpoint(
     user: User = Depends(require_permission("conversations:read:own")),
 ):
     """Get chat history for a user"""
+    if response := _native_chat_storage_error():
+        return response
     try:
         history = await chat_service.get_chat_history(_openrag_user_id(user))
         return JSONResponse(history)
@@ -197,13 +244,13 @@ async def langflow_history_endpoint(
     chat_service=Depends(get_chat_service),
     user: User = Depends(require_permission("conversations:read:own")),
 ):
-    """Get langflow chat history for a user"""
+    """Get chat history through the Langflow-compatible route."""
     try:
-        history = await chat_service.get_langflow_history(_openrag_user_id(user))
+        history = await chat_service.get_chat_history(_openrag_user_id(user))
         return JSONResponse(history)
     except Exception:
-        logger.exception("[CHAT] Failed to get langflow history")
-        return JSONResponse({"error": "Failed to get langflow history"}, status_code=500)
+        logger.exception("[CHAT] Failed to get chat history")
+        return JSONResponse({"error": "Failed to get chat history"}, status_code=500)
 
 
 async def delete_session_endpoint(

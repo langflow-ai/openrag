@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from config.settings import clients, get_embedding_model, get_index_name, get_openrag_config
 from observability.spans import trace_root, trace_span
+from services.search_cache import invalidate_corpus_caches
 from session_manager import AnonymousUser
 from utils.document_processing import (
     extract_relevant,
@@ -560,6 +561,7 @@ class TaskProcessor:
         shared: bool = False,
         document_id: str | None = None,
         replace_existing: bool = False,
+        reconcile_source_url: bool = False,
         source_url: str | None = None,
         web_source_id: str | None = None,
         web_page_id: str | None = None,
@@ -622,12 +624,59 @@ class TaskProcessor:
             opensearch_client = self.document_service.session_manager.get_user_opensearch_client(
                 owner_user_id, jwt_token
             )
+            legacy_chunk_ids: list[str] = []
+
+            if reconcile_source_url and source_url and owner_user_id:
+                # URL documents used to derive their ID from temporary-file content.
+                # Stage only this user's older chunks. They are deleted only once
+                # a stable replacement has been confirmed or indexed successfully.
+                from utils.opensearch_delete import collect_visible_document_ids
+
+                legacy_chunk_ids = await collect_visible_document_ids(
+                    opensearch_client,
+                    index=get_index_name(),
+                    query={
+                        "bool": {
+                            "filter": [
+                                {"term": {"source_url": source_url}},
+                                {"term": {"connector_type": connector_type}},
+                                {"term": {"owner": owner_user_id}},
+                            ],
+                            "must_not": [
+                                {"term": {"document_id": stable_document_id}},
+                                {"exists": {"field": "web_source_id"}},
+                            ],
+                        }
+                    },
+                )
+
+            async def delete_legacy_chunks() -> None:
+                if not legacy_chunk_ids:
+                    return
+                try:
+                    from utils.opensearch_delete import delete_document_ids
+
+                    write_client = clients.opensearch
+                    if write_client is None:
+                        raise RuntimeError("Backend OpenSearch write client is unavailable")
+                    await delete_document_ids(
+                        write_client,
+                        index=get_index_name(),
+                        document_ids=legacy_chunk_ids,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to clear replaced legacy URL chunks",
+                        document_id=stable_document_id,
+                        error=str(exc),
+                    )
 
             # URL sources own normalized-content deduplication. A page re-sync
             # deliberately replaces chunks under its stable document ID.
             if not replace_existing and await self.check_document_exists(
                 stable_document_id, opensearch_client
             ):
+                await delete_legacy_chunks()
                 ingest_trace.set(status="unchanged")
                 return {"status": "unchanged", "id": stable_document_id}
 
@@ -739,7 +788,9 @@ class TaskProcessor:
                 token_cap.set(non_empty=non_empty, chunks_out=len(slim_doc["chunks"]))
             texts = [c["text"] for c in slim_doc["chunks"]]
 
-            text_batches = chunk_texts_for_embeddings(texts, max_tokens=max_tokens)
+            text_batches = chunk_texts_for_embeddings(
+                texts, max_tokens=max_tokens, model=litellm_embedding_model
+            )
             embeddings = []
             # Every provider goes through the gateway, not just the aliased ones.
             # The gateway resolves credentials per call from config; the direct
@@ -907,6 +958,7 @@ class TaskProcessor:
                 await document_index_writer.index_chunks(index_context, index_chunks, final=True)
                 index.set(chunks_indexed=len(index_chunks))
 
+            await delete_legacy_chunks()
             ingest_trace.set(status="indexed", chunks=len(index_chunks))
             return {
                 "status": "indexed",
@@ -1270,7 +1322,9 @@ class ConnectorFileProcessor(TaskProcessor):
                             },
                         },
                     },
+                    refresh=True,
                 )
+                invalidate_corpus_caches()
             except Exception as e:
                 logger.warning(
                     "Failed to reconcile owner fields for skipped duplicate",
@@ -1344,65 +1398,55 @@ class ConnectorFileProcessor(TaskProcessor):
             # Get file content from connector
             try:
                 document = await connector.get_file_content(file_id)
-            except (FileNotFoundError, ValueError) as e:
-                msg = str(e).lower()
-                if "not found" in msg or "404" in msg:
-                    # File gone at source — remove its indexed chunks by the
-                    # stable connector id (matches both connector_file_id and
-                    # document_id) so it stops appearing in search/chat.
-                    opensearch_client = (
-                        self.document_service.session_manager.get_user_opensearch_client(
-                            self.user_id, self.jwt_token
-                        )
+            except FileNotFoundError as e:
+                # Only an explicit missing-file signal authorizes indexed cleanup.
+                # Invalid scope and transient failures must leave chunks intact.
+                opensearch_client = (
+                    self.document_service.session_manager.get_user_opensearch_client(
+                        self.user_id, self.jwt_token
                     )
-                    try:
-                        deleted_chunks = await self._delete_connector_chunks(
-                            file_id,
-                            opensearch_client,
-                            self.user_id,
-                            shared=await self._resolve_shared(
-                                file_id, opensearch_client, connector_type
-                            ),
-                            connector_type=connector_type,
-                            ignore_errors=False,
-                        )
-                    except Exception:
-                        file_task.status = TaskStatus.FAILED
-                        file_task.error = (
-                            "File no longer exists at source, but removing it "
-                            "from the index failed."
-                        )
-                        file_task.updated_at = time.time()
-                        upload_task.failed_files += 1
-                        return
-
-                    logger.info(
-                        "File no longer exists at source — removed from index",
-                        file_id=file_id,
-                        connection_id=self.connection_id,
-                        deleted_chunks=deleted_chunks,
-                        source_error=str(e),
-                    )
-                    # Successful cleanup: the file is gone at the source and its
-                    # chunks were removed. Mark completed (not skipped) so the
-                    # tasks view does not treat this as a warning. Enhanced
-                    # listing still surfaces this reason so the dialog can show
-                    # it as Removed instead of omitting it like a normal ingest.
-                    file_task.status = TaskStatus.COMPLETED
-                    file_task.error = None
-                    file_task.result = {
-                        "status": "completed",
-                        "reason": "deleted_at_source",
-                        "deleted_chunks": deleted_chunks,
-                        "message": (
-                            f"File no longer exists at source; removed from index "
-                            f"({deleted_chunks} chunk(s) deleted)."
+                )
+                try:
+                    deleted_chunks = await self._delete_connector_chunks(
+                        file_id,
+                        opensearch_client,
+                        self.user_id,
+                        shared=await self._resolve_shared(
+                            file_id, opensearch_client, connector_type
                         ),
-                    }
+                        connector_type=connector_type,
+                        ignore_errors=False,
+                    )
+                except Exception:
+                    file_task.status = TaskStatus.FAILED
+                    file_task.error = (
+                        "File no longer exists at source, but removing it from the index failed."
+                    )
                     file_task.updated_at = time.time()
-                    upload_task.successful_files += 1
+                    upload_task.failed_files += 1
                     return
-                raise
+
+                logger.info(
+                    "File no longer exists at source — removed from index",
+                    file_id=file_id,
+                    connection_id=self.connection_id,
+                    deleted_chunks=deleted_chunks,
+                    source_error=str(e),
+                )
+                file_task.status = TaskStatus.COMPLETED
+                file_task.error = None
+                file_task.result = {
+                    "status": "completed",
+                    "reason": "deleted_at_source",
+                    "deleted_chunks": deleted_chunks,
+                    "message": (
+                        f"File no longer exists at source; removed from index "
+                        f"({deleted_chunks} chunk(s) deleted)."
+                    ),
+                }
+                file_task.updated_at = time.time()
+                upload_task.successful_files += 1
+                return
 
             # Update filename in task once we have it from the connector
             file_task.filename = clean_connector_filename(document.filename, document.mimetype)
@@ -1874,12 +1918,11 @@ class LangflowFileProcessor(TaskProcessor):
         # Update task status
         file_task.status = TaskStatus.RUNNING
         file_task.updated_at = time.time()
+        original_filename = file_task.filename or os.path.basename(item)
 
         try:
             # Use the ORIGINAL filename stored in file_task (not the transformed temp path)
             # This ensures we check/store the original filename with spaces, etc.
-            original_filename = file_task.filename or os.path.basename(item)
-
             # Check if document with same filename already exists
             opensearch_client = self.session_manager.get_user_opensearch_client(
                 self.owner_user_id, self.jwt_token
@@ -2022,4 +2065,14 @@ class LangflowFileProcessor(TaskProcessor):
             file_task.error = str(e) or repr(e)
             file_task.updated_at = time.time()
             upload_task.failed_files += 1
+            # Keep the raw service error in backend logs. The task API exposes
+            # a deliberately safe, actionable message instead, so this is the
+            # correlation point for failed onboarding/sample-document ingests.
+            logger.error(
+                "Langflow ingestion task failed",
+                task_id=upload_task.task_id,
+                filename=original_filename,
+                connector_type=self.connector_type,
+                error=file_task.error,
+            )
             raise

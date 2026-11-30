@@ -7,6 +7,9 @@ services:
     container_name: ${COMPOSE_PROJECT_NAME:-openrag}-opensearch
     environment:
       - discovery.type=single-node
+      # The only password variable this container needs: the upstream entrypoint
+      # requires this exact name (OpenSearch >= 2.12), and setup-security.sh and
+      # the healthcheck below both read it. Don't add a second copy under another name.
       - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_PASSWORD}
       - OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g
       - OPENRAG_BACKEND_PORT=${OPENRAG_BACKEND_PORT:-8000}
@@ -27,7 +30,7 @@ services:
       - opensearch-data:/usr/share/opensearch/data
     stop_grace_period: 2m
     healthcheck:
-      test: ["CMD-SHELL", "curl -ku admin:$$OPENSEARCH_PASSWORD 'https://localhost:9200/_cluster/health' -s | grep -qE '\"status\":\"(green|yellow)\"'"]
+      test: ["CMD-SHELL", "curl -sku \"admin:$$OPENSEARCH_INITIAL_ADMIN_PASSWORD\" 'https://localhost:9200/_cluster/health' | grep -qE '\"status\":\"(green|yellow)\"'"]
       interval: 15s
       timeout: 10s
       retries: 20
@@ -52,8 +55,6 @@ services:
       context: .
       dockerfile: Dockerfile.backend
     container_name: ${COMPOSE_PROJECT_NAME:-openrag}-backend
-    depends_on:
-      - langflow
     environment:
       - OPENSEARCH_HOST=${OPENSEARCH_HOST:-opensearch}
       - LANGFLOW_URL=http://langflow:7860
@@ -67,6 +68,9 @@ services:
       - LANGFLOW_INGEST_FLOW_ID=${LANGFLOW_INGEST_FLOW_ID}
       - LANGFLOW_URL_INGEST_FLOW_ID=${LANGFLOW_URL_INGEST_FLOW_ID}
       - DISABLE_INGEST_WITH_LANGFLOW=${DISABLE_INGEST_WITH_LANGFLOW:-false}
+      - DISABLE_CHAT_WITH_LANGFLOW=${DISABLE_CHAT_WITH_LANGFLOW:-false}
+      - DISABLE_NUDGES_WITH_LANGFLOW=${DISABLE_NUDGES_WITH_LANGFLOW:-false}
+      - DISABLE_LANGFLOW=${DISABLE_LANGFLOW:-false}
       - OPENRAG_EMBEDDING_OVERFLOW_POLICY=${OPENRAG_EMBEDDING_OVERFLOW_POLICY:-}
       - INGEST_SAMPLE_DATA=${INGEST_SAMPLE_DATA:-true}
       - NUDGES_FLOW_ID=${NUDGES_FLOW_ID}
@@ -139,6 +143,7 @@ services:
       - IBM_AUTH_ENABLED=${IBM_AUTH_ENABLED:-false}
       - OPENRAG_AZURE_BLOB_ENABLED=${OPENRAG_AZURE_BLOB_ENABLED:-true}
       - OPENRAG_URL_CONNECTOR_ENABLED=${OPENRAG_URL_CONNECTOR_ENABLED:-false}
+      - OPENRAG_DATE_RANGE_V2_ENABLED=${OPENRAG_DATE_RANGE_V2_ENABLED:-false}
       - PLATFORM_AUTH_DEV_MODE=${PLATFORM_AUTH_DEV_MODE:-false}
       - DOCLING_SERVE_URL=${DOCLING_SERVE_URL:-http://host.docker.internal:5001}
       - DOCLING_SERVE_VERIFY_SSL=${DOCLING_SERVE_VERIFY_SSL:-true}
@@ -216,10 +221,15 @@ services:
     environment:
       - OPENRAG_BACKEND_HOST=openrag-backend
       - OPENRAG_FRONTEND_BASE_PATH=${OPENRAG_FRONTEND_BASE_PATH:-}
+      - DISABLE_LANGFLOW=${DISABLE_LANGFLOW:-false}
+      - DISABLE_CHAT_WITH_LANGFLOW=${DISABLE_CHAT_WITH_LANGFLOW:-false}
+      - DISABLE_INGEST_WITH_LANGFLOW=${DISABLE_INGEST_WITH_LANGFLOW:-false}
+      - DISABLE_NUDGES_WITH_LANGFLOW=${DISABLE_NUDGES_WITH_LANGFLOW:-false}
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
 
   langflow:
+    profiles: ["langflow"]
     image: docker.io/langflowai/openrag-langflow:${OPENRAG_VERSION:-latest}
     build:
       context: .
