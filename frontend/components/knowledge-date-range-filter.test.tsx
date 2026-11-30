@@ -8,10 +8,11 @@ import { KnowledgeDateRangeFilter } from "./knowledge-date-range-filter";
 
 let histogramRequests: URL[] = [];
 let mockRunMode: string | null = "oss";
+let mockDateRangeV2 = false;
 
 vi.mock("@/contexts/auth-context", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/contexts/auth-context")>()),
-  useAuth: () => ({ runMode: mockRunMode }),
+  useAuth: () => ({ runMode: mockRunMode, dateRangeV2: mockDateRangeV2 }),
 }));
 
 vi.mock("@/contexts/brand-context", async (importOriginal) => ({
@@ -88,6 +89,7 @@ describe("KnowledgeDateRangeFilter", () => {
   // Only Date is faked so act()/Radix timers keep running normally.
   beforeEach(() => {
     mockRunMode = "oss";
+    mockDateRangeV2 = false;
     histogramRequests = [];
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(2024, 5, 20, 12));
@@ -96,13 +98,39 @@ describe("KnowledgeDateRangeFilter", () => {
     vi.useRealTimers();
   });
 
-  it.each(["saas", null])("is hidden when the run mode is %s", (runMode) => {
+  it.each([
+    "saas",
+    "on_prem",
+    null,
+  ])("is hidden when the run mode is %s and the v2 flag is off", (runMode) => {
     mockRunMode = runMode;
     renderFilter();
     expect(
       screen.queryByRole("button", { name: /filter by date range/i }),
     ).not.toBeInTheDocument();
     expect(histogramRequests).toHaveLength(0);
+  });
+
+  it.each([
+    "on_prem",
+    null,
+  ])("stays hidden when the run mode is %s even with the v2 flag", (runMode) => {
+    mockRunMode = runMode;
+    mockDateRangeV2 = true;
+    renderFilter();
+    expect(
+      screen.queryByRole("button", { name: /filter by date range/i }),
+    ).not.toBeInTheDocument();
+    expect(histogramRequests).toHaveLength(0);
+  });
+
+  it("is visible in SaaS when the v2 flag is on", () => {
+    mockRunMode = "saas";
+    mockDateRangeV2 = true;
+    renderFilter();
+    expect(
+      screen.getByRole("button", { name: /filter by date range/i }),
+    ).toBeInTheDocument();
   });
 
   it("renders the trigger with the default label", () => {

@@ -248,10 +248,14 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }
   }, []);
 
-  // The backend only reports date_range_v2 in OSS, so other run modes (and the
-  // not-yet-known null) never poll.
+  // The backend reports date_range_v2 in every mode but it can only be true in
+  // OSS and SaaS, so only those poll; other run modes (and the not-yet-known
+  // null) never do. SaaS sessions without the flag poll too, so turning it on
+  // or off needs no reload. Cost is bounded and the same as OSS: at most one
+  // /auth/me per visible tab every 5 minutes (hidden tabs are skipped and the
+  // 30-second minimum gap applies).
   useEffect(() => {
-    if (runMode !== "oss") return;
+    if (runMode !== "oss" && runMode !== "saas") return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 

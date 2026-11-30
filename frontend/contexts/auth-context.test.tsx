@@ -13,7 +13,7 @@
  */
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { HttpResponse, http, type RequestHandler } from "msw";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { type User, useAuth } from "@/contexts/auth-context";
 import {
   type AuthScenario,
@@ -333,21 +333,138 @@ describe("date range v2 flag", () => {
     vi.restoreAllMocks();
   });
 
-  it("does not refetch on tab visibility outside OSS", async () => {
+  it.each([
+    "on_prem",
+    undefined,
+  ])("does not refetch on tab visibility in run mode %s", async (runMode) => {
     let calls = 0;
     await renderAuth(authPresets.admin, [
       http.get("/api/auth/me", () => {
         calls += 1;
-        return HttpResponse.json({ ...authPresets.admin.me, run_mode: "saas" });
+        return HttpResponse.json({
+          ...authPresets.admin.me,
+          run_mode: runMode,
+        });
       }),
     ]);
     const afterBoot = calls;
 
+    // Move past the minimum gap so throttling cannot mask a listener that was
+    // wrongly installed for this run mode.
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31_000);
     await act(async () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await new Promise((r) => setTimeout(r, 50));
     expect(calls).toBe(afterBoot);
+    vi.restoreAllMocks();
+  });
+
+  describe("in SaaS", () => {
+    function saasMe(enabled: () => boolean, onCall?: () => void) {
+      return http.get("/api/auth/me", () => {
+        onCall?.();
+        return HttpResponse.json({
+          ...authPresets.admin.me,
+          run_mode: "saas",
+          date_range_v2: enabled(),
+        });
+      });
+    }
+
+    // Each call moves the clock a further 31s so every event clears the
+    // 30-second throttle relative to the previous refresh.
+    let clockOffset = 0;
+    const realNow = Date.now.bind(Date);
+    beforeEach(() => {
+      clockOffset = 0;
+    });
+    async function visible() {
+      clockOffset += 31_000;
+      vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffset);
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    }
+
+    it("refetches on tab visibility, throttled by the minimum gap", async () => {
+      let calls = 0;
+      await renderAuth(authPresets.admin, [
+        saasMe(
+          () => true,
+          () => {
+            calls += 1;
+          },
+        ),
+      ]);
+      const afterBoot = calls;
+
+      // Within the gap after boot: ignored.
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(calls).toBe(afterBoot);
+
+      await visible();
+      await waitFor(() => expect(calls).toBe(afterBoot + 1));
+
+      // A second event inside the minimum gap is ignored.
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(calls).toBe(afterBoot + 1);
+      vi.restoreAllMocks();
+    });
+
+    it("picks up the flag turning on and off without a reload", async () => {
+      let enabled = false;
+      const { result } = await renderAuth(authPresets.admin, [
+        saasMe(() => enabled),
+      ]);
+      expect(result.current.runMode).toBe("saas");
+      expect(result.current.dateRangeV2).toBe(false);
+
+      enabled = true;
+      await visible();
+      await waitFor(() => expect(result.current.dateRangeV2).toBe(true));
+
+      enabled = false;
+      await visible();
+      await waitFor(() => expect(result.current.dateRangeV2).toBe(false));
+      vi.restoreAllMocks();
+    });
+
+    it("refreshes on the five-minute timer", async () => {
+      vi.useFakeTimers({
+        toFake: ["setTimeout", "clearTimeout", "Date"],
+        shouldAdvanceTime: true,
+      });
+      try {
+        let calls = 0;
+        let enabled = false;
+        const { result } = await renderAuth(authPresets.admin, [
+          saasMe(
+            () => enabled,
+            () => {
+              calls += 1;
+            },
+          ),
+        ]);
+        const afterBoot = calls;
+        expect(result.current.dateRangeV2).toBe(false);
+
+        enabled = true;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 1000);
+        });
+        await waitFor(() => expect(result.current.dateRangeV2).toBe(true));
+        expect(calls).toBeGreaterThan(afterBoot);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it("skips the first tab-switch refetch right after boot", async () => {
