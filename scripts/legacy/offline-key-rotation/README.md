@@ -2,7 +2,7 @@
 
 > **Legacy offline procedure.** For routine rotation, use the online two-key runbook, [`scripts/runbooks/openrag-two-key-rotation.md`](../../runbooks/openrag-two-key-rotation.md). Use this folder only in the cases that runbook lists under **When to use the offline procedure instead**.
 
-Copy this folder to the migration host. No OpenRAG checkout is needed. This guide covers file migration for `openrag.db` and `connections.json` only. It is **not** the procedure for an OAuth-enabled deployment: the presence of Google Drive, OneDrive, or SharePoint token caches makes the wrapper stop before it writes anything. Use the [offline restore runbook](full-restore-runbook.md) and its direct Python CLI on an isolated restored copy instead.
+Copy this folder to the migration host. No OpenRAG checkout is needed. This guide covers file migration for `openrag.db` and `connections.json` only. It is **not** the procedure for an OAuth-enabled deployment: the presence of Google Drive, OneDrive, or SharePoint token caches makes the wrapper stop before it writes anything. Use the [offline rotation reference](offline-rotation-reference.md) and its direct Python CLI on an isolated restored copy instead.
 
 ## 1. Requirements and setup
 
