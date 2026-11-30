@@ -1,4 +1,6 @@
-# Runbook: rotate `OPENRAG_ENCRYPTION_KEY` for an OpenRAG backend (any tenant namespace)
+# Runbook: rotate `OPENRAG_ENCRYPTION_KEY` offline for an OpenRAG backend (any tenant namespace)
+
+> **Legacy offline procedure.** For routine rotation, use the online two-key runbook, [`scripts/runbooks/openrag-two-key-rotation.md`](../../runbooks/openrag-two-key-rotation.md): no downtime, no helper pod. Use this offline procedure only in the cases that runbook lists under **When to use the offline procedure instead**.
 
 Rotates the backend encryption key of one OpenRAG tenant deployment on Kubernetes, using the Python CLI [`rotate_encryption_key.py`](rotate_encryption_key.py) (`check`, `apply-to-copy`, `verify`) on an isolated copy of the data. Expect about 15 minutes of backend downtime.
 
@@ -8,7 +10,7 @@ The runbook only needs the tenant namespace. It discovers the deployment, the da
 
 - Covers: SQLite (`openrag.db`) deployments where the data directory is on a PVC mounted into the backend, with `connections.json`, OAuth token caches, and an optional `config/config.yaml`.
 - Does not cover: PostgreSQL (`DATABASE_URL` set; step 1 stops), `LANGFLOW_SECRET_KEY` and Langflow data (a separate key; keep it unchanged), OpenSearch.
-- Operator-managed deployments: if the backend Deployment is owned by an `OpenRAG` custom resource, the Operator rejects in-place key changes and will report `OPENRAG_ENCRYPTION_KEY value mismatch`. It may also rebuild the key secret from its own state and undo step 9. Use this runbook on an Operator-managed instance only in a development environment, with the owners' agreement. For production, follow [the reference procedure](../../docs/docs/reference/rotate-encryption-key.mdx): run a new instance with new key material and the verified data.
+- Operator-managed deployments: if the backend Deployment is owned by an `OpenRAG` custom resource, the Operator rejects in-place key changes and will report `OPENRAG_ENCRYPTION_KEY value mismatch`. It may also rebuild the key secret from its own state and undo step 9. Use this runbook on an Operator-managed instance only in a development environment, with the owners' agreement. For production, follow [the reference procedure](../../../docs/docs/reference/rotate-encryption-key.mdx): run a new instance with new key material and the verified data.
 
 **Rules**
 
@@ -186,7 +188,7 @@ hx() { kubectl -n $NS exec -i $H -c tools -- "$@"; }
 hx python3 -c "import cryptography, sqlalchemy, aiosqlite, yaml; print('python deps ok')"
 ```
 
-The image has no `tar`, so the commands below use Python. Copy the migration scripts and the file helper into the helper pod. Run this from the `scripts/migration/` folder of your checkout:
+The image has no `tar`, so the commands below use Python. Copy the migration scripts and the file helper into the helper pod. Run this from the `scripts/legacy/offline-key-rotation/` folder of your checkout:
 
 ```bash
 tar -cf - rotate_encryption_key.py rotation_paths.py \

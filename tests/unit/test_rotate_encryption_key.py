@@ -19,6 +19,7 @@ from utils import encryption
 
 OLD_KEY = base64.b64encode(b"a" * 32).decode()
 NEW_KEY = base64.b64encode(b"b" * 32).decode()
+TOOL_DIR = Path(__file__).resolve().parents[2] / "scripts/legacy/offline-key-rotation"
 
 
 @pytest.fixture
@@ -49,9 +50,7 @@ def restored_copy(tmp_path, monkeypatch):
             env.pop("OPENRAG_ENCRYPTION_KEY", None)
             env.pop("DATABASE_URL", None)
             env.pop("PYTHONPATH", None)
-            script = (
-                Path(__file__).resolve().parents[2] / "scripts/migration/rotate_encryption_key.py"
-            )
+            script = TOOL_DIR / "rotate_encryption_key.py"
             args = [
                 "--data-dir",
                 str(data_dir),
@@ -412,7 +411,7 @@ def test_file_rotation_keeps_originals_until_verified_cutover(restored_copy, mon
             ("providers", json.dumps({"key": payload}), "2026-01-01"),
         )
 
-    script = Path(__file__).resolve().parents[2] / "scripts/migration/rotate-key.sh"
+    script = TOOL_DIR / "rotate-key.sh"
     workspace = data / ".openrag-keys"
     temp = data / "operator temp"
     temp.mkdir(mode=0o700)
