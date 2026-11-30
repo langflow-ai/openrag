@@ -320,6 +320,72 @@ describe("KnowledgeFilterPanel date ingested", () => {
   });
 });
 
+/** Surfaces the resolved run mode so tests can wait for auth to settle. */
+function RunModeProbe() {
+  const { runMode } = useAuth();
+  return <output aria-label="Run mode">{runMode ?? "pending"}</output>;
+}
+
+describe("KnowledgeFilterPanel date ingested in SaaS", () => {
+  const saasAuth = (v2: boolean) =>
+    withAuth(authPresets.admin, {
+      me: { run_mode: "saas", date_range_v2: v2 },
+      usersMe: { permissions: ["kf:create", "kf:edit:own"] },
+    });
+
+  async function renderSaasPanel(v2: boolean) {
+    putBody = undefined;
+    server.use(
+      http.post("/api/search", () => HttpResponse.json({ aggregations: {} })),
+      http.put("/api/knowledge-filter/f1", async ({ request }) => {
+        putBody = (await request.json()) as { queryData?: string };
+        return HttpResponse.json({ success: true, filter: saved(true) });
+      }),
+    );
+    renderWithProviders(
+      <>
+        <RunModeProbe />
+        <Harness withDates />
+      </>,
+      {
+        providers: ["auth", "knowledgeFilter"],
+        auth: saasAuth(v2),
+      },
+    );
+    // Wait for auth to report SaaS and for the panel to render, so a missing
+    // "Date ingested" below is a real absence, not the loading state.
+    await waitFor(() =>
+      expect(screen.getByLabelText("Run mode")).toHaveTextContent("saas"),
+    );
+    await screen.findByRole("button", { name: /update filter/i });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 9, 23, 12));
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("shows the field when the v2 flag is on", async () => {
+    await renderSaasPanel(true);
+    expect(await screen.findByText("Date ingested")).toBeInTheDocument();
+  });
+
+  it("hides the field when the v2 flag is off", async () => {
+    await renderSaasPanel(false);
+    expect(screen.queryByText("Date ingested")).not.toBeInTheDocument();
+  });
+
+  it("keeps the exact saved bounds and context when saving with the field hidden", async () => {
+    await renderSaasPanel(false);
+    expect(screen.queryByText("Date ingested")).not.toBeInTheDocument();
+    const data = await save();
+    expect(data.filters.created_after).toBe(AFTER);
+    expect(data.filters.created_before).toBe(BEFORE);
+    expect(data.date_range_context).toEqual(CONTEXT);
+  });
+});
+
 describe("KnowledgeFilterPanel keeps unsaved editor dates", () => {
   let v2 = false;
 
