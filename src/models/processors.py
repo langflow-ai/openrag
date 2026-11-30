@@ -561,6 +561,7 @@ class TaskProcessor:
         shared: bool = False,
         document_id: str | None = None,
         replace_existing: bool = False,
+        reconcile_source_url: bool = False,
         source_url: str | None = None,
         web_source_id: str | None = None,
         web_page_id: str | None = None,
@@ -623,12 +624,59 @@ class TaskProcessor:
             opensearch_client = self.document_service.session_manager.get_user_opensearch_client(
                 owner_user_id, jwt_token
             )
+            legacy_chunk_ids: list[str] = []
+
+            if reconcile_source_url and source_url and owner_user_id:
+                # URL documents used to derive their ID from temporary-file content.
+                # Stage only this user's older chunks. They are deleted only once
+                # a stable replacement has been confirmed or indexed successfully.
+                from utils.opensearch_delete import collect_visible_document_ids
+
+                legacy_chunk_ids = await collect_visible_document_ids(
+                    opensearch_client,
+                    index=get_index_name(),
+                    query={
+                        "bool": {
+                            "filter": [
+                                {"term": {"source_url": source_url}},
+                                {"term": {"connector_type": connector_type}},
+                                {"term": {"owner": owner_user_id}},
+                            ],
+                            "must_not": [
+                                {"term": {"document_id": stable_document_id}},
+                                {"exists": {"field": "web_source_id"}},
+                            ],
+                        }
+                    },
+                )
+
+            async def delete_legacy_chunks() -> None:
+                if not legacy_chunk_ids:
+                    return
+                try:
+                    from utils.opensearch_delete import delete_document_ids
+
+                    write_client = clients.opensearch
+                    if write_client is None:
+                        raise RuntimeError("Backend OpenSearch write client is unavailable")
+                    await delete_document_ids(
+                        write_client,
+                        index=get_index_name(),
+                        document_ids=legacy_chunk_ids,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to clear replaced legacy URL chunks",
+                        document_id=stable_document_id,
+                        error=str(exc),
+                    )
 
             # URL sources own normalized-content deduplication. A page re-sync
             # deliberately replaces chunks under its stable document ID.
             if not replace_existing and await self.check_document_exists(
                 stable_document_id, opensearch_client
             ):
+                await delete_legacy_chunks()
                 ingest_trace.set(status="unchanged")
                 return {"status": "unchanged", "id": stable_document_id}
 
@@ -910,6 +958,7 @@ class TaskProcessor:
                 await document_index_writer.index_chunks(index_context, index_chunks, final=True)
                 index.set(chunks_indexed=len(index_chunks))
 
+            await delete_legacy_chunks()
             ingest_trace.set(status="indexed", chunks=len(index_chunks))
             return {
                 "status": "indexed",
@@ -1869,12 +1918,11 @@ class LangflowFileProcessor(TaskProcessor):
         # Update task status
         file_task.status = TaskStatus.RUNNING
         file_task.updated_at = time.time()
+        original_filename = file_task.filename or os.path.basename(item)
 
         try:
             # Use the ORIGINAL filename stored in file_task (not the transformed temp path)
             # This ensures we check/store the original filename with spaces, etc.
-            original_filename = file_task.filename or os.path.basename(item)
-
             # Check if document with same filename already exists
             opensearch_client = self.session_manager.get_user_opensearch_client(
                 self.owner_user_id, self.jwt_token
@@ -2017,4 +2065,14 @@ class LangflowFileProcessor(TaskProcessor):
             file_task.error = str(e) or repr(e)
             file_task.updated_at = time.time()
             upload_task.failed_files += 1
+            # Keep the raw service error in backend logs. The task API exposes
+            # a deliberately safe, actionable message instead, so this is the
+            # correlation point for failed onboarding/sample-document ingests.
+            logger.error(
+                "Langflow ingestion task failed",
+                task_id=upload_task.task_id,
+                filename=original_filename,
+                connector_type=self.connector_type,
+                error=file_task.error,
+            )
             raise

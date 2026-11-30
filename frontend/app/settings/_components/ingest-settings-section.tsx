@@ -98,8 +98,6 @@ export function IngestSettingsSection() {
   ]);
   const [pictureDescriptions, setPictureDescriptions] =
     useState<boolean>(false);
-  const [disableIngestWithLangflow, setDisableIngestWithLangflow] =
-    useState<boolean>(false);
 
   const [vlmProvider, setVlmProvider] = useState<string>("");
   const [vlmModel, setVlmModel] = useState<string>("");
@@ -117,6 +115,7 @@ export function IngestSettingsSection() {
   const { data: settings = {} } = useGetSettingsQuery({
     enabled: isAuthenticated || isNoAuthMode,
   });
+  const langflowEnabled = settings.langflow_enabled !== false;
 
   const showVlmSettings = settings.show_vlm_settings ?? true;
 
@@ -264,8 +263,11 @@ export function IngestSettingsSection() {
       : undefined) ||
     allVlmOptions[0];
 
+  // A saved model the catalogue doesn't list keeps its saved provider; falling
+  // through to selectedVlmOption would pick the first group (Docling default).
   const effectiveVlmProvider =
     selectedVlmMatch?.group?.provider ||
+    (targetModel ? knownProvider : undefined) ||
     selectedVlmOption?.provider ||
     knownProvider ||
     "";
@@ -359,8 +361,6 @@ export function IngestSettingsSection() {
       setOcrLanguages(englishLast(k.ocr_languages));
     if (k.picture_descriptions !== undefined)
       setPictureDescriptions(k.picture_descriptions);
-    if (k.disable_ingest_with_langflow !== undefined)
-      setDisableIngestWithLangflow(k.disable_ingest_with_langflow);
     // Backend defaults vlm_model to "" and vlm_provider to "openai"; an empty
     // model (or picture descriptions on with VLM off) means Docling default.
     const savedVlm = savedVlmSelection(k);
@@ -433,8 +433,6 @@ export function IngestSettingsSection() {
     ocrLanguages.join(",") !==
       englishLast(k?.ocr_languages ?? ocrLanguages).join(",") ||
     pictureDescriptions !== (k?.picture_descriptions ?? pictureDescriptions) ||
-    disableIngestWithLangflow !==
-      (k?.disable_ingest_with_langflow ?? disableIngestWithLangflow) ||
     vlmDirty;
 
   useRegisterDirty("ingest-settings", userEdited && knowledgeIngestDirty);
@@ -508,7 +506,6 @@ export function IngestSettingsSection() {
         ocr,
         ocr_languages: ocrLanguages,
         picture_descriptions: pictureDescriptions,
-        disable_ingest_with_langflow: disableIngestWithLangflow,
         ...vlmPayload,
       },
     });
@@ -544,7 +541,6 @@ export function IngestSettingsSection() {
         ocr,
         ocr_languages: ocrLanguages,
         picture_descriptions: pictureDescriptions,
-        disable_ingest_with_langflow: disableIngestWithLangflow,
         ...vlmPayload,
       });
     } catch {
@@ -622,7 +618,6 @@ export function IngestSettingsSection() {
         setOcr(DEFAULT_KNOWLEDGE_SETTINGS.ocr);
         setOcrLanguages([...DEFAULT_KNOWLEDGE_SETTINGS.ocr_languages]);
         setPictureDescriptions(DEFAULT_KNOWLEDGE_SETTINGS.picture_descriptions);
-        setDisableIngestWithLangflow(false);
         setUserEdited(false);
         toast.success("Default ingest flow settings restored successfully");
         closeDialog();
@@ -720,58 +715,62 @@ export function IngestSettingsSection() {
                 isCloudBrand && "ibm-settings-section-title",
               )}
             >
-              Langflow configuration
+              Ingest configuration
             </h3>
             <p className="text-sm text-muted-foreground">
               Configure how files are chunked and parsed during ingest. These
-              options use Save changes. Edit in Langflow for full control.
+              options use Save changes.
+              {langflowEnabled ? " Edit in Langflow for full control." : ""}
             </p>
           </div>
-          <RequirePermission perm="flows:edit">
-            <div className="flex shrink-0 gap-2">
-              <ConfirmationDialog
-                trigger={
-                  <Button ignoreTitleCase={true} variant="outline">
-                    Restore flow
-                  </Button>
-                }
-                title="Restore default Ingest flow"
-                description="This restores defaults and discards all custom settings and overrides. This can't be undone."
-                confirmText="Restore"
-                variant="destructive"
-                onConfirm={handleRestoreIngestFlow}
-                isLoading={isRestoringFlow}
-              />
-              <ConfirmationDialog
-                trigger={
-                  <Button>
-                    <LangflowIcon />
-                    Edit in Langflow
-                  </Button>
-                }
-                title="Edit Ingest flow in Langflow"
-                description={
-                  <>
-                    <p className="mb-2">
-                      You&apos;re entering Langflow. You can edit the{" "}
-                      <b>Ingest flow</b> and other underlying flows. Manual
-                      changes to components, wiring, or I/O can break this
-                      experience.
-                    </p>
-                    <p className="mb-2">
-                      To enable editing, you need to unlock the flow by clicking
-                      on its name and disabling the <b>Lock flow</b> option.
-                    </p>
-                    <p>You can restore this flow from Settings.</p>
-                  </>
-                }
-                confirmText="Proceed"
-                confirmIcon={<ArrowUpRight />}
-                variant="warning"
-                onConfirm={handleEditInLangflow}
-              />
-            </div>
-          </RequirePermission>
+          {langflowEnabled ? (
+            <RequirePermission perm="flows:edit">
+              <div className="flex shrink-0 gap-2">
+                <ConfirmationDialog
+                  trigger={
+                    <Button ignoreTitleCase={true} variant="outline">
+                      Restore flow
+                    </Button>
+                  }
+                  title="Restore default Ingest flow"
+                  description="This restores defaults and discards all custom settings and overrides. This can't be undone."
+                  confirmText="Restore"
+                  variant="destructive"
+                  onConfirm={handleRestoreIngestFlow}
+                  isLoading={isRestoringFlow}
+                />
+                <ConfirmationDialog
+                  trigger={
+                    <Button>
+                      <LangflowIcon />
+                      Edit in Langflow
+                    </Button>
+                  }
+                  title="Edit Ingest flow in Langflow"
+                  description={
+                    <>
+                      <p className="mb-2">
+                        You&apos;re entering Langflow. You can edit the{" "}
+                        <b>Ingest flow</b> and other underlying flows. Manual
+                        changes to components, wiring, or I/O can break this
+                        experience.
+                      </p>
+                      <p className="mb-2">
+                        To enable editing, you need to unlock the flow by
+                        clicking on its name and disabling the <b>Lock flow</b>{" "}
+                        option.
+                      </p>
+                      <p>You can restore this flow from Settings.</p>
+                    </>
+                  }
+                  confirmText="Proceed"
+                  confirmIcon={<ArrowUpRight />}
+                  variant="warning"
+                  onConfirm={handleEditInLangflow}
+                />
+              </div>
+            </RequirePermission>
+          ) : null}
         </header>
         <div className="grid grid-cols-2 gap-4">
           <div className="space-y-2">
@@ -873,28 +872,6 @@ export function IngestSettingsSection() {
           <div className="flex items-center justify-between gap-6 border-b border-border py-6 last:border-b-0">
             <div className="flex-1 space-y-2 pl-3">
               <Label
-                htmlFor="disable-ingest-with-langflow"
-                className="text-base font-semibold cursor-pointer"
-              >
-                Disable Langflow Ingestion
-              </Label>
-              <div className="text-sm text-muted-foreground">
-                Bypass Langflow for document ingestion and use traditional
-                processing.
-              </div>
-            </div>
-            <Switch
-              id="disable-ingest-with-langflow"
-              checked={disableIngestWithLangflow}
-              onCheckedChange={(v) => {
-                setUserEdited(true);
-                setDisableIngestWithLangflow(v);
-              }}
-            />
-          </div>
-          <div className="flex items-center justify-between gap-6 border-b border-border py-6 last:border-b-0">
-            <div className="flex-1 space-y-2 pl-3">
-              <Label
                 htmlFor="table-structure"
                 className="text-base font-semibold cursor-pointer"
               >
@@ -986,205 +963,213 @@ export function IngestSettingsSection() {
               </CollapsibleContent>
             </Collapsible>
           </div>
-          <div className="flex items-center justify-between gap-6 border-b border-border py-6 last:border-b-0">
-            <div className="flex-1 space-y-2 pl-3">
-              <Label
-                htmlFor="picture-descriptions"
-                className="text-base font-semibold cursor-pointer"
-              >
-                Picture Descriptions
-              </Label>
-              <div className="text-sm text-muted-foreground">
-                Adds captions for images. Ingest is slower when enabled.
+          <div
+            role="group"
+            aria-labelledby="picture-descriptions-label"
+            className="border-b border-border last:border-b-0"
+          >
+            <div className="flex items-center justify-between gap-6 py-6">
+              <div className="flex-1 space-y-2 pl-3">
+                <Label
+                  id="picture-descriptions-label"
+                  htmlFor="picture-descriptions"
+                  className="text-base font-semibold cursor-pointer"
+                >
+                  Picture Descriptions
+                </Label>
+                <div className="text-sm text-muted-foreground">
+                  Adds captions for images. Ingest is slower when enabled.
+                </div>
               </div>
+              <Switch
+                id="picture-descriptions"
+                checked={pictureDescriptions}
+                onCheckedChange={(v) => {
+                  setUserEdited(true);
+                  setPictureDescriptions(v);
+                }}
+              />
             </div>
-            <Switch
-              id="picture-descriptions"
-              checked={pictureDescriptions}
-              onCheckedChange={(v) => {
-                setUserEdited(true);
-                setPictureDescriptions(v);
-              }}
-            />
+            {showVlmSettings && (
+              <Collapsible
+                open={vlmOpen}
+                onOpenChange={setVlmOpen}
+                className={cn(
+                  "pl-3 pb-6 transition-all duration-200",
+                  !pictureDescriptions && "opacity-50",
+                )}
+              >
+                <CollapsibleTrigger className="flex w-full items-center justify-between py-2 text-sm font-medium text-foreground hover:text-foreground/80">
+                  Advanced Vision Model (VLM) Settings
+                  <ChevronDown
+                    className={cn(
+                      "h-4 w-4 mr-4 text-muted-foreground transition-transform duration-200",
+                      vlmOpen && "rotate-180",
+                    )}
+                  />
+                </CollapsibleTrigger>
+                <CollapsibleContent className="pt-4 space-y-6">
+                  <div className="space-y-2">
+                    <LabelWrapper
+                      id="vlm-model"
+                      label="Vision model"
+                      helperText="Pick a vision-capable model; the provider is set from your selection"
+                      required={pictureDescriptions}
+                    >
+                      <ModelSelector
+                        groupedOptions={groupedVlmModels}
+                        custom
+                        noOptionsPlaceholder={
+                          isLoadingAnyVlmModels
+                            ? "Loading models..."
+                            : catalogError
+                              ? "Could not load the model catalogue. Retry later."
+                              : "No models detected. Configure a model provider with vision-capable models first."
+                        }
+                        value={vlmModel}
+                        selectedProvider={effectiveVlmProvider}
+                        onValueChange={handleVlmModelChange}
+                        hasError={!!validationError}
+                        disabled={!pictureDescriptions}
+                        aria-label="Vision model"
+                      />
+                    </LabelWrapper>
+                    {providerWarning && (
+                      <p className="text-sm text-destructive" role="alert">
+                        Configure a provider with vision-capable models in
+                        Settings &gt; Providers first.
+                      </p>
+                    )}
+                    {isDoclingDefault && (
+                      <p className="text-sm text-muted-foreground">
+                        Docling uses its own prompt and settings for its default
+                        model, which it downloads from Hugging Face on first
+                        use.
+                      </p>
+                    )}
+                  </div>
+
+                  {effectiveVlmProvider === "watsonx" && (
+                    <div className="space-y-2">
+                      <LabelWrapper
+                        id="vlm-watsonx-api-version"
+                        label="watsonx API version"
+                        helperText="API version date sent to watsonx.ai"
+                      >
+                        <Input
+                          id="vlm-watsonx-api-version"
+                          type="text"
+                          placeholder={DEFAULT_WATSONX_API_VERSION}
+                          value={vlmWatsonxApiVersion}
+                          onChange={(e) => {
+                            setUserEdited(true);
+                            setVlmWatsonxApiVersion(e.target.value);
+                          }}
+                          disabled={!pictureDescriptions}
+                        />
+                      </LabelWrapper>
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    <LabelWrapper
+                      id="vlm-prompt"
+                      label="Prompt"
+                      helperText="Sent to the VLM for every page"
+                    >
+                      <Textarea
+                        id="vlm-prompt"
+                        rows={3}
+                        value={vlmPrompt}
+                        onChange={(e) => {
+                          setUserEdited(true);
+                          setVlmPrompt(e.target.value);
+                        }}
+                        disabled={!vlmEnabled}
+                      />
+                    </LabelWrapper>
+                  </div>
+
+                  <div className="space-y-2">
+                    <LabelWrapper
+                      id="vlm-response-format"
+                      label="Response format"
+                      helperText="Per-page VLM output. Markdown is compatible with the existing pipeline; the final document is always Docling JSON."
+                    >
+                      <Select
+                        value={vlmResponseFormat}
+                        onValueChange={(v) => {
+                          setUserEdited(true);
+                          setVlmResponseFormat(v);
+                        }}
+                        disabled={!vlmEnabled}
+                      >
+                        <SelectTrigger
+                          id="vlm-response-format"
+                          disabled={!vlmEnabled}
+                        >
+                          <SelectValue placeholder="Select a format" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {RESPONSE_FORMATS.map((format) => (
+                            <SelectItem key={format.value} value={format.value}>
+                              {format.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </LabelWrapper>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-4">
+                    <NumberInput
+                      id="vlm-max-tokens"
+                      label="Max tokens per page"
+                      value={vlmMaxTokens}
+                      onChange={(value) => {
+                        setUserEdited(true);
+                        setVlmMaxTokens(Math.max(1, value));
+                      }}
+                      unit="tokens"
+                      min={1}
+                      disabled={!vlmEnabled}
+                    />
+                    <NumberInput
+                      id="vlm-concurrency"
+                      label="Concurrency"
+                      value={vlmConcurrency}
+                      onChange={(value) => {
+                        setUserEdited(true);
+                        setVlmConcurrency(Math.max(1, value));
+                      }}
+                      unit="requests"
+                      min={1}
+                      disabled={!vlmEnabled}
+                    />
+                    <NumberInput
+                      id="vlm-timeout"
+                      label="API timeout"
+                      value={vlmTimeout}
+                      onChange={(value) => {
+                        setUserEdited(true);
+                        setVlmTimeout(Math.max(1, value));
+                      }}
+                      unit="seconds"
+                      min={1}
+                      disabled={!vlmEnabled}
+                    />
+                  </div>
+
+                  {validationError && (
+                    <p className="text-sm text-destructive" role="alert">
+                      {validationError}
+                    </p>
+                  )}
+                </CollapsibleContent>
+              </Collapsible>
+            )}
           </div>
         </div>
-        {showVlmSettings && (
-          <Collapsible
-            open={vlmOpen}
-            onOpenChange={setVlmOpen}
-            className={cn(
-              "px-4 transition-all duration-200",
-              !pictureDescriptions && "opacity-50",
-            )}
-          >
-            <CollapsibleTrigger className="flex w-full items-center justify-between py-2 text-sm font-medium text-foreground hover:text-foreground/80">
-              Advanced Vision Model (VLM) Settings
-              <ChevronDown
-                className={cn(
-                  "h-4 w-4 text-muted-foreground transition-transform duration-200",
-                  vlmOpen && "rotate-180",
-                )}
-              />
-            </CollapsibleTrigger>
-            <CollapsibleContent className="pt-4 space-y-6">
-              <div className="space-y-2">
-                <LabelWrapper
-                  id="vlm-model"
-                  label="Vision model"
-                  helperText="Pick a vision-capable model; the provider is set from your selection"
-                  required={pictureDescriptions}
-                >
-                  <ModelSelector
-                    groupedOptions={groupedVlmModels}
-                    custom
-                    noOptionsPlaceholder={
-                      isLoadingAnyVlmModels
-                        ? "Loading models..."
-                        : catalogError
-                          ? "Could not load the model catalogue. Retry later."
-                          : "No models detected. Configure a model provider with vision-capable models first."
-                    }
-                    value={vlmModel}
-                    selectedProvider={effectiveVlmProvider}
-                    onValueChange={handleVlmModelChange}
-                    hasError={!!validationError}
-                    disabled={!pictureDescriptions}
-                    aria-label="Vision model"
-                  />
-                </LabelWrapper>
-                {providerWarning && (
-                  <p className="text-sm text-destructive" role="alert">
-                    Configure a provider with vision-capable models in Settings
-                    &gt; Providers first.
-                  </p>
-                )}
-                {isDoclingDefault && (
-                  <p className="text-sm text-muted-foreground">
-                    Docling uses its own prompt and settings for its default
-                    model, which it downloads from Hugging Face on first use.
-                  </p>
-                )}
-              </div>
-
-              {effectiveVlmProvider === "watsonx" && (
-                <div className="space-y-2">
-                  <LabelWrapper
-                    id="vlm-watsonx-api-version"
-                    label="watsonx API version"
-                    helperText="API version date sent to watsonx.ai"
-                  >
-                    <Input
-                      id="vlm-watsonx-api-version"
-                      type="text"
-                      placeholder={DEFAULT_WATSONX_API_VERSION}
-                      value={vlmWatsonxApiVersion}
-                      onChange={(e) => {
-                        setUserEdited(true);
-                        setVlmWatsonxApiVersion(e.target.value);
-                      }}
-                      disabled={!pictureDescriptions}
-                    />
-                  </LabelWrapper>
-                </div>
-              )}
-
-              <div className="space-y-2">
-                <LabelWrapper
-                  id="vlm-prompt"
-                  label="Prompt"
-                  helperText="Sent to the VLM for every page"
-                >
-                  <Textarea
-                    id="vlm-prompt"
-                    rows={3}
-                    value={vlmPrompt}
-                    onChange={(e) => {
-                      setUserEdited(true);
-                      setVlmPrompt(e.target.value);
-                    }}
-                    disabled={!vlmEnabled}
-                  />
-                </LabelWrapper>
-              </div>
-
-              <div className="space-y-2">
-                <LabelWrapper
-                  id="vlm-response-format"
-                  label="Response format"
-                  helperText="Per-page VLM output. Markdown is compatible with the existing pipeline; the final document is always Docling JSON."
-                >
-                  <Select
-                    value={vlmResponseFormat}
-                    onValueChange={(v) => {
-                      setUserEdited(true);
-                      setVlmResponseFormat(v);
-                    }}
-                    disabled={!vlmEnabled}
-                  >
-                    <SelectTrigger
-                      id="vlm-response-format"
-                      disabled={!vlmEnabled}
-                    >
-                      <SelectValue placeholder="Select a format" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {RESPONSE_FORMATS.map((format) => (
-                        <SelectItem key={format.value} value={format.value}>
-                          {format.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </LabelWrapper>
-              </div>
-
-              <div className="grid grid-cols-3 gap-4">
-                <NumberInput
-                  id="vlm-max-tokens"
-                  label="Max tokens per page"
-                  value={vlmMaxTokens}
-                  onChange={(value) => {
-                    setUserEdited(true);
-                    setVlmMaxTokens(Math.max(1, value));
-                  }}
-                  unit="tokens"
-                  min={1}
-                  disabled={!vlmEnabled}
-                />
-                <NumberInput
-                  id="vlm-concurrency"
-                  label="Concurrency"
-                  value={vlmConcurrency}
-                  onChange={(value) => {
-                    setUserEdited(true);
-                    setVlmConcurrency(Math.max(1, value));
-                  }}
-                  unit="requests"
-                  min={1}
-                  disabled={!vlmEnabled}
-                />
-                <NumberInput
-                  id="vlm-timeout"
-                  label="API timeout"
-                  value={vlmTimeout}
-                  onChange={(value) => {
-                    setUserEdited(true);
-                    setVlmTimeout(Math.max(1, value));
-                  }}
-                  unit="seconds"
-                  min={1}
-                  disabled={!vlmEnabled}
-                />
-              </div>
-
-              {validationError && (
-                <p className="text-sm text-destructive" role="alert">
-                  {validationError}
-                </p>
-              )}
-            </CollapsibleContent>
-          </Collapsible>
-        )}
       </div>
     </section>
   );

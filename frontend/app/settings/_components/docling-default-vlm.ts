@@ -53,6 +53,9 @@ export function doclingDefaultVlmGroup(): GroupedModelOption {
   return {
     group: "Docling",
     provider: DOCLING_DEFAULT_VLM_PROVIDER,
+    // A typed model name can't run under "docling": the backend sends no
+    // model for that provider, so the name would be silently ignored.
+    allowCustom: false,
     icon: getModelLogo("", "local"),
     options: [
       {

@@ -61,6 +61,62 @@ function renderV2(v2 = true) {
   );
 }
 
+describe("KnowledgeDateRangeV2 in SaaS", () => {
+  beforeEach(() => {
+    histogramRequests = [];
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2024, 5, 20, 12));
+  });
+  afterEach(() => vi.useRealTimers());
+
+  let authMeResponses = 0;
+
+  function renderSaas(v2: boolean) {
+    authMeResponses = 0;
+    const auth = withAuth(authPresets.admin, {
+      me: { run_mode: "saas", date_range_v2: v2 },
+    });
+    renderWithProviders(<KnowledgeDateRangeFilter />, {
+      providers: ["auth", "knowledgeFilter"],
+      auth,
+      handlers: [
+        http.get("/api/auth/me", () => {
+          authMeResponses += 1;
+          return HttpResponse.json({
+            ...auth.me,
+            run_mode: "saas",
+            date_range_v2: v2,
+          });
+        }),
+        histogramHandler,
+      ],
+    });
+  }
+
+  it("shows the V2 picker when the flag is on", async () => {
+    renderSaas(true);
+    await click(
+      await screen.findByRole("button", { name: /filter by date range/i }),
+    );
+    expect(await screen.findByText("Quick ranges")).toBeInTheDocument();
+    expect(screen.getByText("Custom range")).toBeInTheDocument();
+  });
+
+  it("hides the picker and requests no histogram when the flag is off", async () => {
+    renderSaas(false);
+    // Wait for /auth/me to answer and the provider to apply it before asserting
+    // absence, otherwise the loading state would pass vacuously.
+    await waitFor(() => expect(authMeResponses).toBeGreaterThan(0));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect(
+      screen.queryByRole("button", { name: /filter by date range/i }),
+    ).not.toBeInTheDocument();
+    expect(histogramRequests).toHaveLength(0);
+  });
+});
+
 describe("KnowledgeDateRangeV2", () => {
   beforeEach(() => {
     histogramRequests = [];

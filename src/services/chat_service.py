@@ -2,7 +2,7 @@ import json
 from typing import Any
 
 from agent import async_langflow
-from auth_context import set_auth_context
+from auth_context import set_auth_context, set_chat_ingestion_context
 from config.settings import (
     DISABLE_CHAT_WITH_LANGFLOW,
     DISABLE_NUDGES_WITH_LANGFLOW,
@@ -10,6 +10,7 @@ from config.settings import (
     LANGFLOW_URL,
     NUDGES_FLOW_ID,
     clients,
+    is_langflow_disabled,
 )
 from config.storage_mode import db_writes_enabled
 from utils.langflow_utils import fence_untrusted_text
@@ -57,6 +58,9 @@ class ChatService:
         stream: bool = False,
         filter_id: str = None,
         storage_user_id: str = None,
+        owner_name: str | None = None,
+        owner_email: str | None = None,
+        can_upload_knowledge: bool = False,
     ):
         """Handle chat requests with OpenRAG's native Python agent."""
         if not prompt:
@@ -82,6 +86,7 @@ class ChatService:
         # Set authentication context for this request so tools can access it
         if user_id and jwt_token:
             set_auth_context(user_id, jwt_token)
+        set_chat_ingestion_context(owner_name, owner_email, can_upload_knowledge)
 
         if stream:
             return self.native_chat_agent.stream(
@@ -114,13 +119,14 @@ class ChatService:
         owner_name: str = None,
         owner_email: str = None,
         storage_user_id: str = None,
+        can_upload_knowledge: bool = False,
     ):
         """Handle Langflow chat requests"""
         if not prompt:
             raise ValueError("Prompt is required")
         conversation_user_id = storage_user_id or user_id
 
-        if DISABLE_CHAT_WITH_LANGFLOW:
+        if DISABLE_CHAT_WITH_LANGFLOW or is_langflow_disabled():
             logger.info(
                 "[CHAT] DISABLE_CHAT_WITH_LANGFLOW enabled; routing /langflow to native /chat"
             )
@@ -141,6 +147,9 @@ class ChatService:
                 stream=stream,
                 filter_id=filter_id,
                 storage_user_id=storage_user_id,
+                owner_name=owner_name,
+                owner_email=owner_email,
+                can_upload_knowledge=can_upload_knowledge,
             )
 
         if not LANGFLOW_URL or not LANGFLOW_CHAT_FLOW_ID:
@@ -314,7 +323,7 @@ class ChatService:
         search_service=None,
     ):
         """Suggested prompts, from the Langflow nudges flow or natively without Langflow."""
-        if not DISABLE_NUDGES_WITH_LANGFLOW:
+        if not DISABLE_NUDGES_WITH_LANGFLOW and not is_langflow_disabled():
             return await self.langflow_nudges_chat(
                 user_id,
                 jwt_token,
@@ -412,7 +421,7 @@ class ChatService:
         user_ast_messages = [m for m in messages if m.get("role") in ["user", "assistant"]]
 
         # If no history in memory, try fetching from Langflow persistent history
-        if not user_ast_messages:
+        if not user_ast_messages and not is_langflow_disabled():
             from services.langflow_history_service import langflow_history_service
 
             try:
@@ -650,7 +659,7 @@ class ChatService:
         )
         conversation_user_id = storage_user_id or user_id
 
-        if endpoint == "langflow" and not DISABLE_CHAT_WITH_LANGFLOW:
+        if endpoint == "langflow" and not DISABLE_CHAT_WITH_LANGFLOW and not is_langflow_disabled():
             # Prepare extra headers for JWT authentication and embedding model.
             # NOTE: extra_headers accumulates raw secrets (JWT, provider API keys).
             # Never log this dict or pass it to a logger call
@@ -779,7 +788,7 @@ class ChatService:
                     "langflow_deleted": False,
                     "error": "Conversation not found",
                 }
-            if DISABLE_CHAT_WITH_LANGFLOW:
+            if DISABLE_CHAT_WITH_LANGFLOW or is_langflow_disabled():
                 await self.session_ownership_service.release_session(user_id, session_id)
                 return {
                     "success": True,

@@ -79,10 +79,14 @@ export function KnowledgeDateRangeFilter() {
   );
 }
 
+/** Base gate: always on in OSS, on in SaaS only when the backend reports v2. */
 export function useDateRangeFilterEnabled(): boolean {
-  const { runMode } = useAuth();
+  const { runMode, dateRangeV2 } = useAuth();
   const isCloudBrand = useIsCloudBrand();
-  return isDateRangeFilterEnabled(runMode, { isCloudBrand });
+  return isDateRangeFilterEnabled(runMode, {
+    isCloudBrand,
+    dateRangeV2,
+  });
 }
 
 /** Date range v2 gate. Nothing consumes this yet. */

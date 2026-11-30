@@ -213,7 +213,7 @@ export function ModelSelector({
         deferredSearch &&
         matches.length === 0 &&
         deprecatedCount === 0 &&
-        !allowCustomEntry
+        (!allowCustomEntry || group.allowCustom === false)
       ) {
         return [];
       }
@@ -358,6 +358,7 @@ export function ModelSelector({
                     group.provider ?? group.options[0]?.provider;
                   const showCustom =
                     showCustomEntry &&
+                    group.allowCustom !== false &&
                     !group.options.some(
                       (option) => option.value === customValue,
                     );

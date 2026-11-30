@@ -320,6 +320,72 @@ describe("KnowledgeFilterPanel date ingested", () => {
   });
 });
 
+/** Surfaces the resolved run mode so tests can wait for auth to settle. */
+function RunModeProbe() {
+  const { runMode } = useAuth();
+  return <output aria-label="Run mode">{runMode ?? "pending"}</output>;
+}
+
+describe("KnowledgeFilterPanel date ingested in SaaS", () => {
+  const saasAuth = (v2: boolean) =>
+    withAuth(authPresets.admin, {
+      me: { run_mode: "saas", date_range_v2: v2 },
+      usersMe: { permissions: ["kf:create", "kf:edit:own"] },
+    });
+
+  async function renderSaasPanel(v2: boolean) {
+    putBody = undefined;
+    server.use(
+      http.post("/api/search", () => HttpResponse.json({ aggregations: {} })),
+      http.put("/api/knowledge-filter/f1", async ({ request }) => {
+        putBody = (await request.json()) as { queryData?: string };
+        return HttpResponse.json({ success: true, filter: saved(true) });
+      }),
+    );
+    renderWithProviders(
+      <>
+        <RunModeProbe />
+        <Harness withDates />
+      </>,
+      {
+        providers: ["auth", "knowledgeFilter"],
+        auth: saasAuth(v2),
+      },
+    );
+    // Wait for auth to report SaaS and for the panel to render, so a missing
+    // "Date ingested" below is a real absence, not the loading state.
+    await waitFor(() =>
+      expect(screen.getByLabelText("Run mode")).toHaveTextContent("saas"),
+    );
+    await screen.findByRole("button", { name: /update filter/i });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 9, 23, 12));
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("shows the field when the v2 flag is on", async () => {
+    await renderSaasPanel(true);
+    expect(await screen.findByText("Date ingested")).toBeInTheDocument();
+  });
+
+  it("hides the field when the v2 flag is off", async () => {
+    await renderSaasPanel(false);
+    expect(screen.queryByText("Date ingested")).not.toBeInTheDocument();
+  });
+
+  it("keeps the exact saved bounds and context when saving with the field hidden", async () => {
+    await renderSaasPanel(false);
+    expect(screen.queryByText("Date ingested")).not.toBeInTheDocument();
+    const data = await save();
+    expect(data.filters.created_after).toBe(AFTER);
+    expect(data.filters.created_before).toBe(BEFORE);
+    expect(data.date_range_context).toEqual(CONTEXT);
+  });
+});
+
 describe("KnowledgeFilterPanel keeps unsaved editor dates", () => {
   let v2 = false;
 
@@ -413,5 +479,188 @@ describe("KnowledgeFilterPanel keeps unsaved editor dates", () => {
       ).toBeInTheDocument(),
     );
     await draftSurvives();
+  });
+});
+
+describe("KnowledgeFilterPanel chat scope", () => {
+  const ALL = {
+    data_sources: ["*"],
+    document_types: ["*"],
+    owners: ["*"],
+    connector_types: ["*"],
+  };
+
+  function unscoped(query: string) {
+    return {
+      ...saved(false),
+      name: "Labs",
+      query_data: JSON.stringify({
+        query,
+        filters: ALL,
+        limit: 10,
+        scoreThreshold: 0,
+        color: "zinc",
+        icon: "filter",
+      }),
+    };
+  }
+
+  function ScopeHarness({ query }: { query: string }) {
+    const { setSelectedFilter } = useKnowledgeFilter();
+    // biome-ignore lint/correctness/useExhaustiveDependencies: select once on mount
+    useEffect(() => {
+      setSelectedFilter(unscoped(query));
+    }, []);
+    return <KnowledgeFilterPanel />;
+  }
+
+  let searchBodies: Array<Record<string, unknown>>;
+
+  async function renderScope(
+    query: string,
+    matches: string[] = [],
+    typeBuckets: Array<{ key: string; label?: string }> = [],
+  ) {
+    putBody = undefined;
+    searchBodies = [];
+    renderWithProviders(<ScopeHarness query={query} />, {
+      providers: ["auth", "knowledgeFilter"],
+      auth,
+      handlers: [
+        http.post("/api/search", async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          searchBodies.push(body);
+          return HttpResponse.json({
+            aggregations: {
+              data_sources: {
+                buckets: matches.map((filename) => ({
+                  key: filename,
+                  doc_count: 1,
+                })),
+              },
+              document_types: {
+                buckets: typeBuckets.map((b) => ({ ...b, doc_count: 1 })),
+              },
+            },
+          });
+        }),
+        http.put("/api/knowledge-filter/f1", async ({ request }) => {
+          putBody = (await request.json()) as { queryData?: string };
+          return HttpResponse.json({ success: true, filter: unscoped(query) });
+        }),
+      ],
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /update filter/i }),
+      ).toBeEnabled(),
+    );
+  }
+
+  const clickUpdate = async () =>
+    click(screen.getByRole("button", { name: /update filter/i }));
+
+  it("says the filter is not applied in chat while nothing is selected", async () => {
+    await renderScope("labs");
+    expect(screen.getByText(/not applied in chat/i)).toBeInTheDocument();
+  });
+
+  it("offers filenames from the sources list and saves the ticked ones", async () => {
+    await renderScope("labs", ["labs.pdf", "labs-notes.txt", "other.md"]);
+    await clickUpdate();
+
+    expect(
+      await screen.findByRole("heading", {
+        name: /this filter won't apply in chat/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText(/2 files match "labs"/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("checkbox", { name: "other.md" }),
+    ).not.toBeInTheDocument();
+    expect(putBody).toBeUndefined();
+    expect(searchBodies.some((b) => b.resultMode === "knowledge_sources")).toBe(
+      false,
+    );
+
+    await click(screen.getByRole("checkbox", { name: "labs-notes.txt" }));
+    await click(screen.getByRole("button", { name: /apply and save/i }));
+
+    await waitFor(() => expect(putBody).toBeDefined());
+    const data = savedQueryData();
+    expect(data.query).toBe("labs");
+    expect(data.filters.data_sources).toEqual(["labs.pdf"]);
+    expect(data.filters.document_types).toEqual(["*"]);
+  });
+
+  it("does not treat a facet count as part of the filename", async () => {
+    await renderScope("1", ["labs.pdf"]);
+    await clickUpdate();
+
+    expect(await screen.findByText(/no files match "1"/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("checkbox", { name: "labs.pdf" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("suggests the document type when the query is a file extension", async () => {
+    await renderScope(".txt", [], [{ key: "text/plain", label: "Text" }]);
+    await waitFor(() =>
+      expect(searchBodies.some((b) => b.query === "*")).toBe(true),
+    );
+    await clickUpdate();
+
+    expect(await screen.findByRole("checkbox", { name: "Text" })).toBeChecked();
+    expect(searchBodies.some((b) => b.resultMode === "knowledge_sources")).toBe(
+      false,
+    );
+
+    await click(screen.getByRole("button", { name: /apply and save/i }));
+    await waitFor(() => expect(putBody).toBeDefined());
+    const data = savedQueryData();
+    expect(data.filters.document_types).toEqual(["text/plain"]);
+    expect(data.filters.data_sources).toEqual(["*"]);
+  });
+
+  it("saves unchanged for the Knowledge table only", async () => {
+    await renderScope("labs", ["labs.pdf"]);
+    await clickUpdate();
+    await screen.findByText(/1 file matches "labs"/i);
+
+    await click(
+      screen.getByRole("button", { name: /save for knowledge table only/i }),
+    );
+    await waitFor(() => expect(putBody).toBeDefined());
+    const data = savedQueryData();
+    expect(data.query).toBe("labs");
+    expect(data.filters).toMatchObject(ALL);
+  });
+
+  it("saves nothing on Cancel", async () => {
+    await renderScope("labs", ["labs.pdf"]);
+    await clickUpdate();
+    await screen.findByText(/1 file matches "labs"/i);
+
+    await click(screen.getByRole("button", { name: /^cancel$/i }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("heading", { name: /won't apply in chat/i }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(putBody).toBeUndefined();
+  });
+
+  it("only offers a table-only save when nothing matches", async () => {
+    await renderScope("nothing-here", []);
+    await clickUpdate();
+
+    expect(
+      await screen.findByText(/no files match "nothing-here"/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /apply and save/i }),
+    ).not.toBeInTheDocument();
   });
 });
