@@ -1,8 +1,11 @@
 import base64
+import hashlib
+import hmac
 import json
 import os
 import secrets
 import sys
+from enum import Enum
 from typing import Any
 
 import aiofiles
@@ -19,16 +22,34 @@ ENCRYPTION_ALGORITHM = "AES-256-GCM"
 KDF_ALGORITHM = hashes.SHA256()
 KDF_ITERATIONS = 100000
 
+PRIMARY_KEY_ENV = "OPENRAG_ENCRYPTION_KEY"
+SECONDARY_KEY_ENV = "OPENRAG_ENCRYPTION_KEY2"
+# Domain separator for key ids. Changing it orphans every stored kid.
+_KID_CONTEXT = b"openrag-kid-v1"
+
 _cached_master_secret: str | None = None
+_cached_secondary_secret: str | None = None
+
+
+class KeySlot(Enum):
+    """Which configured key authenticated a stored value."""
+
+    PRIMARY = "primary"
+    SECONDARY = "secondary"
+
+
+def key_id(secret: str) -> str:
+    """Non-reversible identifier of a key, stored as ``kid`` in new envelopes."""
+    return hmac.new(secret.encode("utf-8"), _KID_CONTEXT, hashlib.sha256).hexdigest()[:16]
 
 
 def get_master_secret() -> str | None:
-    """Retrieve the master secret string from local environment."""
+    """Retrieve the primary key: the only key used to encrypt."""
     global _cached_master_secret
     if _cached_master_secret is not None:
         return _cached_master_secret
 
-    secret_str = os.environ.get("OPENRAG_ENCRYPTION_KEY")
+    secret_str = os.environ.get(PRIMARY_KEY_ENV)
 
     if not secret_str:
         if os.environ.get("OPENRAG_ENFORCE_PREREQUISITES", "false").lower() in ("true", "1", "yes"):
@@ -43,16 +64,60 @@ def get_master_secret() -> str | None:
     return secret_str
 
 
+def get_secondary_secret() -> str | None:
+    """Retrieve the decrypt-only key used while rotating away from it.
+
+    Returns None when unset, when no primary key is configured, or when it
+    equals the primary key (startup rejects or warns about those cases).
+    """
+    global _cached_secondary_secret
+    if _cached_secondary_secret is not None:
+        return _cached_secondary_secret
+
+    secret_str = os.environ.get(SECONDARY_KEY_ENV)
+    if not secret_str:
+        return None
+    primary = get_master_secret()
+    if primary is None or secret_str == primary:
+        return None
+
+    _cached_secondary_secret = secret_str
+    return secret_str
+
+
 def enforce_startup_prerequisites():
     """
-    Validates that the encryption master secret is available if ENFORCE_PREREQUISITES is set.
-    This should be called early during application startup.
+    Validates the encryption keys. This should be called early during application startup.
+
+    Exits when ENFORCE_PREREQUISITES is set without a primary key, or when the
+    decrypt-only secondary key is set without a primary key.
     """
     try:
-        get_master_secret()
+        primary = get_master_secret()
     except RuntimeError as e:
         logger.critical(str(e))
         sys.exit(1)
+
+    secondary = os.environ.get(SECONDARY_KEY_ENV)
+    if not secondary:
+        return
+    if primary is None:
+        logger.critical(
+            "CRITICAL: OPENRAG_ENCRYPTION_KEY2 is set but OPENRAG_ENCRYPTION_KEY is not. "
+            "OPENRAG_ENCRYPTION_KEY2 only decrypts; set the new key in OPENRAG_ENCRYPTION_KEY."
+        )
+        sys.exit(1)
+    if secondary == primary:
+        logger.warning(
+            "OPENRAG_ENCRYPTION_KEY2 equals OPENRAG_ENCRYPTION_KEY and is ignored; "
+            "remove it, or set it to the previous key to rotate."
+        )
+        return
+    logger.info(
+        "Two-key mode: OPENRAG_ENCRYPTION_KEY2 is decrypt-only",
+        primary_kid=key_id(primary),
+        secondary_kid=key_id(secondary),
+    )
 
 
 def encrypt_secret(plaintext: str, tenant_id: str = "openrag") -> dict[str, Any] | str:
@@ -92,6 +157,7 @@ def _encrypt_with_key(plaintext: str, master_secret: str, tenant_id: str) -> dic
         "algorithm": ENCRYPTION_ALGORITHM,
         "kdf": "PBKDF2HMAC-SHA256",
         "tenant_id": tenant_id,
+        "kid": key_id(master_secret),
         "salt": base64.b64encode(salt).decode("ascii"),
         "nonce": base64.b64encode(nonce).decode("ascii"),
         "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
@@ -120,33 +186,66 @@ def _decrypt_with_key(
     return plaintext.decode()
 
 
-def decrypt_secret(payload: dict[str, Any] | str, expected_tenant_id: str | None = None) -> str:
-    """
-    Decrypt a secret payload using AES-256-GCM.
-    Supports backward compatibility with non-KDF base64 raw keys.
-    If expected_tenant_id is provided, it is used as the authoritative tenant identifier
-    for constructing the AES-GCM AAD, and the payload's tenant_id (if present) must match it.
-    """
-    if not isinstance(payload, dict):
-        return payload
+def _candidate_keys(payload: dict[str, Any]) -> list[tuple[KeySlot, str]]:
+    """Configured keys in try order: the key named by ``kid`` first, then the rest.
 
+    A ``kid`` that names no configured key (or a stale one left by an older
+    rewrite) only reorders; every configured key is still tried.
+    """
+    primary = get_master_secret()
+    if not primary:
+        return []
+    keys = [(KeySlot.PRIMARY, primary)]
+    if secondary := get_secondary_secret():
+        keys.append((KeySlot.SECONDARY, secondary))
+    kid = payload.get("kid")
+    if kid and len(keys) > 1 and key_id(keys[1][1]) == kid:
+        keys.reverse()
+    return keys
+
+
+def decrypt_secret_with_slot(
+    payload: dict[str, Any], expected_tenant_id: str | None = None
+) -> tuple[str, KeySlot]:
+    """Decrypt an AES-256-GCM envelope and report which configured key authenticated it."""
     if payload.get("algorithm") != ENCRYPTION_ALGORITHM or "ciphertext" not in payload:
         raise ValueError(
             "Invalid encrypted secret payload: expected AES-256-GCM envelope with 'algorithm' "
             "set to 'AES-256-GCM' and a 'ciphertext' field."
         )
 
-    master_secret = get_master_secret()
-    if not master_secret:
+    keys = _candidate_keys(payload)
+    if not keys:
         raise ValueError(
             "Master secret not found in environment, but encrypted secret detected in config."
         )
 
-    try:
-        return _decrypt_with_key(payload, master_secret, expected_tenant_id)
-    except Exception as e:
-        logger.error(f"Failed to decrypt secret: {e}")
-        raise ValueError(f"Failed to decrypt secret: {e}") from e
+    error: Exception | None = None
+    for slot, secret in keys:
+        try:
+            return _decrypt_with_key(payload, secret, expected_tenant_id), slot
+        except Exception as e:
+            error = e
+    logger.error(f"Failed to decrypt secret: {error}")
+    raise ValueError(f"Failed to decrypt secret: {error}") from error
+
+
+def decrypt_secret(payload: dict[str, Any] | str, expected_tenant_id: str | None = None) -> str:
+    """
+    Decrypt a secret payload using AES-256-GCM.
+    Tries the key named by the envelope's ``kid`` first, then the other configured key.
+    Supports backward compatibility with non-KDF base64 raw keys.
+    If expected_tenant_id is provided, it is used as the authoritative tenant identifier
+    for constructing the AES-GCM AAD, and the payload's tenant_id (if present) must match it.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    return decrypt_secret_with_slot(payload, expected_tenant_id)[0]
+
+
+def needs_reencryption(payload: dict[str, Any], slot: KeySlot) -> bool:
+    """True when a decrypted envelope should be rewritten with the primary key."""
+    return slot is KeySlot.SECONDARY or "salt" not in payload
 
 
 async def read_encrypted_file(file_path: str) -> tuple[str | None, bool]:
@@ -167,8 +266,10 @@ async def read_encrypted_file(file_path: str) -> tuple[str | None, bool]:
         file_json = json.loads(raw_data)
         if isinstance(file_json, dict) and file_json.get("algorithm") == ENCRYPTION_ALGORITHM:
             expected_tenant_id = os.getenv("OPENRAG_TENANT_ID")
-            decrypted_str = decrypt_secret(file_json, expected_tenant_id=expected_tenant_id)
-            return decrypted_str, False
+            decrypted_str, slot = decrypt_secret_with_slot(
+                file_json, expected_tenant_id=expected_tenant_id
+            )
+            return decrypted_str, needs_reencryption(file_json, slot)
         else:
             # It's plaintext
             needs_upgrade = get_master_secret() is not None
