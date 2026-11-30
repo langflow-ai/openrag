@@ -396,6 +396,18 @@ async def run_startup(app: FastAPI):
     app.state.background_tasks.add(history_migration_task)
     history_migration_task.add_done_callback(app.state.background_tasks.discard)
 
+    # OPENRAG_ENCRYPTION_KEY2 is set during a key rotation: re-encrypt stored
+    # secrets to OPENRAG_ENCRYPTION_KEY without delaying readiness.
+    from utils.encryption import get_secondary_secret
+
+    if get_secondary_secret() is not None:
+        from db.engine import init_engine
+        from utils.key_rotation import run_in_background
+
+        rotation_task = asyncio.create_task(run_in_background(init_engine()))
+        app.state.background_tasks.add(rotation_task)
+        rotation_task.add_done_callback(app.state.background_tasks.discard)
+
 
 async def run_shutdown(app: FastAPI):
     """Single source of truth for shutdown work."""

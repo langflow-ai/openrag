@@ -204,10 +204,8 @@ def _candidate_keys(payload: dict[str, Any]) -> list[tuple[KeySlot, str]]:
     return keys
 
 
-def decrypt_secret_with_slot(
-    payload: dict[str, Any], expected_tenant_id: str | None = None
-) -> tuple[str, KeySlot]:
-    """Decrypt an AES-256-GCM envelope and report which configured key authenticated it."""
+def _decrypt_any(payload: dict[str, Any], expected_tenant_id: str | None) -> tuple[str, KeySlot]:
+    """Decrypt with the configured keys without logging; raises ValueError."""
     if payload.get("algorithm") != ENCRYPTION_ALGORITHM or "ciphertext" not in payload:
         raise ValueError(
             "Invalid encrypted secret payload: expected AES-256-GCM envelope with 'algorithm' "
@@ -226,8 +224,18 @@ def decrypt_secret_with_slot(
             return _decrypt_with_key(payload, secret, expected_tenant_id), slot
         except Exception as e:
             error = e
-    logger.error(f"Failed to decrypt secret: {error}")
     raise ValueError(f"Failed to decrypt secret: {error}") from error
+
+
+def decrypt_secret_with_slot(
+    payload: dict[str, Any], expected_tenant_id: str | None = None
+) -> tuple[str, KeySlot]:
+    """Decrypt an AES-256-GCM envelope and report which configured key authenticated it."""
+    try:
+        return _decrypt_any(payload, expected_tenant_id)
+    except ValueError as e:
+        logger.error(str(e))
+        raise
 
 
 def decrypt_secret(payload: dict[str, Any] | str, expected_tenant_id: str | None = None) -> str:

@@ -3,6 +3,8 @@
 import argparse
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -37,6 +39,11 @@ def _derive_key(master_secret: str, salt: bytes) -> bytes:
     )
 
 
+def _key_id(master_secret: str) -> str:
+    # Same derivation as utils.encryption.key_id; tests/unit/test_key_rotation.py checks parity.
+    return hmac.new(master_secret.encode(), b"openrag-kid-v1", hashlib.sha256).hexdigest()[:16]
+
+
 def _encrypt_with_key(plaintext: str, master_secret: str, tenant: str) -> dict[str, Any]:
     salt = secrets.token_bytes(16)
     nonce = secrets.token_bytes(12)
@@ -47,6 +54,7 @@ def _encrypt_with_key(plaintext: str, master_secret: str, tenant: str) -> dict[s
         "algorithm": ENCRYPTION_ALGORITHM,
         "kdf": "PBKDF2HMAC-SHA256",
         "tenant_id": tenant,
+        "kid": _key_id(master_secret),
         "salt": base64.b64encode(salt).decode("ascii"),
         "nonce": base64.b64encode(nonce).decode("ascii"),
         "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
