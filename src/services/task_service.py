@@ -792,11 +792,14 @@ class TaskService:
         self, user_id: str, task_id: str, items: list, processor=None
     ) -> None:
         """Background task to process items using custom processor"""
+        # The task this batch counts toward in active_batches, until released.
+        counted_task: UploadTask | None = None
         try:
             upload_task: UploadTask = self.task_store[user_id][task_id]
             upload_task.status = TaskStatus.RUNNING
             upload_task.updated_at = time.time()
             upload_task.active_batches += 1
+            counted_task = upload_task
 
             processor = processor or upload_task.processor
 
@@ -1016,7 +1019,8 @@ class TaskService:
                             error=str(e),
                         )
             finally:
-                upload_task.active_batches -= 1
+                upload_task.active_batches = max(0, upload_task.active_batches - 1)
+                counted_task = None
 
             # Files can be appended (existing_task_id) while the awaits above
             # run, and an appended batch can still be finalizing. Leave the task
@@ -1144,6 +1148,11 @@ class TaskService:
                     worker_count=self._worker_count,
                     exception=str(e),
                 )
+        finally:
+            # A batch cancelled or failed before its finalizer must not hold the
+            # task open for the batches (or retries) that come after it.
+            if counted_task is not None:
+                counted_task.active_batches = max(0, counted_task.active_batches - 1)
 
     def _resolve_upload_task(self, user_id: str, task_id: str) -> UploadTask | None:
         """Look up a task by ID, falling back to anonymous/shared tasks."""

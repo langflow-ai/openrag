@@ -216,6 +216,9 @@ async def carry_over_memberships(file_task: FileTask, filename: str, user_id: st
             filename=filename,
             error=str(e),
         )
+        # The processor overwrites file_task.result when the file finishes, so
+        # the warning is added at completion, in apply_collection_labels.
+        file_task.collection_carry_over_failed = True
         return
     if not isinstance(response, dict):
         return
@@ -434,6 +437,10 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
     ``existing_task_id``) runs this again, and a success there clears the
     warning. Every write is idempotent, so running again is safe.
     """
+    for file_task in upload_task.file_tasks.values():
+        if file_task.collection_carry_over_failed:
+            _warn(file_task)
+
     candidates = [
         ft for ft in upload_task.file_tasks.values() if _labelable(ft) or _skipped_by_filename(ft)
     ]

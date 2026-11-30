@@ -518,6 +518,38 @@ async def test_replacing_a_file_keeps_its_earlier_memberships(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unreadable_memberships_still_replace_and_warn_at_completion(monkeypatch):
+    from models.processors import TaskProcessor
+
+    fake = _FakeOpenSearch({})
+    fake.search = AsyncMock(side_effect=ConnectionError("opensearch unavailable"))
+    _install(monkeypatch, fake)
+    monkeypatch.setattr("models.processors.clients", SimpleNamespace(opensearch=AsyncMock()))
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(return_value=True)
+    processor.delete_document_by_filename = AsyncMock(return_value=3)
+    ft = FileTask(file_path="/tmp/x", filename="report.pdf")
+
+    result = await processor.resolve_duplicate_filename(
+        "report.pdf",
+        AsyncMock(),
+        replace=True,
+        owner_user_id="user-1",
+        allow_anonymous_delete=False,
+        file_task=ft,
+    )
+
+    assert result == "replaced"
+    # The processor replaces the result when the file finishes ingesting.
+    ft.status = TaskStatus.COMPLETED
+    ft.result = {"status": "indexed"}
+
+    await apply_collection_labels(_task(ft), "user-1")
+
+    assert "collection_warning" in ft.result
+
+
+@pytest.mark.asyncio
 async def test_files_without_filter_ids_cost_nothing(monkeypatch):
     fake = _FakeOpenSearch({})
     _install(monkeypatch, fake)
@@ -766,6 +798,53 @@ async def test_task_stays_running_while_an_appended_batch_is_still_labeling(monk
 
     release_b.set()
     await batch_b[0]
+
+    assert task.status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_batch_does_not_hold_the_task_open_for_a_retry(monkeypatch):
+    import asyncio
+
+    from services.task_service import TaskService
+
+    monkeypatch.setattr("config.settings.clients", SimpleNamespace(opensearch=MagicMock()))
+    monkeypatch.setattr(
+        "config.settings.clients.opensearch.indices.refresh", AsyncMock(), raising=False
+    )
+    started = asyncio.Event()
+
+    class _HangingProcessor:
+        async def process_item(self, upload_task, item, file_task):
+            started.set()
+            await asyncio.Event().wait()
+
+    class _Processor:
+        async def process_item(self, upload_task, item, file_task):
+            file_task.status = TaskStatus.COMPLETED
+            upload_task.successful_files += 1
+
+    service = TaskService(document_service=Mock(), ingestion_timeout=2)
+    task = UploadTask(
+        task_id="t1",
+        total_files=1,
+        file_tasks={"/a": FileTask(file_path="/a", filename="a")},
+        processor=_HangingProcessor(),
+    )
+    service.task_store.setdefault("user1", {})["t1"] = task
+
+    batch = asyncio.create_task(service.background_custom_processor("user1", "t1", ["/a"]))
+    await started.wait()
+    batch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await batch
+
+    assert task.active_batches == 0
+
+    # A retry runs the file again on the same task.
+    task.file_tasks["/a"] = FileTask(file_path="/a", filename="a")
+    task.processed_files = 0
+    await service.background_custom_processor("user1", "t1", ["/a"], processor=_Processor())
 
     assert task.status == TaskStatus.COMPLETED
 

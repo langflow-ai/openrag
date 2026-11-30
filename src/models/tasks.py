@@ -72,6 +72,9 @@ class FileTask:
     # (services.collection_membership).
     filter_ids: tuple[str, ...] = ()
     collection_labels_applied: bool = False
+    # A replace could not read the filters the old chunks belonged to, so the
+    # file may have left them. Reported as collection_warning at completion.
+    collection_carry_over_failed: bool = False
 
     @property
     def duration_seconds(self) -> float:
