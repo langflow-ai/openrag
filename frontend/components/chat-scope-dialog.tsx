@@ -7,6 +7,7 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -162,7 +163,7 @@ export function ChatScopeDialog({
           )}
         </div>
 
-        <div className="flex flex-wrap justify-end gap-2">
+        <DialogFooter>
           <Button
             type="button"
             variant="outline"
@@ -191,7 +192,7 @@ export function ChatScopeDialog({
               Save for Knowledge table only
             </Button>
           )}
-        </div>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );
