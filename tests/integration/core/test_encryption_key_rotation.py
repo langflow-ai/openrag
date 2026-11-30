@@ -144,12 +144,13 @@ class Deployment:
 
     def status(self, primary, secondary=None):
         env = {**os.environ, **self.env(), "OPENRAG_ENCRYPTION_KEY": primary}
+        env["PYTHONPATH"] = str(ROOT / "src")
         env.pop("OPENRAG_ENCRYPTION_KEY2", None)
         if secondary:
             env["OPENRAG_ENCRYPTION_KEY2"] = secondary
         return subprocess.run(
             [sys.executable, "-m", "utils.key_rotation", "status", "--require-primary"],
-            cwd=ROOT / "src",
+            cwd=ROOT,
             env=env,
             capture_output=True,
             text=True,

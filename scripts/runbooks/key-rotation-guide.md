@@ -5,7 +5,7 @@ This guide is the starting point for an SRE rotating the two independent encrypt
 | Key | Protects | Stored in | Runbook |
 | --- | --- | --- | --- |
 | Langflow Fernet key (`LANGFLOW_SECRET_KEY`) | Langflow `Credential` global variables (`langflow.db`) | K8s secret `openrag-lf-env`, IBM Secrets Manager `<tenant-namespace>-langflow-fernet-key` | [scripts/migration/langflow/langflow-key-rotation-secure.md](../migration/langflow/langflow-key-rotation-secure.md) |
-| OpenRAG backend key (`OPENRAG_ENCRYPTION_KEY`, plus `OPENRAG_ENCRYPTION_KEY2` while rotating) | Backend database fields, `connections.json`, OAuth token caches, `config.yaml` provider keys | `.env` entry of the backend key secret, or the Operator's key Secret | [scripts/runbooks/openrag-two-key-rotation.md](openrag-two-key-rotation.md) (online, default)<br>[scripts/legacy/offline-key-rotation/full-restore-runbook.md](../legacy/offline-key-rotation/full-restore-runbook.md) (offline fallback) |
+| OpenRAG backend key (`OPENRAG_ENCRYPTION_KEY`, plus `OPENRAG_ENCRYPTION_KEY2` while rotating) | Backend database fields, `connections.json`, OAuth token caches, `config.yaml` provider keys | `.env` entry of the backend key secret, or the Operator's key Secret | [scripts/runbooks/openrag-two-key-rotation.md](openrag-two-key-rotation.md) (online, when you control the backend environment)<br>[scripts/legacy/offline-key-rotation/full-restore-runbook.md](../legacy/offline-key-rotation/full-restore-runbook.md) (offline: OpenRAG Helm chart or Operator) |
 
 The two keys are unrelated. Rotate them one at a time, each in its own change window, and smoke test after each.
 
@@ -32,7 +32,10 @@ Follow [scripts/migration/langflow/langflow-key-rotation-secure.md](../migration
 
 ## B. Rotate the OpenRAG backend encryption key
 
-Follow [scripts/runbooks/openrag-two-key-rotation.md](openrag-two-key-rotation.md). The backend keeps serving throughout:
+Pick the procedure by how the backend is deployed:
+
+- **OpenRAG Helm chart or Operator:** use the [offline full-restore runbook](../legacy/offline-key-rotation/full-restore-runbook.md). The chart doesn't render `OPENRAG_ENCRYPTION_KEY2`, and the Operator rejects any change to the encryption key, so online rotation isn't available there.
+- **Backend environment you control** (your own manifests or `.env`): follow [scripts/runbooks/openrag-two-key-rotation.md](openrag-two-key-rotation.md). The backend keeps serving throughout:
 
 1. **Phase 0.** Deploy the two-key release with the current key unchanged, and soak.
 2. **Phase 1.** Set `OPENRAG_ENCRYPTION_KEY` to the new key and `OPENRAG_ENCRYPTION_KEY2` to the current key. Restart once. The backend reads both keys and writes with the new one.
@@ -41,7 +44,7 @@ Follow [scripts/runbooks/openrag-two-key-rotation.md](openrag-two-key-rotation.m
 
 **Rollback (Phases 1 and 2):** swap the two keys and restart. The background job moves everything back to the old key.
 
-Use the [offline full-restore runbook](../legacy/offline-key-rotation/full-restore-runbook.md) only in the cases listed under **When to use the offline procedure instead** in the two-key runbook. It needs about 15 minutes of backend downtime and covers SQLite deployments only.
+The offline runbook needs about 15 minutes of backend downtime and covers SQLite deployments only.
 
 ## After both rotations
 

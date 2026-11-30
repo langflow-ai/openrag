@@ -256,8 +256,12 @@ class ConnectionManager:
                 for k, v in conn_data["config"].items():
                     if isinstance(v, dict) and not (plugin_cls is not None and k in plugin_keys):
                         # Opaque envelope (e.g. an uninstalled connector's secret): keep
-                        # it on the primary key during a key rotation.
-                        conn_data["config"][k] = reencrypt_to_primary(v, tenant_id)
+                        # it on the primary key during a key rotation. Cache the result so
+                        # later saves take the primary-kid fast path.
+                        rotated = reencrypt_to_primary(v, tenant_id)
+                        if rotated is not v:
+                            config.config[k] = rotated
+                        conn_data["config"][k] = rotated
                     elif (k in secret_keys or k in plugin_keys) and isinstance(v, str):
                         conn_data["config"][k] = encrypt_secret(v, tenant_id=tenant_id)
                         if (
@@ -284,10 +288,11 @@ class ConnectionManager:
 
         # Records that could not be loaded are written back verbatim (already in
         # their at-rest form), unless a loaded connection now owns that id.
+        self._unloadable_records = [_reencrypt_record(raw) for raw in self._unloadable_records]
         for raw in self._unloadable_records:
             raw_id = raw.get("connection_id") if isinstance(raw, dict) else None
             if raw_id is None or raw_id not in self.connections:
-                data["connections"].append(_reencrypt_record(raw))
+                data["connections"].append(raw)
 
         # A fresh 0600 file avoids exposing credentials through a permissive
         # legacy connections.json mode; replace only after all encryption succeeds.

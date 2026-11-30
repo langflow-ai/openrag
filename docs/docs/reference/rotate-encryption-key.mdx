@@ -26,7 +26,7 @@ Langflow's Fernet key (`LANGFLOW_SECRET_KEY`) is separate. Rotating `OPENRAG_ENC
 3. **Wait for the re-encryption to finish.** Wait for `Key rotation complete` in the backend logs. Then, inside the backend container, run:
 
    ```bash
-   cd /app/src && /app/.venv/bin/python -m utils.key_rotation status --require-primary
+   cd /app && PYTHONPATH=/app/src /app/.venv/bin/python -m utils.key_rotation status --require-primary
    ```
 
    It must exit `0`. It never prints secret values.
@@ -36,10 +36,10 @@ To roll back during steps 2 or 3, swap the two keys and restart. OpenRAG then re
 
 Backups taken before step 2 are still encrypted with the old key. Keep the old key in your secrets manager until those backups expire.
 
-For per-platform commands (Docker Compose, Helm, and the Kubernetes Operator), log messages, emergency rotation, and deployments that use rolling updates, see the [two-key rotation runbook](https://github.com/langflow-ai/openrag/blob/main/scripts/runbooks/openrag-two-key-rotation.md).
+For Docker Compose and Kubernetes commands, log messages, emergency rotation, and deployments that use rolling updates, see the [two-key rotation runbook](https://github.com/langflow-ai/openrag/blob/main/scripts/runbooks/openrag-two-key-rotation.md).
 
 :::caution
-On Kubernetes, the Helm chart or Operator must support `OPENRAG_ENCRYPTION_KEY2`. Older Operator releases reject any change to the encryption key.
+Two-key rotation needs both variables in the backend environment. The OpenRAG Helm chart doesn't render `OPENRAG_ENCRYPTION_KEY2`, and the OpenRAG Operator rejects any change to the encryption key. Deployments managed by either use the offline procedure below.
 :::
 
 ## Offline rotation (legacy)
@@ -49,7 +49,7 @@ The offline procedure stops the backend, rotates an isolated restored copy of th
 - the backend can't start
 - token caches are stored where the backend can't find them
 - the old key must never be loaded into the running backend
-- your Helm chart or Operator doesn't support two keys yet
+- the deployment uses the OpenRAG Helm chart or Operator
 
 The tools and instructions are in [`scripts/legacy/offline-key-rotation`](https://github.com/langflow-ai/openrag/tree/main/scripts/legacy/offline-key-rotation):
 

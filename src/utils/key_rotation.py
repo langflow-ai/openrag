@@ -72,6 +72,10 @@ MAX_PASSES = 5
 _KEY_SLOT_HINT = "OPENRAG_ENCRYPTION_KEY2"
 
 
+class RotationError(RuntimeError):
+    """An operator-safe error: its message never contains stored values."""
+
+
 @dataclass
 class StoreCounts:
     """Per-store tally. ``secondary`` and ``undecryptable`` block removing KEY2."""
@@ -115,7 +119,7 @@ class _Pass:
         self.rewrite = rewrite
         self.primary = get_master_secret()
         if not self.primary:
-            raise RuntimeError("OPENRAG_ENCRYPTION_KEY is not set")
+            raise RotationError("OPENRAG_ENCRYPTION_KEY is not set")
         self.primary_kid = key_id(self.primary)
 
     def envelope(
@@ -201,9 +205,10 @@ async def _rotate_table(
     async with engine.connect() as conn:
         table = await conn.run_sync(reflect)
     if table is None:
-        if name not in OPTIONAL_TABLES:
-            logger.warning("Key rotation: table missing", table=name)
-        return
+        if name in OPTIONAL_TABLES:
+            return
+        # A wrong DATABASE_URL or an unmigrated database must not pass as "rotated".
+        raise RotationError(f"required table {name} is missing")
 
     pk = table.c[pk_name]
     raw_columns = [cast(table.c[column], Text).label(column) for column in columns]
@@ -437,7 +442,7 @@ async def rotate_until_converged(
     """Re-encrypt to the primary key until nothing needs the secondary key."""
     secondary = get_secondary_secret()
     if secondary is None:
-        raise RuntimeError(f"{_KEY_SLOT_HINT} is not set")
+        raise RotationError(f"{_KEY_SLOT_HINT} is not set")
     logger.info(
         "Key rotation started",
         primary_kid=key_id(get_master_secret() or ""),
@@ -522,15 +527,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     status.add_argument("--json", action="store_true", help="machine-readable counts")
     args = parser.parse_args(argv)
-    if not get_master_secret():
-        print("OPENRAG_ENCRYPTION_KEY is not set", file=sys.stderr)
-        return 2
     try:
+        if not get_master_secret():
+            print("OPENRAG_ENCRYPTION_KEY is not set", file=sys.stderr)
+            return 2
         return asyncio.run(_status(args.require_primary, args.json))
     except Exception as error:  # noqa: BLE001
         # YAML, JSON and SQL errors can quote stored values; report the type only.
-        print(f"status failed: {type(error).__name__}", file=sys.stderr)
+        print(f"status failed: {type(error).__name__}: {_safe_reason(error)}", file=sys.stderr)
         return 2
+
+
+def _safe_reason(error: Exception) -> str:
+    """Messages written by this module or by key loading are safe to show."""
+    if isinstance(error, RotationError) or str(error).startswith("CRITICAL: OPENRAG_"):
+        return str(error)
+    return "details withheld"
 
 
 if __name__ == "__main__":

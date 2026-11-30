@@ -213,14 +213,11 @@ async def test_undecryptable_value_is_kept_and_blocks_removal(deployment, monkey
 
 
 def run_status_cli(env_overrides, *args):
-    env = {
-        **os.environ,
-        **env_overrides,
-    }
-    env.pop("PYTHONPATH", None)
+    # Same invocation as the runbook: working directory = app root, src on PYTHONPATH.
+    env = {**os.environ, **env_overrides, "PYTHONPATH": str(ROOT / "src")}
     return subprocess.run(
         [sys.executable, "-m", "utils.key_rotation", "status", *args],
-        cwd=ROOT / "src",
+        cwd=ROOT,
         env=env,
         capture_output=True,
         text=True,
@@ -311,6 +308,9 @@ async def test_saving_connections_after_rotation_keeps_opaque_secrets_on_the_new
         encryption.decrypt_secret(saved["bad-1"]["config"]["secret_key"], "owner") == "quarantined"
     )
     assert saved["bad-1"]["created_at"] == "not-a-date"
+    # The rotated envelopes are cached, so later saves skip the key derivation.
+    in_memory = manager.connections["opaque-1"].config["plugin_secret"]
+    assert in_memory["kid"] == encryption.key_id(NEW_KEY)
 
 
 @pytest.mark.asyncio
@@ -330,6 +330,28 @@ async def test_status_command_failure_never_echoes_stored_values(deployment):
     assert result.returncode == 2
     assert "status failed:" in result.stderr
     assert "sk-plaintext-leak" not in result.stdout + result.stderr
+
+
+def test_status_fails_on_an_unmigrated_database(tmp_path):
+    """A wrong DATABASE_URL must not report every secret as rotated."""
+    result = run_status_cli(
+        {
+            "DATABASE_URL": f"sqlite+aiosqlite:///{tmp_path / 'empty.db'}",
+            "OPENRAG_DATA_PATH": str(tmp_path),
+            "OPENRAG_CONFIG_PATH": str(tmp_path),
+            "OPENRAG_ENCRYPTION_KEY": NEW_KEY,
+        },
+        "--require-primary",
+    )
+    assert result.returncode == 2
+    assert "required table users is missing" in result.stderr
+
+
+def test_status_reports_a_missing_key_as_a_configuration_error(tmp_path):
+    env = {"OPENRAG_ENFORCE_PREREQUISITES": "true", "OPENRAG_ENCRYPTION_KEY": ""}
+    result = run_status_cli(env)
+    assert result.returncode == 2
+    assert "Traceback" not in result.stderr
 
 
 @pytest.mark.asyncio

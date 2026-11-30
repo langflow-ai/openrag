@@ -4,6 +4,8 @@ Replaces the OpenRAG backend encryption key while the backend keeps serving. No 
 
 This runbook covers the OpenRAG backend key only. The Langflow Fernet key (`LANGFLOW_SECRET_KEY`) is unrelated; rotate it with [the Langflow runbook](../migration/langflow/langflow-key-rotation-secure.md).
 
+**Where it applies.** Two-key rotation needs both variables set in the backend's environment. That works for Docker Compose, `.env`-managed deployments, and Kubernetes manifests where you control the backend environment. The OpenRAG Helm chart doesn't render `OPENRAG_ENCRYPTION_KEY2`, and the OpenRAG Operator rejects any change to the encryption key. For those deployments, use the [offline procedure](../legacy/offline-key-rotation/full-restore-runbook.md). Without `OPENRAG_ENCRYPTION_KEY2`, the backend behaves exactly as a single-key deployment: no extra decrypt attempts and no background job.
+
 ## How it works
 
 ### Two key slots
@@ -77,8 +79,8 @@ stateDiagram-v2
 
 ## Before you start
 
-- **Version.** Run a backend image that includes two-key support. Kubernetes deployments also need the deploy-repo release (Helm chart or Operator) that supports `OPENRAG_ENCRYPTION_KEY2`. Until then, the Operator rejects any change to the key.
-- **Single backend process.** OpenRAG already requires `UVICORN_WORKERS=1`. Every supported deployment replaces the backend container rather than overlapping old and new ones: Helm and the Operator use the `Recreate` strategy, and Docker Compose replaces the single container. For a custom deployment that uses `RollingUpdate`, follow [Custom rolling deployments](#custom-rolling-deployments).
+- **Version.** Run a backend image that includes two-key support.
+- **Single backend process.** OpenRAG already requires `UVICORN_WORKERS=1`. Restart the backend by replacing it, so no old and new process run at once: Docker Compose replaces the single container, and Kubernetes Deployments should use the `Recreate` strategy. If yours uses `RollingUpdate`, follow [Rolling deployments](#rolling-deployments).
 - **Backups.** Take your normal data backup first. Backups taken before Phase 1 stay encrypted with the old key. Keep the old key in your secrets manager until those backups expire.
 - **Key hygiene.** Never put a key in a command argument, shell history, ticket, or log. Use your secrets manager, hidden prompts, or files with mode 600.
 - **Langflow.** Leave `LANGFLOW_SECRET_KEY` unchanged. No OpenRAG-encrypted value is stored in Langflow.
@@ -109,10 +111,10 @@ Then restart the backend once. Use the steps for your deployment in [Set the key
 **Check:**
 
 ```bash
-# Kubernetes
-kubectl -n $NS logs deploy/$DEP -c backend | grep -E 'Two-key mode|Key rotation'
 # Docker Compose
 docker compose logs openrag-backend | grep -E 'Two-key mode|Key rotation'
+# Kubernetes
+kubectl -n $NS logs deploy/$DEP -c backend | grep -E 'Two-key mode|Key rotation'
 ```
 
 - `Two-key mode` shows two different kids, and `Key rotation started` follows it.
@@ -166,34 +168,11 @@ docker compose up -d openrag-backend
 
 For Phase 3, delete the `OPENRAG_ENCRYPTION_KEY2` line, then run the same command again. The OpenRAG TUI keeps `.env` lines it does not manage, so saving settings in the TUI does not remove `OPENRAG_ENCRYPTION_KEY2`.
 
-### Helm
+### Kubernetes manifests you manage
 
-Requires the chart version that supports `backend.encryption.key2`. It renders `OPENRAG_ENCRYPTION_KEY2` only when set. Write each key to a mode-600 file with no trailing newline, then pass the files, not the values:
+Put both keys in the Secret that feeds the backend's environment or its `.env`, then restart the backend. For Phase 3, remove `OPENRAG_ENCRYPTION_KEY2` and restart again. Never put a key in a command argument; load it from a file or your secrets manager.
 
-```bash
-umask 077
-helm upgrade "$RELEASE" "$CHART" -n "$NS" --reuse-values \
-  --set-file backend.encryption.key="$KEYS/new" \
-  --set-file backend.encryption.key2="$KEYS/old"
-```
-
-For Phase 3, run `helm upgrade` with `--set backend.encryption.key2=` to clear the value. The backend `.env` secret's checksum is on the pod template, so each upgrade restarts the backend.
-
-### Kubernetes Operator
-
-Requires the Operator release that supports `spec.backend.encryptionKey2Secret`. Older Operators reject any key change with `OPENRAG_ENCRYPTION_KEY value mismatch`. Use the [offline procedure](../legacy/offline-key-rotation/full-restore-runbook.md) on a new instance instead.
-
-1. Create an immutable Secret holding the new key. The Operator requires `immutable: true` for key Secrets.
-2. Edit the `OpenRAG` resource:
-   - set `spec.backend.encryptionKeySecret` to the new Secret
-   - set `spec.backend.encryptionKey2Secret` to the Secret that holds the current key. If the Operator generated the current key, that is `<name>-openrag-encryption-key-default`, key `value`.
-
-   The Operator accepts the new primary key only when `encryptionKey2Secret` holds the key currently in use. It rejects `encryptionKey2Secret` without `encryptionKeySecret`.
-3. For Phase 3, remove `spec.backend.encryptionKey2Secret`.
-
-The Operator restarts the backend when the rendered environment changes.
-
-### Custom rolling deployments
+### Rolling deployments
 
 If your backend Deployment uses `RollingUpdate`, an old pod (`KEY=old` only) can briefly run beside a new pod that already writes with the new key. Split Phase 1 into two restarts so that every pod can read both keys at every moment:
 
@@ -204,15 +183,17 @@ Then continue with Phase 2.
 
 ## Run the status command
 
+The command runs in the backend's working directory (`/app`), so relative data and config paths resolve the same way they do for the backend.
+
 ```bash
-# Kubernetes
-kubectl -n $NS exec deploy/$DEP -c backend -- \
-  sh -c 'cd /app/src && exec /app/.venv/bin/python -m utils.key_rotation status --require-primary'
+# Docker Compose
+docker compose exec -e PYTHONPATH=/app/src openrag-backend \
+  /app/.venv/bin/python -m utils.key_rotation status --require-primary
 echo "exit=$?"
 
-# Docker Compose
-docker compose exec openrag-backend \
-  sh -c 'cd /app/src && exec /app/.venv/bin/python -m utils.key_rotation status --require-primary'
+# Kubernetes
+kubectl -n $NS exec deploy/$DEP -c backend -- \
+  env PYTHONPATH=/app/src /app/.venv/bin/python -m utils.key_rotation status --require-primary
 echo "exit=$?"
 ```
 
@@ -220,7 +201,7 @@ echo "exit=$?"
 | --- | --- |
 | `0` | Every stored secret decrypts with `OPENRAG_ENCRYPTION_KEY`. |
 | `1` | Some values need `OPENRAG_ENCRYPTION_KEY2` or decrypt with neither key. `NOT READY` is printed to stderr. |
-| `2` | `OPENRAG_ENCRYPTION_KEY` is not set in the container, or the check could not finish. The error type is printed, never the stored content. |
+| `2` | The check could not finish: `OPENRAG_ENCRYPTION_KEY` is not set, a required table is missing (wrong `DATABASE_URL` or an unmigrated database), or another error occurred. Only the error type or a message written by the check is printed, never stored content. |
 
 Add `--json` for machine-readable counts.
 
@@ -243,4 +224,4 @@ Use [the offline procedure](../legacy/offline-key-rotation/full-restore-runbook.
 - the backend cannot start, so no background job can run
 - token caches live outside the data directory and are not referenced by `connections.json`, so the backend cannot find them
 - the old key must never be loaded into the running backend
-- the deployment runs an Operator or Helm chart without two-key support
+- the deployment uses the OpenRAG Helm chart or Operator
