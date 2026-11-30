@@ -212,22 +212,6 @@ async def test_single_key_deployment_rotates_online_to_a_new_key(deployment, mon
 
 
 @pytest.mark.asyncio
-async def test_two_step_rollout_keeps_both_pod_configs_readable(deployment, monkeypatch):
-    use_keys(monkeypatch, OLD_KEY)
-    await deployment.seed()
-
-    # Step 1a: pods learn the new key as decrypt-only first.
-    use_keys(monkeypatch, OLD_KEY, NEW_KEY)
-    assert await deployment.read_everything() == EXPECTED
-    # Step 1b: a pod promoted to the new key writes with it ...
-    use_keys(monkeypatch, NEW_KEY, OLD_KEY)
-    await encryption.write_encrypted_file(str(deployment.token), '{"refresh_token": "rt"}')
-    # ... and a pod still on step 1a reads that write.
-    use_keys(monkeypatch, OLD_KEY, NEW_KEY)
-    assert await deployment.read_everything() == EXPECTED
-
-
-@pytest.mark.asyncio
 async def test_rollback_by_swapping_keys_converges_back(deployment, monkeypatch):
     use_keys(monkeypatch, OLD_KEY)
     await deployment.seed()

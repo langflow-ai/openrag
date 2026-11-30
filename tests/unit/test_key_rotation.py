@@ -268,7 +268,10 @@ async def test_saving_connections_after_rotation_keeps_opaque_secrets_on_the_new
             "connection_id": "opaque-1",
             "connector_type": "uninstalled_plugin",
             "name": "Opaque",
-            "config": {"plugin_secret": encryption.encrypt_secret("opaque", "owner")},
+            "config": {
+                "plugin_secret": encryption.encrypt_secret("opaque", "owner"),
+                "auth": {"tokens": [encryption.encrypt_secret("nested", "owner")]},
+            },
             "user_id": "owner",
             "created_at": "2026-01-01T00:00:00",
         },
@@ -309,8 +312,11 @@ async def test_saving_connections_after_rotation_keeps_opaque_secrets_on_the_new
     )
     assert saved["bad-1"]["created_at"] == "not-a-date"
     # The rotated envelopes are cached, so later saves skip the key derivation.
-    in_memory = manager.connections["opaque-1"].config["plugin_secret"]
-    assert in_memory["kid"] == encryption.key_id(NEW_KEY)
+    nested = saved["opaque-1"]["config"]["auth"]["tokens"][0]
+    assert encryption.decrypt_secret(nested, "owner") == "nested"
+    in_memory = manager.connections["opaque-1"].config
+    assert in_memory["plugin_secret"]["kid"] == encryption.key_id(NEW_KEY)
+    assert in_memory["auth"]["tokens"][0]["kid"] == encryption.key_id(NEW_KEY)
 
 
 @pytest.mark.asyncio

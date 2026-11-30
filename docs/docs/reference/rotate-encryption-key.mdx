@@ -36,7 +36,7 @@ To roll back during steps 2 or 3, swap the two keys and restart. OpenRAG then re
 
 Backups taken before step 2 are still encrypted with the old key. Keep the old key in your secrets manager until those backups expire.
 
-For Docker Compose and Kubernetes commands, log messages, emergency rotation, and deployments that use rolling updates, see the [two-key rotation runbook](https://github.com/langflow-ai/openrag/blob/main/scripts/runbooks/openrag-two-key-rotation.md).
+For Docker Compose and Kubernetes commands, log messages, and emergency rotation, see the [two-key rotation runbook](https://github.com/langflow-ai/openrag/blob/main/scripts/runbooks/openrag-two-key-rotation.md). Restart the backend so the old process stops before the new one starts (Kubernetes: `Recreate` strategy).
 
 :::caution
 Two-key rotation needs both variables in the backend environment. The OpenRAG Helm chart doesn't render `OPENRAG_ENCRYPTION_KEY2`, and the OpenRAG Operator rejects any change to the encryption key. Deployments managed by either use the offline procedure below.

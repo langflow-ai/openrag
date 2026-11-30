@@ -238,7 +238,7 @@ class ConnectionManager:
 
     async def save_connections(self):
         """Save connections to persistent storage"""
-        from utils.encryption import encrypt_secret, reencrypt_to_primary
+        from utils.encryption import encrypt_secret, reencrypt_tree_to_primary
 
         secret_keys = get_all_secret_keys()
         # Keep plugin secret declarations scoped to their own connection type.
@@ -254,11 +254,13 @@ class ConnectionManager:
             if "config" in conn_data and isinstance(conn_data["config"], dict):
                 tenant_id = conn_data.get("user_id") or "openrag"
                 for k, v in conn_data["config"].items():
-                    if isinstance(v, dict) and not (plugin_cls is not None and k in plugin_keys):
-                        # Opaque envelope (e.g. an uninstalled connector's secret): keep
-                        # it on the primary key during a key rotation. Cache the result so
-                        # later saves take the primary-kid fast path.
-                        rotated = reencrypt_to_primary(v, tenant_id)
+                    if isinstance(v, (dict, list)) and not (
+                        plugin_cls is not None and k in plugin_keys
+                    ):
+                        # Opaque values (e.g. an uninstalled connector's settings) may hold
+                        # envelopes at any depth: keep them on the primary key during a key
+                        # rotation, and cache the result so later saves skip the work.
+                        rotated = reencrypt_tree_to_primary(v, tenant_id)
                         if rotated is not v:
                             config.config[k] = rotated
                         conn_data["config"][k] = rotated

@@ -80,7 +80,7 @@ stateDiagram-v2
 ## Before you start
 
 - **Version.** Run a backend image that includes two-key support.
-- **Single backend process.** OpenRAG already requires `UVICORN_WORKERS=1`. Restart the backend by replacing it, so no old and new process run at once: Docker Compose replaces the single container, and Kubernetes Deployments should use the `Recreate` strategy. If yours uses `RollingUpdate`, follow [Rolling deployments](#rolling-deployments).
+- **One backend process at a time.** OpenRAG already requires `UVICORN_WORKERS=1` and one replica. Every restart in this runbook must stop the old backend before the new one starts: Docker Compose replaces the single container, and Kubernetes Deployments must use the `Recreate` strategy. Don't rotate with `RollingUpdate`. The background job guards file rewrites within one process only, so an overlapping pod that refreshes an OAuth token at the same moment could lose that refresh.
 - **Backups.** Take your normal data backup first. Backups taken before Phase 1 stay encrypted with the old key. Keep the old key in your secrets manager until those backups expire.
 - **Key hygiene.** Never put a key in a command argument, shell history, ticket, or log. Use your secrets manager, hidden prompts, or files with mode 600.
 - **Langflow.** Leave `LANGFLOW_SECRET_KEY` unchanged. No OpenRAG-encrypted value is stored in Langflow.
@@ -171,15 +171,6 @@ For Phase 3, delete the `OPENRAG_ENCRYPTION_KEY2` line, then run the same comman
 ### Kubernetes manifests you manage
 
 Put both keys in the Secret that feeds the backend's environment or its `.env`, then restart the backend. For Phase 3, remove `OPENRAG_ENCRYPTION_KEY2` and restart again. Never put a key in a command argument; load it from a file or your secrets manager.
-
-### Rolling deployments
-
-If your backend Deployment uses `RollingUpdate`, an old pod (`KEY=old` only) can briefly run beside a new pod that already writes with the new key. Split Phase 1 into two restarts so that every pod can read both keys at every moment:
-
-1. **1a:** `OPENRAG_ENCRYPTION_KEY=<old>`, `OPENRAG_ENCRYPTION_KEY2=<new>`. Writes stay on the old key. Pods learn the new key.
-2. **1b:** `OPENRAG_ENCRYPTION_KEY=<new>`, `OPENRAG_ENCRYPTION_KEY2=<old>`. Pods still on 1a can read the new pods' writes.
-
-Then continue with Phase 2.
 
 ## Run the status command
 
