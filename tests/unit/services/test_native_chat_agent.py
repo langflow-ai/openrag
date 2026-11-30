@@ -153,31 +153,24 @@ def test_native_stream_adapter_handles_initial_text_part():
 
 
 @pytest.mark.parametrize(
-    "base_url",
+    ("router_enabled", "port", "expected"),
     [
-        "http://openrag-backend:8000/v1",
-        "http://host.docker.internal:8000/v1",
-        "http://host.containers.internal:8000/v1",
+        (False, 8000, "http://127.0.0.1:8000/v1"),
+        (True, 8100, "http://127.0.0.1:8100"),
     ],
 )
-def test_native_gateway_uses_loopback_for_container_backend_hostnames(monkeypatch, base_url):
+def test_native_gateway_always_uses_its_local_backend(
+    monkeypatch, router_enabled, port, expected
+):
     monkeypatch.setattr(
-        "services.native_chat_agent.get_langflow_llm_base_url",
-        lambda: base_url,
+        "services.native_chat_agent.OPENRAG_BACKEND_ROUTER_ENABLE", router_enabled
     )
-    monkeypatch.setattr("services.native_chat_agent.OPENRAG_BACKEND_ROUTER_ENABLE", False)
-    monkeypatch.setattr("services.native_chat_agent.OPENRAG_BACKEND_PORT", 8000)
+    if router_enabled:
+        monkeypatch.setattr("services.native_chat_agent.OPENRAG_BACKEND_ROUTER_PORT", port)
+    else:
+        monkeypatch.setattr("services.native_chat_agent.OPENRAG_BACKEND_PORT", port)
 
-    assert _native_llm_gateway_url() == "http://127.0.0.1:8000/v1"
-
-
-def test_native_gateway_keeps_an_explicit_proxy_url(monkeypatch):
-    monkeypatch.setattr(
-        "services.native_chat_agent.get_langflow_llm_base_url",
-        lambda: "https://proxy.example/v1",
-    )
-
-    assert _native_llm_gateway_url() == "https://proxy.example/v1"
+    assert _native_llm_gateway_url() == expected
 
 
 def test_native_url_filename_uses_a_safe_display_url():

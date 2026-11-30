@@ -22,7 +22,7 @@ import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import asdict
 from typing import Any, cast
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import urlparse, urlsplit
 
 import httpcore
 import httpx
@@ -52,7 +52,6 @@ from config.settings import (
     OPENRAG_BACKEND_PORT,
     OPENRAG_BACKEND_ROUTER_ENABLE,
     OPENRAG_BACKEND_ROUTER_PORT,
-    get_langflow_llm_base_url,
     get_openrag_config,
 )
 from services.langflow_llm_token_service import HOP_PURPOSE_CHAT, LangflowLlmTokenService
@@ -322,28 +321,11 @@ def _tool_result(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {"result": value}
 
 
-# Hostnames that mean "this backend" to other containers. None of them is a
-# reliable way for the backend process to call its own gateway: ``openrag-backend``
-# exists only on the compose network, and the ``host.docker.internal`` /
-# ``host.containers.internal`` aliases are how containers reach a host-run
-# backend. From that host process they often do not resolve at all.
-_LOCAL_BACKEND_HOSTS = frozenset(
-    {"openrag-backend", "host.docker.internal", "host.containers.internal"}
-)
-
-
 def _native_llm_gateway_url() -> str:
-    """Reach the same gateway as Langflow from the backend process itself.
-
-    Container-facing hostnames are rewritten to loopback. An explicit proxy on
-    any other host is left unchanged.
-    """
-    base_url = get_langflow_llm_base_url()
-    parsed = urlsplit(base_url)
-    if (parsed.hostname or "").lower() not in _LOCAL_BACKEND_HOSTS:
-        return base_url
+    """Return the local LLM gateway URL for the native in-process agent."""
     port = OPENRAG_BACKEND_ROUTER_PORT if OPENRAG_BACKEND_ROUTER_ENABLE else OPENRAG_BACKEND_PORT
-    return urlunsplit((parsed.scheme or "http", f"127.0.0.1:{port}", parsed.path, parsed.query, ""))
+    path = "" if OPENRAG_BACKEND_ROUTER_ENABLE else "/v1"
+    return f"http://127.0.0.1:{port}{path}"
 
 
 def _url_filename(url: str) -> str:
