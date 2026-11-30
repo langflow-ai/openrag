@@ -159,12 +159,8 @@ def test_native_stream_adapter_handles_initial_text_part():
         (True, 8100, "http://127.0.0.1:8100"),
     ],
 )
-def test_native_gateway_always_uses_its_local_backend(
-    monkeypatch, router_enabled, port, expected
-):
-    monkeypatch.setattr(
-        "services.native_chat_agent.OPENRAG_BACKEND_ROUTER_ENABLE", router_enabled
-    )
+def test_native_gateway_always_uses_its_local_backend(monkeypatch, router_enabled, port, expected):
+    monkeypatch.setattr("services.native_chat_agent.OPENRAG_BACKEND_ROUTER_ENABLE", router_enabled)
     if router_enabled:
         monkeypatch.setattr("services.native_chat_agent.OPENRAG_BACKEND_ROUTER_PORT", port)
     else:
