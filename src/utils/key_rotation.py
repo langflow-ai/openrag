@@ -525,7 +525,12 @@ def main(argv: list[str] | None = None) -> int:
     if not get_master_secret():
         print("OPENRAG_ENCRYPTION_KEY is not set", file=sys.stderr)
         return 2
-    return asyncio.run(_status(args.require_primary, args.json))
+    try:
+        return asyncio.run(_status(args.require_primary, args.json))
+    except Exception as error:  # noqa: BLE001
+        # YAML, JSON and SQL errors can quote stored values; report the type only.
+        print(f"status failed: {type(error).__name__}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

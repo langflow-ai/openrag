@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 from enum import Enum
 from typing import Any
 
@@ -256,6 +257,34 @@ def needs_reencryption(payload: dict[str, Any], slot: KeySlot) -> bool:
     return slot is KeySlot.SECONDARY or "salt" not in payload
 
 
+def reencrypt_to_primary(payload: Any, tenant_id: str | None) -> Any:
+    """Return an envelope re-encrypted with the primary key if it still needs another key.
+
+    For callers that write stored envelopes back without decrypting them (opaque
+    or quarantined records), so a save never reintroduces previous-key ciphertext
+    after the background rotation moved it. Anything else, including values no
+    configured key can read, is returned unchanged.
+    """
+    primary = get_master_secret()
+    if (
+        not primary
+        or not isinstance(payload, dict)
+        or payload.get("algorithm") != ENCRYPTION_ALGORITHM
+        or (payload.get("kid") == key_id(primary) and "salt" in payload)
+        # Single-key mode: untagged values are on the primary; skip the key derivation.
+        or (get_secondary_secret() is None and "salt" in payload)
+    ):
+        return payload
+    try:
+        plaintext, slot = _decrypt_any(payload, tenant_id)
+    except ValueError:
+        return payload
+    if not needs_reencryption(payload, slot):
+        return payload
+    tenant = tenant_id if tenant_id is not None else payload.get("tenant_id") or "openrag"
+    return {**payload, **_encrypt_with_key(plaintext, primary, tenant)}
+
+
 async def read_encrypted_file(file_path: str) -> tuple[str | None, bool]:
     """
     Reads an encrypted or plaintext JSON/string file.
@@ -299,10 +328,16 @@ async def write_encrypted_file(file_path: str, data: str):
     encrypted = encrypt_secret(data, tenant_id=tenant_id)
     payload_to_write = json.dumps(encrypted, indent=2) if isinstance(encrypted, dict) else data
 
-    # Ensure parent dir exists
+    # Write a private temp file, then rename on the event loop thread. The rename
+    # is atomic, so readers and the key rotation job never see a truncated file.
     parent = os.path.dirname(os.path.abspath(file_path))
-    if parent and not os.path.exists(parent):
-        os.makedirs(parent, exist_ok=True)
-
-    async with aiofiles.open(file_path, "w") as f:
-        await f.write(payload_to_write)
+    os.makedirs(parent, exist_ok=True)
+    fd, temporary_path = tempfile.mkstemp(prefix=f".{os.path.basename(file_path)}.", dir=parent)
+    os.close(fd)
+    try:
+        async with aiofiles.open(temporary_path, "w") as f:
+            await f.write(payload_to_write)
+        os.replace(temporary_path, file_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)

@@ -188,7 +188,7 @@ Requires the Operator release that supports `spec.backend.encryptionKey2Secret`.
    - set `spec.backend.encryptionKeySecret` to the new Secret
    - set `spec.backend.encryptionKey2Secret` to the Secret that holds the current key. If the Operator generated the current key, that is `<name>-openrag-encryption-key-default`, key `value`.
 
-   The Operator accepts the new primary key only when `encryptionKey2Secret` holds the key currently in use.
+   The Operator accepts the new primary key only when `encryptionKey2Secret` holds the key currently in use. It rejects `encryptionKey2Secret` without `encryptionKeySecret`.
 3. For Phase 3, remove `spec.backend.encryptionKey2Secret`.
 
 The Operator restarts the backend when the rendered environment changes.
@@ -220,7 +220,7 @@ echo "exit=$?"
 | --- | --- |
 | `0` | Every stored secret decrypts with `OPENRAG_ENCRYPTION_KEY`. |
 | `1` | Some values need `OPENRAG_ENCRYPTION_KEY2` or decrypt with neither key. `NOT READY` is printed to stderr. |
-| `2` | `OPENRAG_ENCRYPTION_KEY` is not set in the container. |
+| `2` | `OPENRAG_ENCRYPTION_KEY` is not set in the container, or the check could not finish. The error type is printed, never the stored content. |
 
 Add `--json` for machine-readable counts.
 

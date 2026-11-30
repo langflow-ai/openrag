@@ -254,3 +254,79 @@ async def test_status_command_gates_removing_key2(deployment, monkeypatch):
     for result in (before, after):
         for private in (OLD_KEY, NEW_KEY, "user@example.test", "aws-secret", "sk-config"):
             assert private not in result.stdout + result.stderr
+
+
+@pytest.mark.asyncio
+async def test_saving_connections_after_rotation_keeps_opaque_secrets_on_the_new_key(
+    deployment, monkeypatch
+):
+    from connectors.connection_manager import ConnectionManager
+
+    _, data, _, url = deployment
+    path = data / "connections.json"
+    document = json.loads(path.read_text())
+    document["connections"] += [
+        # Uninstalled connector: its secret stays an opaque envelope in memory.
+        {
+            "connection_id": "opaque-1",
+            "connector_type": "uninstalled_plugin",
+            "name": "Opaque",
+            "config": {"plugin_secret": encryption.encrypt_secret("opaque", "owner")},
+            "user_id": "owner",
+            "created_at": "2026-01-01T00:00:00",
+        },
+        # Quarantined record: written back from its at-rest form.
+        {
+            "connection_id": "bad-1",
+            "connector_type": "aws_s3",
+            "name": "Broken",
+            "config": {"secret_key": encryption.encrypt_secret("quarantined", "owner")},
+            "user_id": "owner",
+            "created_at": "not-a-date",
+        },
+    ]
+    path.write_text(json.dumps(document))
+
+    use_keys(monkeypatch, NEW_KEY, OLD_KEY)
+    manager = ConnectionManager(str(path))
+    await manager.load_connections()  # in-memory state from before the rotation
+    await rotate(url)
+    await manager.create_connection(
+        connector_type="aws_s3", name="Later", config={"bucket_names": ["b"]}, user_id="owner"
+    )
+
+    report = await status(url)
+    assert report.stores["connections.json"].secondary == 0
+    assert report.safe_to_remove_secondary
+    use_keys(monkeypatch, NEW_KEY)
+    saved = {
+        c.get("connection_id"): c
+        for c in json.loads(path.read_text())["connections"]
+        if isinstance(c, dict)
+    }
+    assert (
+        encryption.decrypt_secret(saved["opaque-1"]["config"]["plugin_secret"], "owner") == "opaque"
+    )
+    assert (
+        encryption.decrypt_secret(saved["bad-1"]["config"]["secret_key"], "owner") == "quarantined"
+    )
+    assert saved["bad-1"]["created_at"] == "not-a-date"
+
+
+@pytest.mark.asyncio
+async def test_status_command_failure_never_echoes_stored_values(deployment):
+    _, data, config, url = deployment
+    (config / "config.yaml").write_text(
+        "providers:\n  openai: {api_key: sk-plaintext-leak\n  bad: [\n"
+    )
+    result = run_status_cli(
+        {
+            "DATABASE_URL": url,
+            "OPENRAG_DATA_PATH": str(data),
+            "OPENRAG_CONFIG_PATH": str(config),
+            "OPENRAG_ENCRYPTION_KEY": NEW_KEY,
+        }
+    )
+    assert result.returncode == 2
+    assert "status failed:" in result.stderr
+    assert "sk-plaintext-leak" not in result.stdout + result.stderr
