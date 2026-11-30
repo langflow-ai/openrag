@@ -99,7 +99,11 @@ async def upload_ingest_router(
     editable by the caller; otherwise the request is rejected before a task
     is created.
     """
-    disable_ingest_with_langflow = get_openrag_config().knowledge.disable_ingest_with_langflow
+    from config.settings import is_langflow_disabled
+
+    disable_ingest_with_langflow = (
+        get_openrag_config().knowledge.disable_ingest_with_langflow or is_langflow_disabled()
+    )
     requested_preview = preview.lower() == "true"
     preview_mode = requested_preview and is_ingest_preview_enabled()
     if requested_preview and not preview_mode:
