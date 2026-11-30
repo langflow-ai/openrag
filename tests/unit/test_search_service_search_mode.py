@@ -155,6 +155,31 @@ async def test_keyword_mode_still_applies_filters_and_the_score_threshold(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "lookups"), [("keyword", 0), ("hybrid", 1), ("vector", 1)])
+async def test_filtered_search_reads_the_vector_mapping_only_with_embeddings(
+    monkeypatch, mode, lookups
+):
+    os_client, calls = _OpenSearch(), []
+    service = _make_service(os_client, monkeypatch, calls)
+    mapping_calls = []
+
+    async def _mapping(client):
+        mapping_calls.append(client)
+        return None
+
+    monkeypatch.setattr("services.search_service._get_vector_field_definitions", _mapping)
+    _set_context(mode)
+    set_search_filters({"data_sources": ["a.md"]})
+
+    await service.search_tool("rotate a key")
+
+    assert len(mapping_calls) == lookups
+    query = os_client.bodies[-1]["query"]
+    filters = query.get("function_score", {}).get("query", query)["bool"]["filter"]
+    assert "a.md" in json.dumps(filters)
+
+
+@pytest.mark.asyncio
 async def test_vector_mode_without_an_embedding_returns_nothing_instead_of_keywords(monkeypatch):
     os_client, calls = _OpenSearch(), []
     service = _make_service(os_client, monkeypatch, calls)
@@ -248,6 +273,35 @@ async def test_v1_search_returns_warnings_only_when_the_search_has_them():
         bodies.append(json.loads(response.body))
 
     assert bodies == [{"results": [], "warnings": [warning]}, {"results": []}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["*", " * "])
+@pytest.mark.parametrize(
+    ("options", "status"),
+    [
+        ({"search_mode": "vector"}, 400),
+        ({"search_mode": "keyword"}, 400),
+        ({"search_mode": "hybrid"}, 200),
+        ({}, 200),
+    ],
+)
+async def test_v1_search_allows_wildcards_only_in_hybrid_mode(query, options, status):
+    searches = []
+
+    async def _search(query, **kwargs):
+        searches.append(query)
+        return {"results": []}
+
+    response = await v1_search.search_endpoint(
+        v1_search.SearchV1Body(query=query, **options),
+        search_service=SimpleNamespace(search=_search),
+        user=SimpleNamespace(user_id="u1", jwt_token=None),
+        knowledge_filter_service=None,
+    )
+
+    assert response.status_code == status
+    assert searches == (["*"] if status == 200 else [])
 
 
 def test_v1_search_rejects_an_unknown_mode():

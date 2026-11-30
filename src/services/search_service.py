@@ -830,7 +830,7 @@ class SearchService:
             knn_queries = []
             vector_fields = (
                 await _get_vector_field_definitions(clients.opensearch or opensearch_client)
-                if filter_clauses
+                if filter_clauses and query_embeddings
                 else None
             )
             for field_identity, embedding_vector in query_embeddings.items():

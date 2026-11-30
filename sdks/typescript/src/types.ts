@@ -55,7 +55,7 @@ export interface SearchWarning {
 
 export interface SearchResponse {
   results: SearchResult[];
-  warnings: SearchWarning[];
+  warnings?: SearchWarning[];
 }
 
 export interface SearchFilters {

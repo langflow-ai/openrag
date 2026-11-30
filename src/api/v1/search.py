@@ -48,6 +48,12 @@ async def search_endpoint(
     query = body.query.strip()
     if not query:
         return JSONResponse({"error": "Query is required"}, status_code=400)
+    # A wildcard lists chunks without running either half of hybrid search.
+    if query == "*" and body.search_mode != "hybrid":
+        return JSONResponse(
+            {"error": "Wildcard queries are only supported in hybrid search mode"},
+            status_code=400,
+        )
 
     # API-key requests can arrive without a JWT. Set the auth context before
     # resolving filters so search_tool() can still identify the caller.
