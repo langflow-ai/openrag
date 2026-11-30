@@ -145,8 +145,9 @@ services:
       - OPENRAG_URL_CONNECTOR_ENABLED=${OPENRAG_URL_CONNECTOR_ENABLED:-false}
       - OPENRAG_DATE_RANGE_V2_ENABLED=${OPENRAG_DATE_RANGE_V2_ENABLED:-false}
       # Empty resolves to the default run mode (oss). saas/on_prem additionally
-      # require a valid platform service JWT in OPENRAG_SERVICE_TOKEN or the
-      # backend fails at startup.
+      # require a valid platform service JWT in OPENRAG_SERVICE_TOKEN: an empty
+      # token stops the backend at startup, but a non-empty one is only checked
+      # against OpenSearch when a startup OpenSearch task flag is enabled.
       - OPENRAG_RUN_MODE=${OPENRAG_RUN_MODE:-}
       - OPENRAG_SERVICE_TOKEN=${OPENRAG_SERVICE_TOKEN:-}
       - PLATFORM_AUTH_DEV_MODE=${PLATFORM_AUTH_DEV_MODE:-false}
