@@ -311,16 +311,19 @@ def tar_out():
 
 
 def copy(dest):
+    """On-volume rollback set: DEST/data mirrors DATA, DEST/config mirrors CFG."""
     require_offline_db()
     dest = os.path.join(DATA, dest)
     os.makedirs(dest, mode=0o700)          # fails if it exists: never overwrites
+    os.makedirs(os.path.join(dest, "data"), mode=0o700)
     for n in files():
-        copy_rel(n, dest)
+        copy_rel(n, os.path.join(dest, "data"))
     if config_rel():
         shutil.copytree(CFG, os.path.join(dest, "config"))
-    snapshot_db(os.path.join(dest, "openrag.db"))
-    for f in sorted(os.listdir(dest)):
-        print(f, os.path.getsize(os.path.join(dest, f)))
+    snapshot_db(os.path.join(dest, "data", "openrag.db"))
+    for r, _, fs in os.walk(dest):
+        for f in sorted(fs):
+            print(os.path.relpath(os.path.join(r, f), dest), os.path.getsize(os.path.join(r, f)))
 
 
 def workcopy():
@@ -339,13 +342,15 @@ def workcopy():
             print(os.path.join(r, f), os.path.getsize(os.path.join(r, f)))
 
 
-def put_back(src_dir, label):
+def put_back(src_dir, label, skip=()):
+    """Copy every file under src_dir to the same relative path under DATA."""
     for root, dirs, names in os.walk(src_dir):
         if root == src_dir:
-            dirs[:] = [d for d in dirs if d != "config"]
+            dirs[:] = [d for d in dirs if d not in skip]
         for f in sorted(names):
             rel = os.path.relpath(os.path.join(root, f), src_dir)
             target = os.path.join(DATA, rel)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
             tmp = os.path.join(os.path.dirname(target), ".new." + os.path.basename(target))
             shutil.copy2(os.path.join(root, f), tmp)
             os.replace(tmp, target)
@@ -364,9 +369,17 @@ def promote():
 
 def restore(src):
     src = os.path.join(DATA, src)
-    if not os.path.isfile(os.path.join(src, "openrag.db")):
-        die("no openrag.db in " + src)
-    put_back(src, "restored")
+    if os.path.isdir(os.path.join(src, "data")):
+        data_dir = os.path.join(src, "data")
+        put_back_args = (data_dir, "restored")
+    else:
+        # Rollback sets made by earlier versions of this runbook: data files at the top,
+        # the config copy in a "config" subfolder.
+        data_dir = src
+        put_back_args = (src, "restored", ("config",))
+    if not os.path.isfile(os.path.join(data_dir, "openrag.db")):
+        die("no openrag.db in " + data_dir)
+    put_back(*put_back_args)
     cfg = os.path.join(src, "config", "config.yaml")
     if os.path.isfile(cfg):
         tmp = os.path.join(CFG, ".new.yaml")

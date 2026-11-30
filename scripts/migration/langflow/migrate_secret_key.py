@@ -367,14 +367,28 @@ def migrate(
         print("  Use --old-key to provide it explicitly")
         sys.exit(1)
 
+    def safe_database_label(url: str) -> str:
+        """Dialect, host, port and database only: no user, password or query options."""
+        parsed = make_url(url)
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.drivername}://{parsed.host or ''}{port}/{parsed.database or ''}"
+
     # Determine new key. Keys are never printed: only fingerprints.
     if not new_key:
+        pending = config_dir / PENDING_KEY_FILE
+        if pending.exists() and not dry_run:
+            # A previous run may have committed the database with this key and then
+            # failed to save it: it may be the only key that decrypts the data now.
+            print(f"Error: {pending} exists from a previous run.")
+            print("  It may be the key the database is now encrypted with. Verify it, then")
+            print("  re-run with --new-key set to its contents, or remove the file yourself.")
+            sys.exit(1)
         new_key = secrets.token_urlsafe(32)
         print(f"Generated new secret key (fingerprint {key_fingerprint(new_key)})")
         if not dry_run:
             # Keep the generated key recoverable if the run fails after the database commit.
             write_secret_key_to_file(config_dir, new_key, PENDING_KEY_FILE)
-            print(f"  Saved to {config_dir / PENDING_KEY_FILE} until the migration completes")
+            print(f"  Saved to {pending} until the migration completes")
     else:
         print(f"Using provided new key (fingerprint {key_fingerprint(new_key)})")
 
@@ -384,7 +398,7 @@ def migrate(
 
     print("\nConfiguration:")
     print(f"  Config dir: {config_dir}")
-    print(f"  Database: {make_url(database_url).render_as_string(hide_password=True)}")
+    print(f"  Database: {safe_database_label(database_url)}")
     print(f"  Dry run: {dry_run}")
 
     if dry_run:
@@ -555,7 +569,10 @@ def migrate(
         print(f"\n6. Backed up old key to: {backup_file}")
         write_secret_key_to_file(config_dir, new_key)
         print(f"7. Saved new secret key to: {config_dir / 'secret_key'}")
-        (config_dir / PENDING_KEY_FILE).unlink(missing_ok=True)
+        pending = config_dir / PENDING_KEY_FILE
+        # Remove the recovery copy only when it holds the key that is now saved.
+        if pending.exists() and pending.read_text(encoding="utf-8").strip() == new_key:
+            pending.unlink()
     else:
         print("\n6. [DRY RUN] Would backup old key")
         print(f"7. [DRY RUN] Would save new key to: {config_dir / 'secret_key'}")

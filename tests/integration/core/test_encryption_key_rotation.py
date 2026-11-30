@@ -303,6 +303,9 @@ class Backend:
                 # config makes the backend load (and so decrypt) them at startup.
                 "GOOGLE_OAUTH_CLIENT_ID": "e2e-client",
                 "GOOGLE_OAUTH_CLIENT_SECRET": "e2e-secret",
+                # The assertions read the human-readable INFO log lines.
+                "LOG_FORMAT": "console",
+                "LOG_LEVEL": "INFO",
             }
         )
         env.pop("PYTHONPATH", None)
