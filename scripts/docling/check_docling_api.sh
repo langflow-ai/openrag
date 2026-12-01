@@ -41,7 +41,7 @@ Usage: $(basename "$0") [options]
       --self-test      run the schema compatibility tests offline and exit
   -h, --help           show this help
 
-Exit code: 0 if every check passed, 1 otherwise, 2 on bad usage.
+Exit code: 0 if every check passed (COMPATIBLE), 1 otherwise (NOT COMPATIBLE), 2 on bad usage.
 EOF
 }
 
@@ -123,9 +123,10 @@ be_problems() {
 }
 
 # Langflow contract: the DoclingRemoteComponent in flows/ingestion_flow.json
-# loads json_content with docling-core's DoclingDocument.model_validate, which
-# needs schema_name, version and body. The version itself is checked separately
-# by schema_compatible.
+# loads json_content with docling-core's DoclingDocument.model_validate. Of the
+# top-level fields only `name` is required; schema_name, version and body have
+# defaults, but schema_name must be "DoclingDocument" and version a string when
+# present. The version value is checked separately by schema_compatible.
 # lf_problems RESULT_JSON_FILE -> one problem per line, nothing if OK
 lf_problems() {
   jq -r '
@@ -133,11 +134,22 @@ lf_problems() {
     (.document.json_content // null) as $d |
     if ($d | type) != "object" then "document.json_content is missing or not an object"
     else
-      need($d.schema_name == "DoclingDocument"; "json_content.schema_name is \($d.schema_name // "missing"), expected DoclingDocument"),
-      need(($d.version | type) == "string"; "json_content.version is missing"),
-      need(($d.body | type) == "object"; "json_content.body is missing")
+      need(($d.name | type) == "string"; "json_content.name: Field required"),
+      need(($d.schema_name // "DoclingDocument") == "DoclingDocument"; "json_content.schema_name: Input should be '"'"'DoclingDocument'"'"', got \($d.schema_name)"),
+      need(($d.version // "" | type) == "string"; "json_content.version: Input should be a valid string")
     end
   ' "$1"
+}
+
+# What Langflow reports when DoclingDocument.model_validate rejects the result:
+# the component logs the error, returns no document, and the next component
+# fails on the empty table (lakehouse/tracker#111103).
+# lf_failure REASON
+lf_failure() {
+  echo "  ${RED}Langflow ingestion will fail:${RESET}"
+  echo "    DoclingRemoteComponent: Error validating the document. 1 validation error for DoclingDocument: $1"
+  echo "    Error building Component Export DoclingDocument:"
+  echo "    Error running method \"as_dataframe\": Column 'doc' not found in DataFrame. Available columns: []"
 }
 
 if [ "$SELF_TEST" = true ]; then
@@ -165,7 +177,7 @@ if [ "$SELF_TEST" = true ]; then
   be_ok() { printf '%s' "$1" > "$F"; [ -z "$(be_problems "$F")" ]; }
   # shellcheck disable=SC2329  # invoked indirectly through expect
   lf_ok() { printf '%s' "$1" > "$F"; [ -z "$(lf_problems "$F")" ]; }
-  GOOD='{"status":"success","errors":[],"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.12.0","texts":[],"tables":[],"pictures":[],"pages":{},"body":{}}}}'
+  GOOD='{"status":"success","errors":[],"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.12.0","name":"sample","texts":[],"tables":[],"pictures":[],"pages":{},"body":{}}}}'
 
   echo "OpenRAG BE expected schema (be_problems)"
   expect ok   "valid result"                         be_ok "$GOOD"
@@ -177,12 +189,13 @@ if [ "$SELF_TEST" = true ]; then
   expect fail "texts not an array"                   be_ok '{"status":"success","document":{"json_content":{"texts":{}}}}'
   expect fail "pages not an object"                  be_ok '{"status":"success","document":{"json_content":{"pages":[]}}}'
 
-  echo "Langflow DoclingDocument shape (lf_problems)"
+  echo "Langflow DoclingDocument shape (lf_problems, same outcome as DoclingDocument.model_validate)"
   expect ok   "valid DoclingDocument"                lf_ok "$GOOD"
+  expect ok   "only name (other fields default)"     lf_ok '{"document":{"json_content":{"name":"sample"}}}'
   expect fail "json_content null"                    lf_ok '{"document":{"json_content":null}}'
-  expect fail "wrong schema_name"                    lf_ok '{"document":{"json_content":{"schema_name":"Other","version":"1.0.0","body":{}}}}'
-  expect fail "version missing"                      lf_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","body":{}}}}'
-  expect fail "body missing"                         lf_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.0.0"}}}'
+  expect fail "name missing"                         lf_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.10.0","body":{}}}}'
+  expect fail "wrong schema_name"                    lf_ok '{"document":{"json_content":{"schema_name":"Other","version":"1.0.0","name":"sample"}}}'
+  expect fail "version not a string"                 lf_ok '{"document":{"json_content":{"version":1.12,"name":"sample"}}}'
   rm -f "$F"
 
   echo; echo "$pass passed, $fail failed"
@@ -283,6 +296,7 @@ step 2 "Version" "GET $BASE_URL/version"
 request GET "$BASE_URL/version"
 sample 12
 DOCLING_CORE="$(jq -r '."docling-core" // empty' "$BODY" 2>/dev/null)"
+DOCLING_SERVE="$(jq -r '."docling-serve" // empty' "$BODY" 2>/dev/null)"
 if [ "$HTTP_CODE" = 200 ]; then record OK "version" "HTTP 200, docling-core ${DOCLING_CORE:-unknown}, ${ELAPSED}s"
 else record FAIL "version" "HTTP $HTTP_CODE"; hint "$HTTP_CODE"; fi
 
@@ -405,14 +419,15 @@ step 7 "Langflow DoclingDocument schema" "shape DoclingDocument.model_validate n
 if [ "$HTTP_CODE" = 200 ] && [ "${STATUS:-}" = success ]; then
   PROBLEMS="$(lf_problems "$BODY")"
   if [ -z "$PROBLEMS" ]; then
-    record OK "LF schema shape" "schema_name, version and body present"
+    record OK "LF schema shape" "name present; schema_name and version valid or defaulted"
   else
     while IFS= read -r p; do echo "  - $p"; done <<<"$PROBLEMS"
     record FAIL "LF schema shape" "$(echo "$PROBLEMS" | head -1)"
+    lf_failure "$(echo "$PROBLEMS" | head -1)"
   fi
 
   DOC_SCHEMA="$(jq -r '.document.json_content.version // empty' "$BODY" 2>/dev/null)"
-  echo "  docling-serve emits : DoclingDocument ${DOC_SCHEMA:-unknown} (docling-core ${DOCLING_CORE:-unknown})"
+  echo "  docling-serve emits : DoclingDocument ${DOC_SCHEMA:-(no version; docling-core defaults it)} (docling-core ${DOCLING_CORE:-unknown})"
 
   if [ -n "$CONSUMER_EXEC" ]; then
     read -r -a EXEC_ARGS <<<"$CONSUMER_EXEC"
@@ -436,10 +451,12 @@ print(m.version("docling-core"), CURRENT_VERSION)' 2>"$TMP/consumer_err")"
   fi
   echo "  tested against       : Langflow DoclingDocument schema <= $MAX_SCHEMA ($MAX_SCHEMA_SOURCE)"
 
-  if schema_compatible "$DOC_SCHEMA" "$MAX_SCHEMA"; then
+  # docling-core fills a missing version with its own CURRENT_VERSION.
+  if schema_compatible "${DOC_SCHEMA:-$MAX_SCHEMA}" "$MAX_SCHEMA"; then
     record OK "LF schema version" "$SCHEMA_REASON"
   else
     record FAIL "LF schema version" "$SCHEMA_REASON"
+    lf_failure "version: Value error, $SCHEMA_REASON"
     echo "  ${YELLOW}hint:${RESET} upgrade docling-core in the Langflow image to a release whose schema is >= $DOC_SCHEMA,"
     echo "        or pin docling-serve to an image that emits schema <= $MAX_SCHEMA."
   fi
@@ -457,9 +474,10 @@ for r in "${RESULTS[@]}"; do
   printf '  %s%-4s%s  %-20s %s\n' "$c" "$st" "$RESET" "$name" "$detail"
 done
 echo
+VERSIONS="docling-serve ${DOCLING_SERVE:-unknown}, docling-core ${DOCLING_CORE:-unknown}, schema ${DOC_SCHEMA:-unknown}; Langflow accepts <= ${MAX_SCHEMA:-unknown}"
 if [ "$FAILED" = 0 ]; then
-  echo "${GREEN}${BOLD}OK${RESET}: docling-serve at $BASE_URL works for OpenRAG."
+  echo "${GREEN}${BOLD}COMPATIBLE${RESET}: docling-serve at $BASE_URL works with the OpenRAG backend and Langflow ($VERSIONS)."
   exit 0
 fi
-echo "${RED}${BOLD}FAILED${RESET}: see the steps above."
+echo "${RED}${BOLD}NOT COMPATIBLE${RESET}: do not upgrade to this docling-serve ($VERSIONS). See the FAIL lines above."
 exit 1
