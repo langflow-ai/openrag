@@ -30,6 +30,8 @@ class _OpenSearch:
 
     def __init__(self):
         self.bodies: list[dict] = []
+        self.hits: list[dict] = []
+        self.aggregations: dict = {}
 
     async def search(self, *, index, body, params):
         if body.get("size") == 0:  # embedding space detection
@@ -40,7 +42,7 @@ class _OpenSearch:
                 }
             }
         self.bodies.append(body)
-        return {"hits": {"hits": []}, "aggregations": {}}
+        return {"hits": {"hits": self.hits}, "aggregations": self.aggregations}
 
 
 def _make_service(opensearch: _OpenSearch, monkeypatch, embed_calls: list) -> SearchService:
@@ -177,6 +179,36 @@ async def test_filtered_search_reads_the_vector_mapping_only_with_embeddings(
     query = os_client.bodies[-1]["query"]
     filters = query.get("function_score", {}).get("query", query)["bool"]["filter"]
     assert "a.md" in json.dumps(filters)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "files"),
+    [("vector", ["exact.md", "similar.md"]), ("hybrid", ["exact.md"])],
+)
+async def test_vector_mode_keeps_files_without_the_exact_text(monkeypatch, mode, files):
+    os_client, calls = _OpenSearch(), []
+    os_client.hits = [
+        {"_id": "1", "_score": 2.0, "_source": {"filename": "exact.md", "text": "chunk_overlap"}},
+        {
+            "_id": "2",
+            "_score": 1.0,
+            "_source": {"filename": "similar.md", "text": "overlap between chunks"},
+        },
+    ]
+    os_client.aggregations = {
+        "data_sources": {"buckets": [{"key": "exact.md"}, {"key": "similar.md"}]}
+    }
+    service = _make_service(os_client, monkeypatch, calls)
+    _set_context(mode)
+
+    response = await service.search_tool("chunk_overlap")
+
+    assert [chunk["filename"] for chunk in response["results"]] == files
+    buckets = response["aggregations"]["data_sources"]["buckets"]
+    assert [bucket["key"] for bucket in buckets] == files
+    # Normalized in every mode, including facets OpenSearch did not return.
+    assert response["aggregations"]["owners"]["buckets"] == []
 
 
 @pytest.mark.asyncio

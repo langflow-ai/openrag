@@ -1158,13 +1158,16 @@ class SearchService:
             )
 
         # If query text appears verbatim in one subset of files, prefer those files
-        # to avoid broad semantic spillover for unique lookups.
-        chunks, aggregations = _apply_exact_match_file_filter(
-            query,
-            chunks,
-            _normalize_file_facet_aggregations(results.get("aggregations", {})),
-            is_wildcard_match_all=is_wildcard_match_all,
-        )
+        # to avoid broad semantic spillover for unique lookups. Vector mode skips
+        # this: dropping a file it found would make that file look like a miss.
+        aggregations = _normalize_file_facet_aggregations(results.get("aggregations", {}))
+        if search_mode != "vector":
+            chunks, aggregations = _apply_exact_match_file_filter(
+                query,
+                chunks,
+                aggregations,
+                is_wildcard_match_all=is_wildcard_match_all,
+            )
 
         # Return both transformed results and aggregations. Surface degraded
         # semantic-search signals so the UI can show a non-fatal warning
