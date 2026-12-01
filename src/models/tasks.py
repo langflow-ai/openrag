@@ -68,6 +68,13 @@ class FileTask:
     docling_status: DoclingPhaseStatus = DoclingPhaseStatus.PENDING
     phase: IngestionPhase = IngestionPhase.DOCLING
     document_id: str | None = None
+    # Saved knowledge filters this file joins once its task completes
+    # (services.collection_membership).
+    filter_ids: tuple[str, ...] = ()
+    collection_labels_applied: bool = False
+    # A replace could not read the filters the old chunks belonged to, so the
+    # file may have left them. Reported as collection_warning at completion.
+    collection_carry_over_failed: bool = False
 
     @property
     def duration_seconds(self) -> float:
@@ -92,6 +99,9 @@ class UploadTask:
     background_task: asyncio.Task[None] | None = field(default=None, repr=False)
     temp_file_paths: list[str] | None = field(default=None, repr=False)
     preview_mode: bool = False
+    # Batches (the first plus any appended with existing_task_id) still running,
+    # including their finalizer. Only the last one to finish marks COMPLETED.
+    active_batches: int = 0
     _sequence_number: int = field(init=False, repr=False)
 
     def __post_init__(self):

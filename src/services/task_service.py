@@ -376,6 +376,7 @@ class TaskService:
         *,
         allow_anonymous_delete: bool,
         existing_task_id: str | None = None,
+        filter_ids: list[str] | None = None,
     ) -> str:
         """Create a new upload task for bulk file processing.
 
@@ -407,6 +408,7 @@ class TaskService:
             temp_file_paths=file_paths,
             preview_mode=preview_mode,
             existing_task_id=existing_task_id,
+            filter_ids=filter_ids,
         )
 
     async def create_langflow_upload_task(
@@ -429,6 +431,7 @@ class TaskService:
         preview_mode: bool = False,
         *,
         allow_anonymous_delete: bool,
+        filter_ids: list[str] | None = None,
     ) -> str:
         """Create a new upload task for Langflow file processing with upload and ingest.
 
@@ -463,6 +466,7 @@ class TaskService:
             existing_task_id=existing_task_id,
             temp_file_paths=temp_file_paths if temp_file_paths is not None else file_paths,
             preview_mode=preview_mode,
+            filter_ids=filter_ids,
         )
 
     def record_rejected_uploads(
@@ -588,8 +592,14 @@ class TaskService:
         existing_task_id: str = None,
         temp_file_paths: list | None = None,
         preview_mode: bool = False,
+        filter_ids: list[str] | None = None,
     ) -> str:
-        """Create a new task with custom processor for any type of items"""
+        """Create a new task with custom processor for any type of items.
+
+        ``filter_ids`` are saved knowledge filters each file joins once the task
+        completes (see ``services.collection_membership``). The caller has
+        already checked that the user may edit them.
+        """
         import os
 
         # Store anonymous tasks under a stable key so they can be retrieved later
@@ -604,6 +614,7 @@ class TaskService:
             str(item): FileTask(
                 file_path=str(item),
                 filename=normalized_originals.get(str(item), os.path.basename(str(item))),
+                filter_ids=tuple(filter_ids or ()),
             )
             for item in items
         }
@@ -781,10 +792,14 @@ class TaskService:
         self, user_id: str, task_id: str, items: list, processor=None
     ) -> None:
         """Background task to process items using custom processor"""
+        # The task this batch counts toward in active_batches, until released.
+        counted_task: UploadTask | None = None
         try:
             upload_task: UploadTask = self.task_store[user_id][task_id]
             upload_task.status = TaskStatus.RUNNING
             upload_task.updated_at = time.time()
+            upload_task.active_batches += 1
+            counted_task = upload_task
 
             processor = processor or upload_task.processor
 
@@ -975,18 +990,46 @@ class TaskService:
                         self._file_tasks.pop((task_id, file_task.file_path), None)
 
             # Mark task as completed if all files (including appended ones) are done
-            if upload_task.processed_files >= upload_task.total_files:
-                # Force an index refresh BEFORE marking the task COMPLETED so that
-                # callers polling for COMPLETED status can immediately query or delete
-                # the newly indexed chunks without hitting the near-real-time refresh window.
-                if upload_task.successful_files > 0:
+            try:
+                if upload_task.processed_files >= upload_task.total_files:
+                    # Force an index refresh BEFORE marking the task COMPLETED so that
+                    # callers polling for COMPLETED status can immediately query or delete
+                    # the newly indexed chunks without hitting the near-real-time refresh window.
+                    if upload_task.successful_files > 0:
+                        try:
+                            from config.settings import clients, get_index_name
+
+                            await clients.opensearch.indices.refresh(index=get_index_name())
+                        except Exception as e:
+                            logger.debug(
+                                "Index refresh after ingest failed (non-fatal)", error=str(e)
+                            )
+
+                    # Filter membership goes on after the refresh (update_by_query
+                    # only sees refreshed chunks) and before COMPLETED, so a caller
+                    # polling for COMPLETED can search the filter straight away.
+                    from services.collection_membership import apply_collection_labels
+
                     try:
-                        from config.settings import clients, get_index_name
-
-                        await clients.opensearch.indices.refresh(index=get_index_name())
+                        await apply_collection_labels(upload_task, user_id)
                     except Exception as e:
-                        logger.debug("Index refresh after ingest failed (non-fatal)", error=str(e))
+                        logger.error(
+                            "Applying collection labels failed",
+                            task_id=task_id,
+                            error=str(e),
+                        )
+            finally:
+                upload_task.active_batches = max(0, upload_task.active_batches - 1)
+                counted_task = None
 
+            # Files can be appended (existing_task_id) while the awaits above
+            # run, and an appended batch can still be finalizing. Leave the task
+            # RUNNING for the last batch to finish instead of reporting it
+            # COMPLETED early.
+            if (
+                upload_task.processed_files >= upload_task.total_files
+                and upload_task.active_batches == 0
+            ):
                 upload_task.status = TaskStatus.COMPLETED
                 upload_task.updated_at = time.time()
 
@@ -1105,6 +1148,11 @@ class TaskService:
                     worker_count=self._worker_count,
                     exception=str(e),
                 )
+        finally:
+            # A batch cancelled or failed before its finalizer must not hold the
+            # task open for the batches (or retries) that come after it.
+            if counted_task is not None:
+                counted_task.active_batches = max(0, counted_task.active_batches - 1)
 
     def _resolve_upload_task(self, user_id: str, task_id: str) -> UploadTask | None:
         """Look up a task by ID, falling back to anonymous/shared tasks."""
