@@ -857,8 +857,13 @@ describe("IngestSettingsSection Docling default VLM", () => {
       "my-model",
     );
 
+    // Neither the grouped row nor the ungrouped fallback (shown once every
+    // group is filtered away) may offer the typed name under "docling".
     expect(
-      screen.queryByTestId("model-custom-option-docling-my-model"),
+      screen.queryByRole("option", { name: "Use docling:my-model" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "my-model" }),
     ).not.toBeInTheDocument();
   });
 });

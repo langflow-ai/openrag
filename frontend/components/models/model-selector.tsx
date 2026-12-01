@@ -271,8 +271,23 @@ export function ModelSelector({
   // Grouped custom rows live inside a group, so a search that filters every
   // group away also takes the custom entry with it. Offer it on its own so a
   // model that is not in the catalogue can still be typed.
+  // The fallback saves under selectedProvider, so it must respect that
+  // provider's group opting out of custom names, and it has no provider to
+  // fall back to when every group opts out.
+  const selectedGroupBlocksCustom = !!groupedOptions?.some(
+    (group) =>
+      group.allowCustom === false &&
+      (group.provider ?? group.options[0]?.provider) === selectedProvider,
+  );
+  const everyGroupBlocksCustom =
+    !!groupedOptions?.length &&
+    groupedOptions.every((group) => group.allowCustom === false);
   const showUngroupedCustomEntry =
-    showCustomEntry && !!groupedOptions && (visibleGroups?.length ?? 0) === 0;
+    showCustomEntry &&
+    !!groupedOptions &&
+    (visibleGroups?.length ?? 0) === 0 &&
+    !selectedGroupBlocksCustom &&
+    !everyGroupBlocksCustom;
   const showFlatCustomEntry =
     showCustomEntry &&
     !groupedOptions &&
