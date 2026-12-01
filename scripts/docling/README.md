@@ -37,7 +37,7 @@ scripts/docling/check_docling_api.sh --self-test
 |---|---|---|
 | `-u, --url` | `$DOCLING_SERVE_URL`, else `http://localhost:5001` | docling-serve base URL |
 | `-a, --auth` | `$DOCLING_AUTH` | `Authorization` value; a bare token gets `Bearer ` prepended |
-| `-f, --file` | `scripts/docling/sample.pdf` (1 page, text layer) | document to convert |
+| `-f, --file` | `scripts/docling/data/sample.pdf` (1 page, text layer) | document to convert |
 | `--ocr` | off | send `do_ocr=true` (needed for scanned PDFs) |
 | `--no-tables` | tables on | send `do_table_structure=false` |
 | `--preview` | off | use OpenRAG's preview-mode options |
@@ -119,7 +119,7 @@ The backend uses this for its service status check and diagnostics.
 
 ```bash
 curl -sS -X POST "$DOCLING/v1/convert/file/async" -H "$AUTH" \
-  -F "files=@./sample.pdf" \
+  -F "files=@./data/sample.pdf" \
   -F "to_formats=json" \
   -F "image_export_mode=placeholder" \
   -F "do_ocr=false" \

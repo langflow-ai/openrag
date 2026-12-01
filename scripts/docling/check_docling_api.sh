@@ -7,7 +7,7 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEFAULT_FILE="$SCRIPT_DIR/sample.pdf"
+DEFAULT_FILE="$SCRIPT_DIR/data/sample.pdf"
 # ── Expected versions: UPDATE when the OpenRAG Langflow image changes ──────
 # Dockerfile.langflow pins only "docling-core<3.0.0", so the schema Langflow
 # accepts depends on the docling-core resolved at build time. Read the real
@@ -24,7 +24,7 @@ Usage: $(basename "$0") [options]
   -u, --url URL        docling-serve base URL (default: \$DOCLING_SERVE_URL or http://localhost:5001)
   -a, --auth VALUE     Authorization header value. A bare token gets a "Bearer " prefix.
                        (default: \$DOCLING_AUTH). Only needed in SaaS / on-prem mode.
-  -f, --file PATH      document to convert (default: sample.pdf next to this script)
+  -f, --file PATH      document to convert (default: data/sample.pdf next to this script)
       --ocr            send do_ocr=true (default false)
       --no-tables      send do_table_structure=false (default true)
       --preview        use OpenRAG preview-mode options (embedded images, page images)
