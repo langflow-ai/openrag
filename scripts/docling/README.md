@@ -123,7 +123,7 @@ The backend uses this for its service status check and diagnostics.
 
 ```bash
 curl -sS -X POST "$DOCLING/v1/convert/file/async" -H "$AUTH" \
-  -F "files=@./data/sample.pdf" \
+  -F "files=@scripts/docling/data/sample.pdf" \
   -F "to_formats=json" \
   -F "image_export_mode=placeholder" \
   -F "do_ocr=false" \

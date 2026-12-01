@@ -81,6 +81,7 @@ done
 for bin in curl jq; do
   command -v "$bin" >/dev/null || { echo "Missing dependency: $bin" >&2; exit 2; }
 done
+[[ "$TIMEOUT" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "Invalid --timeout: $TIMEOUT (whole seconds, 1-99999)" >&2; exit 2; }
 
 # Same rule as docling-core's DoclingDocument.check_version_is_compatible:
 # majors must match and the document minor must not exceed the consumer's.
@@ -104,29 +105,32 @@ schema_compatible() {
 # (_extract_document_json_content) rejects a failed status, errors, or a null
 # json_content; src/utils/document_processing.py iterates texts, tables and
 # pictures; src/services/ingest_preview_service.py counts pages.
+# document_processing.py uses dict.get(key, []), so an omitted list is fine but
+# a present null is not. The preview uses `or`, so a null pages is fine.
 # The backend never loads docling-core, so it does not care about the version.
+# A jq failure (body is not JSON) is reported as a problem, never as a pass.
 # be_problems RESULT_JSON_FILE -> one problem per line, nothing if OK
 be_problems() {
   jq -r '
     def need(c; msg): if c then empty else msg end;
+    def list(d; k): need((d | has(k) | not) or ((d[k] | type) == "array"); "json_content.\(k) is not an array");
     need(.status != "failure"; "status is failure"),
     need(((.errors // []) | length) == 0; "errors is not empty: \(.errors)"),
     ((.document.json_content // null) as $d |
      if ($d | type) != "object" then "document.json_content is missing or not an object"
      else
-       need(($d.texts // [] | type) == "array"; "json_content.texts is not an array"),
-       need(($d.tables // [] | type) == "array"; "json_content.tables is not an array"),
-       need(($d.pictures // [] | type) == "array"; "json_content.pictures is not an array"),
+       list($d; "texts"), list($d; "tables"), list($d; "pictures"),
        need(($d.pages // {} | type) == "object"; "json_content.pages is not an object")
      end)
-  ' "$1"
+  ' "$1" 2>/dev/null || echo "result is not valid JSON"
 }
 
 # Langflow contract: the DoclingRemoteComponent in flows/ingestion_flow.json
 # loads json_content with docling-core's DoclingDocument.model_validate. Of the
 # top-level fields only `name` is required; schema_name, version and body have
-# defaults, but schema_name must be "DoclingDocument" and version a string when
-# present. The version value is checked separately by schema_compatible.
+# defaults. When present, schema_name must be "DoclingDocument", version a
+# string, and body an object with a string self_ref. The version value is
+# checked separately by schema_compatible.
 # lf_problems RESULT_JSON_FILE -> one problem per line, nothing if OK
 lf_problems() {
   jq -r '
@@ -135,10 +139,11 @@ lf_problems() {
     if ($d | type) != "object" then "document.json_content is missing or not an object"
     else
       need(($d.name | type) == "string"; "json_content.name: Field required"),
-      need(($d.schema_name // "DoclingDocument") == "DoclingDocument"; "json_content.schema_name: Input should be '"'"'DoclingDocument'"'"', got \($d.schema_name)"),
-      need(($d.version // "" | type) == "string"; "json_content.version: Input should be a valid string")
+      need(($d | has("schema_name") | not) or $d.schema_name == "DoclingDocument"; "json_content.schema_name: Input should be '"'"'DoclingDocument'"'"', got \($d.schema_name)"),
+      need(($d | has("version") | not) or ($d.version | type) == "string"; "json_content.version: Input should be a valid string"),
+      need(($d | has("body") | not) or ($d.body | type) == "object" and ($d.body.self_ref | type) == "string"; "json_content.body.self_ref: Field required")
     end
-  ' "$1"
+  ' "$1" 2>/dev/null || echo "result is not valid JSON"
 }
 
 # What Langflow reports when DoclingDocument.model_validate rejects the result:
@@ -177,7 +182,7 @@ if [ "$SELF_TEST" = true ]; then
   be_ok() { printf '%s' "$1" > "$F"; [ -z "$(be_problems "$F")" ]; }
   # shellcheck disable=SC2329  # invoked indirectly through expect
   lf_ok() { printf '%s' "$1" > "$F"; [ -z "$(lf_problems "$F")" ]; }
-  GOOD='{"status":"success","errors":[],"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.12.0","name":"sample","texts":[],"tables":[],"pictures":[],"pages":{},"body":{}}}}'
+  GOOD='{"status":"success","errors":[],"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.12.0","name":"sample","texts":[],"tables":[],"pictures":[],"pages":{},"body":{"self_ref":"#/body","name":"_root_"}}}}'
 
   echo "OpenRAG BE expected schema (be_problems)"
   expect ok   "valid result"                         be_ok "$GOOD"
@@ -188,14 +193,24 @@ if [ "$SELF_TEST" = true ]; then
   expect fail "document missing"                     be_ok '{"status":"success"}'
   expect fail "texts not an array"                   be_ok '{"status":"success","document":{"json_content":{"texts":{}}}}'
   expect fail "pages not an object"                  be_ok '{"status":"success","document":{"json_content":{"pages":[]}}}'
+  expect fail "texts present but null"               be_ok '{"status":"success","document":{"json_content":{"texts":null}}}'
+  expect ok   "pages present but null"               be_ok '{"status":"success","document":{"json_content":{"pages":null}}}'
+  expect fail "json_content true"                    be_ok '{"status":"success","document":{"json_content":true}}'
+  expect fail "not JSON"                             be_ok 'not json'
 
   echo "Langflow DoclingDocument shape (lf_problems, same outcome as DoclingDocument.model_validate)"
   expect ok   "valid DoclingDocument"                lf_ok "$GOOD"
   expect ok   "only name (other fields default)"     lf_ok '{"document":{"json_content":{"name":"sample"}}}'
   expect fail "json_content null"                    lf_ok '{"document":{"json_content":null}}'
-  expect fail "name missing"                         lf_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.10.0","body":{}}}}'
+  expect fail "name missing"                         lf_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.10.0"}}}'
   expect fail "wrong schema_name"                    lf_ok '{"document":{"json_content":{"schema_name":"Other","version":"1.0.0","name":"sample"}}}'
+  expect fail "schema_name null"                     lf_ok '{"document":{"json_content":{"schema_name":null,"name":"sample"}}}'
   expect fail "version not a string"                 lf_ok '{"document":{"json_content":{"version":1.12,"name":"sample"}}}'
+  expect fail "version null"                         lf_ok '{"document":{"json_content":{"version":null,"name":"sample"}}}'
+  expect fail "body without self_ref"                lf_ok '{"document":{"json_content":{"name":"sample","body":{}}}}'
+  expect fail "body null"                            lf_ok '{"document":{"json_content":{"name":"sample","body":null}}}'
+  expect fail "json_content true"                    lf_ok '{"document":{"json_content":true}}'
+  expect fail "not JSON"                             lf_ok 'not json'
   rm -f "$F"
 
   echo; echo "$pass passed, $fail failed"
@@ -227,14 +242,16 @@ RESULTS=()
 FAILED=0
 
 # request METHOD URL [curl args...] -> sets HTTP_CODE, ELAPSED; body in $BODY
+# A nonzero curl exit (e.g. transfer cut after the status line) is HTTP 000.
 request() {
   local method="$1" url="$2"; shift 2
-  local meta
+  local meta rc
   meta="$(curl -sS "${INSECURE[@]+"${INSECURE[@]}"}" "${HEADERS[@]+"${HEADERS[@]}"}" \
     -X "$method" -o "$BODY" -w '%{http_code} %{time_total}' --max-time 120 "$@" "$url" 2>"$TMP/err")"
+  rc=$?
   HTTP_CODE="${meta%% *}"
   ELAPSED="${meta##* }"
-  if [ -z "$HTTP_CODE" ] || [ "$HTTP_CODE" = "000" ]; then
+  if [ "$rc" -ne 0 ] || [ -z "$HTTP_CODE" ] || [ "$HTTP_CODE" = "000" ]; then
     HTTP_CODE="000"; ELAPSED="-"
     cp "$TMP/err" "$BODY"
   fi
@@ -331,7 +348,10 @@ if [ -n "$TASK_ID" ]; then
   START=$(date +%s)
   STATUS=""; LAST=""
   while :; do
-    request GET "$BASE_URL/v1/status/poll/$TASK_ID"
+    REMAINING=$(( TIMEOUT - ($(date +%s) - START) ))
+    if [ "$REMAINING" -le 0 ]; then STATUS="timeout"; break; fi
+    # Later --max-time wins in curl: cap this request at the time left.
+    request GET "$BASE_URL/v1/status/poll/$TASK_ID" --max-time "$REMAINING"
     if [ "$HTTP_CODE" = 200 ]; then
       STATUS="$(jq -r '.task_status // "unknown"' "$BODY")"
       POS="$(jq -r '.task_position // empty' "$BODY")"
@@ -342,9 +362,11 @@ if [ -n "$TASK_ID" ]; then
       case "$STATUS" in success|failure) break ;; esac
     elif [ "$HTTP_CODE" = 404 ]; then
       STATUS="not_found"; break
+    elif [[ "$HTTP_CODE" == 4* ]]; then
+      # Like OpenRAG: any other 4xx fails at once.
+      STATUS="http_$HTTP_CODE"; break
     fi
     # OpenRAG treats 5xx and network errors as transient and keeps polling.
-    if [ $(( $(date +%s) - START )) -ge "$TIMEOUT" ]; then STATUS="timeout"; break; fi
     sleep 1
   done
   WAITED=$(( $(date +%s) - START ))
@@ -355,6 +377,7 @@ if [ -n "$TASK_ID" ]; then
     record FAIL "status/poll" "task_status=$STATUS after ${WAITED}s"
     [ "$STATUS" = failure ] && jq -r '.errors // .error // .task_meta // empty' "$BODY" 2>/dev/null | sed 's/^/  /'
     [ "$STATUS" = not_found ] && hint 404
+    [[ "$STATUS" == http_4* ]] && hint "${STATUS#http_}"
   fi
 else
   step 4 "Poll status" "skipped: no task_id"
@@ -365,7 +388,10 @@ fi
 if [ "${STATUS:-}" = success ]; then
   step 5 "Fetch result" "GET $BASE_URL/v1/result/$TASK_ID"
   request GET "$BASE_URL/v1/result/$TASK_ID"
-  [ -n "$OUT" ] && cp "$BODY" "$OUT" && echo "  ${DIM}full result saved to $OUT${RESET}"
+  if [ -n "$OUT" ]; then
+    if cp "$BODY" "$OUT" 2>"$TMP/err"; then echo "  ${DIM}full result saved to $OUT${RESET}"
+    else record FAIL "save result" "could not write $OUT: $(head -1 "$TMP/err")"; fi
+  fi
   if [ "$HTTP_CODE" = 200 ] && jq -e '.document.json_content' "$BODY" >/dev/null 2>&1; then
     # OpenRAG only reads document.json_content; summarise it rather than dump it.
     jq -r '
