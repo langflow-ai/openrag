@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Exercise every docling-serve endpoint OpenRAG calls, in the order OpenRAG
-# calls them, and print a verdict plus a sample response for each.
+# calls them, and print a verdict plus a sample response for each. Then check
+# that the returned DoclingDocument has the shape OpenRAG reads and a schema
+# version the consumer (Langflow's docling-core) accepts.
 # Endpoints and form fields mirror src/services/docling_service.py.
 set -uo pipefail
 
@@ -21,6 +23,13 @@ Usage: $(basename "$0") [options]
   -t, --timeout SECS   max seconds to wait for the conversion (default 300)
   -o, --out PATH       save the full /v1/result JSON to PATH
   -k, --insecure       skip TLS verification
+      --max-schema VER highest DoclingDocument schema the consumer accepts, e.g. 1.10.0
+                       (default: \$DOCLING_MAX_SCHEMA)
+      --consumer-exec CMD
+                       command prefix that runs python where the consumer lives; the
+                       script reads docling-core's schema version through it. Example:
+                       "oc -n cpd-instance exec deploy/openrag-lf -c langflow --"
+      --self-test      run the schema compatibility tests offline and exit
   -h, --help           show this help
 
 Exit code: 0 if every check passed, 1 otherwise, 2 on bad usage.
@@ -36,6 +45,9 @@ PREVIEW=false
 TIMEOUT=300
 OUT=""
 INSECURE=()
+MAX_SCHEMA="${DOCLING_MAX_SCHEMA:-}"
+CONSUMER_EXEC=""
+SELF_TEST=false
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -48,6 +60,9 @@ while [ $# -gt 0 ]; do
     -t|--timeout) TIMEOUT="$2"; shift 2 ;;
     -o|--out) OUT="$2"; shift 2 ;;
     -k|--insecure) INSECURE=(-k); shift ;;
+    --max-schema) MAX_SCHEMA="$2"; shift 2 ;;
+    --consumer-exec) CONSUMER_EXEC="$2"; shift 2 ;;
+    --self-test) SELF_TEST=true; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -56,6 +71,78 @@ done
 for bin in curl jq; do
   command -v "$bin" >/dev/null || { echo "Missing dependency: $bin" >&2; exit 2; }
 done
+
+# Same rule as docling-core's DoclingDocument.check_version_is_compatible:
+# majors must match and the document minor must not exceed the consumer's.
+# schema_compatible DOC_VERSION CONSUMER_VERSION -> 0 ok, 1 incompatible; reason in SCHEMA_REASON
+SEMVER_RE='^([0-9]+)\.([0-9]+)\.([0-9]+)'
+schema_compatible() {
+  local doc="$1" sdk="$2" dmaj dmin smaj smin
+  if ! [[ "$doc" =~ $SEMVER_RE ]]; then SCHEMA_REASON="document version '$doc' is not X.Y.Z"; return 1; fi
+  dmaj="${BASH_REMATCH[1]}"; dmin="${BASH_REMATCH[2]}"
+  if ! [[ "$sdk" =~ $SEMVER_RE ]]; then SCHEMA_REASON="consumer version '$sdk' is not X.Y.Z"; return 1; fi
+  smaj="${BASH_REMATCH[1]}"; smin="${BASH_REMATCH[2]}"
+  if [ "$dmaj" -ne "$smaj" ] || [ "$dmin" -gt "$smin" ]; then
+    SCHEMA_REASON="Doc version $doc incompatible with SDK schema version $sdk"
+    return 1
+  fi
+  SCHEMA_REASON="schema $doc is readable by consumer schema $sdk"
+  return 0
+}
+
+# Fields OpenRAG and the Langflow Docling component read from /v1/result.
+# shape_problems RESULT_JSON_FILE -> prints one problem per line, nothing if OK
+shape_problems() {
+  jq -r '
+    def need(c; msg): if c then empty else msg end;
+    (.document.json_content // null) as $d |
+    if $d == null then "document.json_content is missing or null"
+    else
+      need($d.schema_name == "DoclingDocument"; "json_content.schema_name is \($d.schema_name // "missing"), expected DoclingDocument"),
+      need(($d.version | type) == "string"; "json_content.version is missing"),
+      need(($d.texts | type) == "array"; "json_content.texts is not an array"),
+      need(($d.pages | type) == "object"; "json_content.pages is not an object"),
+      need(($d.body | type) == "object"; "json_content.body is missing")
+    end
+  ' "$1"
+}
+
+if [ "$SELF_TEST" = true ]; then
+  pass=0; fail=0
+  expect() { # expect WANT(ok|fail) LABEL CMD...
+    local want="$1" label="$2"; shift 2
+    if "$@"; then got=ok; else got=fail; fi
+    if [ "$got" = "$want" ]; then pass=$((pass + 1)); echo "  ok    $label"
+    else fail=$((fail + 1)); echo "  FAIL  $label (wanted $want, got $got)"; fi
+  }
+  echo "schema_compatible"
+  expect ok   "1.10.0 read by 1.10.0 (same)"              schema_compatible 1.10.0 1.10.0
+  expect ok   "1.9.0 read by 1.10.0 (older minor)"        schema_compatible 1.9.0 1.10.0
+  expect ok   "1.10.7 read by 1.10.0 (patch ignored)"     schema_compatible 1.10.7 1.10.0
+  expect fail "1.12.0 read by 1.10.0 (newer minor)"       schema_compatible 1.12.0 1.10.0
+  expect fail "1.11.0 read by 1.10.0 (one minor ahead)"   schema_compatible 1.11.0 1.10.0
+  expect fail "2.0.0 read by 1.10.0 (newer major)"        schema_compatible 2.0.0 1.10.0
+  expect fail "1.10.0 read by 2.0.0 (older major)"        schema_compatible 1.10.0 2.0.0
+  expect fail "garbage version"                           schema_compatible abc 1.10.0
+  schema_compatible 1.12.0 1.10.0
+  expect ok   "reason matches docling-core wording"       test "$SCHEMA_REASON" = "Doc version 1.12.0 incompatible with SDK schema version 1.10.0"
+
+  echo "shape_problems"
+  F="$(mktemp)"
+  # shellcheck disable=SC2329  # invoked indirectly through expect
+  shape_ok() { printf '%s' "$1" > "$F"; [ -z "$(shape_problems "$F")" ]; }
+  expect ok   "valid DoclingDocument"        shape_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.12.0","texts":[],"pages":{},"body":{}}}}'
+  expect fail "json_content null"            shape_ok '{"document":{"json_content":null}}'
+  expect fail "document missing"             shape_ok '{"status":"success"}'
+  expect fail "wrong schema_name"            shape_ok '{"document":{"json_content":{"schema_name":"Other","version":"1.0.0","texts":[],"pages":{},"body":{}}}}'
+  expect fail "version missing"              shape_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","texts":[],"pages":{},"body":{}}}}'
+  expect fail "texts not an array"           shape_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.0.0","texts":{},"pages":{},"body":{}}}}'
+  rm -f "$F"
+
+  echo; echo "$pass passed, $fail failed"
+  [ "$fail" = 0 ]; exit $?
+fi
+
 [ -f "$FILE" ] || { echo "File not found: $FILE" >&2; exit 2; }
 
 BASE_URL="${BASE_URL%/}"
@@ -108,14 +195,13 @@ sample() {
   return 0
 }
 
-record() { # record STATUS NAME DETAIL
+record() { # record STATUS NAME DETAIL   (STATUS: OK, FAIL or SKIP)
   RESULTS+=("$1|$2|$3")
-  if [ "$1" = OK ]; then
-    echo "  ${GREEN}OK${RESET}    $2 ${DIM}($3)${RESET}"
-  else
-    FAILED=1
-    echo "  ${RED}FAIL${RESET}  $2 ${DIM}($3)${RESET}"
-  fi
+  case "$1" in
+    OK) echo "  ${GREEN}OK${RESET}    $2 ${DIM}($3)${RESET}" ;;
+    SKIP) echo "  ${YELLOW}SKIP${RESET}  $2 ${DIM}($3)${RESET}" ;;
+    *) FAILED=1; echo "  ${RED}FAIL${RESET}  $2 ${DIM}($3)${RESET}" ;;
+  esac
 }
 
 step() { echo; echo "${BOLD}[$1] $2${RESET}"; echo "  ${DIM}$3${RESET}"; }
@@ -135,6 +221,7 @@ echo "  base url : $BASE_URL"
 echo "  auth     : $([ -n "$AUTH" ] && echo "Authorization: ${AUTH:0:14}…" || echo none)"
 echo "  file     : $FILE ($(wc -c < "$FILE" | tr -d ' ') bytes)"
 echo "  options  : do_ocr=$DO_OCR ocr_preset=$OCR_PRESET do_table_structure=$DO_TABLES preview=$PREVIEW"
+echo "  consumer : ${MAX_SCHEMA:+max schema $MAX_SCHEMA }${CONSUMER_EXEC:+via: $CONSUMER_EXEC}$([ -z "$MAX_SCHEMA$CONSUMER_EXEC" ] && echo "not set (schema compatibility is skipped)")"
 
 # 1. Health ---------------------------------------------------------------
 step 1 "Health" "GET $BASE_URL/health"
@@ -147,7 +234,8 @@ else record FAIL "health" "HTTP $HTTP_CODE"; hint "$HTTP_CODE"; fi
 step 2 "Version" "GET $BASE_URL/version"
 request GET "$BASE_URL/version"
 sample 12
-if [ "$HTTP_CODE" = 200 ]; then record OK "version" "HTTP 200, ${ELAPSED}s"
+DOCLING_CORE="$(jq -r '."docling-core" // empty' "$BODY" 2>/dev/null)"
+if [ "$HTTP_CODE" = 200 ]; then record OK "version" "HTTP 200, docling-core ${DOCLING_CORE:-unknown}, ${ELAPSED}s"
 else record FAIL "version" "HTTP $HTTP_CODE"; hint "$HTTP_CODE"; fi
 
 # 3. Submit conversion ----------------------------------------------------
@@ -246,12 +334,61 @@ else
   record FAIL "result" "skipped"
 fi
 
+# 6. Schema ---------------------------------------------------------------
+# OpenRAG hands the result to Langflow, whose docling-core rejects documents
+# with a newer schema; the Langflow component then yields an empty table and
+# ingestion fails with "Column 'doc' not found".
+step 6 "Schema" "DoclingDocument shape and schema version vs the consumer's docling-core"
+if [ "$HTTP_CODE" = 200 ] && [ "${STATUS:-}" = success ]; then
+  PROBLEMS="$(shape_problems "$BODY")"
+  if [ -z "$PROBLEMS" ]; then
+    record OK "schema shape" "fields OpenRAG reads are present"
+  else
+    while IFS= read -r p; do echo "  - $p"; done <<<"$PROBLEMS"
+    record FAIL "schema shape" "$(echo "$PROBLEMS" | head -1)"
+  fi
+
+  DOC_SCHEMA="$(jq -r '.document.json_content.version // empty' "$BODY" 2>/dev/null)"
+  echo "  emitted  : DoclingDocument ${DOC_SCHEMA:-unknown} (docling-serve docling-core ${DOCLING_CORE:-unknown})"
+
+  if [ -n "$CONSUMER_EXEC" ]; then
+    read -r -a EXEC_ARGS <<<"$CONSUMER_EXEC"
+    CONSUMER_INFO="$("${EXEC_ARGS[@]}" python -c 'import importlib.metadata as m
+from docling_core.types.doc.document import CURRENT_VERSION
+print(m.version("docling-core"), CURRENT_VERSION)' 2>"$TMP/consumer_err")"
+    if [ -n "$CONSUMER_INFO" ]; then
+      read -r CONSUMER_CORE CONSUMER_SCHEMA <<<"$CONSUMER_INFO"
+      echo "  consumer : DoclingDocument $CONSUMER_SCHEMA (docling-core $CONSUMER_CORE)"
+      [ -n "$MAX_SCHEMA" ] && [ "$MAX_SCHEMA" != "$CONSUMER_SCHEMA" ] && \
+        echo "  ${YELLOW}note:${RESET} --max-schema $MAX_SCHEMA ignored; using $CONSUMER_SCHEMA read from the consumer"
+      MAX_SCHEMA="$CONSUMER_SCHEMA"
+    else
+      sed 's/^/  /' "$TMP/consumer_err" | tail -3
+      record FAIL "consumer schema" "could not read docling-core from: $CONSUMER_EXEC"
+    fi
+  elif [ -n "$MAX_SCHEMA" ]; then
+    echo "  consumer : DoclingDocument $MAX_SCHEMA (from --max-schema)"
+  fi
+
+  if [ -z "$MAX_SCHEMA" ]; then
+    record SKIP "schema version" "emitted $DOC_SCHEMA; pass --max-schema or --consumer-exec to compare"
+  elif schema_compatible "$DOC_SCHEMA" "$MAX_SCHEMA"; then
+    record OK "schema version" "$SCHEMA_REASON"
+  else
+    record FAIL "schema version" "$SCHEMA_REASON"
+    echo "  ${YELLOW}hint:${RESET} upgrade docling-core in the consumer (Langflow) to a release whose schema is >= $DOC_SCHEMA,"
+    echo "        or pin docling-serve to an image that emits schema <= $MAX_SCHEMA."
+  fi
+else
+  echo "  skipped: no result to inspect"
+  record FAIL "schema" "skipped"
+fi
 # Summary -----------------------------------------------------------------
 echo
 echo "${BOLD}Summary${RESET}"
 for r in "${RESULTS[@]}"; do
   IFS='|' read -r st name detail <<<"$r"
-  if [ "$st" = OK ]; then c="$GREEN"; else c="$RED"; fi
+  case "$st" in OK) c="$GREEN" ;; SKIP) c="$YELLOW" ;; *) c="$RED" ;; esac
   printf '  %s%-4s%s  %-20s %s\n' "$c" "$st" "$RESET" "$name" "$detail"
 done
 echo

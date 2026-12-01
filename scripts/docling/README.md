@@ -2,7 +2,9 @@
 
 OpenRAG calls five docling-serve endpoints. `check_docling_api.sh` calls each one
 the way the backend does and prints a verdict and a sample response per step.
-Use it to confirm a docling-serve instance works before pointing OpenRAG at it.
+It then checks that the returned `DoclingDocument` has the fields OpenRAG reads
+and a schema version Langflow can load. Use it to confirm a docling-serve
+instance works before pointing OpenRAG at it.
 
 The client code is `src/services/docling_service.py`. The health proxy is
 `src/api/docling.py` and the status checks are in `src/services/status_checks.py`.
@@ -21,6 +23,14 @@ scripts/docling/check_docling_api.sh \
   -a "$JWT" \
   -f ./contract.pdf \
   -o /tmp/docling-result.json
+
+# CPD: compare the emitted schema with the docling-core in the Langflow pod
+oc port-forward -n cpd-instance deploy/docling-serve 5004:5002
+scripts/docling/check_docling_api.sh -u http://localhost:5004 \
+  --consumer-exec "oc -n cpd-instance exec deploy/openrag-lf -c langflow --"
+
+# offline tests of the schema rules
+scripts/docling/check_docling_api.sh --self-test
 ```
 
 | Option | Default | Meaning |
@@ -34,11 +44,48 @@ scripts/docling/check_docling_api.sh \
 | `-t, --timeout` | `300` | seconds to wait for the conversion |
 | `-o, --out` | none | save the full `/v1/result` JSON |
 | `-k, --insecure` | off | skip TLS verification |
+| `--max-schema` | `$DOCLING_MAX_SCHEMA` | highest `DoclingDocument` schema the consumer accepts, e.g. `1.10.0` |
+| `--consumer-exec` | none | command prefix that runs `python` where Langflow lives; the script reads its docling-core schema version and uses it instead of `--max-schema` |
+| `--self-test` | off | run the schema compatibility tests offline and exit |
 
-The script exits `0` when all five checks pass and `1` when any fails. Every
+The script exits `0` when every check passes and `1` when any fails. Every
 failure prints a hint for its HTTP status. When conversion succeeds it summarises
 `document.json_content`: page, text, table and picture counts, plus the first
 five text items.
+
+## Schema check
+
+Step 6 checks the result in two ways.
+
+**Shape.** `document.json_content` must exist with `schema_name` set to
+`DoclingDocument`, a string `version`, a `texts` array, a `pages` object and a
+`body` object. These are the fields the backend and the Langflow Docling
+component read.
+
+**Version.** Langflow loads the document with
+`DoclingDocument.model_validate`, and docling-core rejects any document whose
+schema is newer than its own: the major versions must match and the document's
+minor version must not exceed the SDK's. The script applies the same rule.
+
+| docling-serve emits | Langflow docling-core accepts | Result |
+|---|---|---|
+| 1.10.0 | 1.10.0 | OK |
+| 1.9.0 | 1.10.0 | OK |
+| 1.12.0 | 1.10.0 | FAIL: `Doc version 1.12.0 incompatible with SDK schema version 1.10.0` |
+| 2.0.0 | 1.10.0 | FAIL |
+
+When the versions are incompatible, the Langflow component catches the
+validation error, returns no document, and ingestion fails later with
+`Column 'doc' not found in DataFrame. Available columns: []`. Without
+`--max-schema` or `--consumer-exec` the script prints the emitted version and
+marks the comparison SKIP.
+
+To read the consumer's schema version by hand:
+
+```bash
+oc -n cpd-instance exec deploy/openrag-lf -c langflow -- python -c \
+  'from docling_core.types.doc.document import CURRENT_VERSION; print(CURRENT_VERSION)'
+```
 
 ## Endpoints
 
