@@ -27,7 +27,7 @@ scripts/docling/check_docling_api.sh \
 |---|---|---|
 | `-u, --url` | `$DOCLING_SERVE_URL`, else `http://localhost:5001` | docling-serve base URL |
 | `-a, --auth` | `$DOCLING_AUTH` | `Authorization` value; a bare token gets `Bearer ` prepended |
-| `-f, --file` | `frontend/tests/test-data/test_chunk_search.pdf` (27 KB, 3 pages) | document to convert |
+| `-f, --file` | `scripts/docling/sample.pdf` (1 page, text layer) | document to convert |
 | `--ocr` | off | send `do_ocr=true` (needed for scanned PDFs) |
 | `--no-tables` | tables on | send `do_table_structure=false` |
 | `--preview` | off | use OpenRAG's preview-mode options |

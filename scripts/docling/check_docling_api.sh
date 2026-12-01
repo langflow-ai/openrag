@@ -5,8 +5,7 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-DEFAULT_FILE="$REPO_ROOT/frontend/tests/test-data/test_chunk_search.pdf"
+DEFAULT_FILE="$SCRIPT_DIR/sample.pdf"
 
 usage() {
   cat <<EOF
@@ -15,7 +14,7 @@ Usage: $(basename "$0") [options]
   -u, --url URL        docling-serve base URL (default: \$DOCLING_SERVE_URL or http://localhost:5001)
   -a, --auth VALUE     Authorization header value. A bare token gets a "Bearer " prefix.
                        (default: \$DOCLING_AUTH). Only needed in SaaS / on-prem mode.
-  -f, --file PATH      document to convert (default: frontend/tests/test-data/test_chunk_search.pdf)
+  -f, --file PATH      document to convert (default: sample.pdf next to this script)
       --ocr            send do_ocr=true (default false)
       --no-tables      send do_table_structure=false (default true)
       --preview        use OpenRAG preview-mode options (embedded images, page images)
