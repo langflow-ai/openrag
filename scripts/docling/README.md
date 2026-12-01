@@ -44,7 +44,7 @@ scripts/docling/check_docling_api.sh --self-test
 | `-t, --timeout` | `300` | seconds to wait for the conversion |
 | `-o, --out` | none | save the full `/v1/result` JSON |
 | `-k, --insecure` | off | skip TLS verification |
-| `--max-schema` | `$DOCLING_MAX_SCHEMA` | highest `DoclingDocument` schema the consumer accepts, e.g. `1.10.0` |
+| `--max-schema` | `$DOCLING_MAX_SCHEMA`, else `LF_SCHEMA_DEFAULT` (1.10.0, docling-core 2.105.0) | highest `DoclingDocument` schema the consumer accepts, e.g. `1.10.0` |
 | `--consumer-exec` | none | command prefix that runs `python` where Langflow lives; the script reads its docling-core schema version and uses it instead of `--max-schema` |
 | `--self-test` | off | run the schema compatibility tests offline and exit |
 
@@ -55,7 +55,8 @@ five text items.
 
 ## Schema check
 
-Step 6 checks the result in two ways.
+Step 6 checks the result against the schema the OpenRAG backend expects (shape, below).
+Step 7 checks that Langflow can load the emitted `DoclingDocument` (version, below).
 
 **Shape.** `document.json_content` must exist with `schema_name` set to
 `DoclingDocument`, a string `version`, a `texts` array, a `pages` object and a
@@ -77,8 +78,9 @@ minor version must not exceed the SDK's. The script applies the same rule.
 When the versions are incompatible, the Langflow component catches the
 validation error, returns no document, and ingestion fails later with
 `Column 'doc' not found in DataFrame. Available columns: []`. Without
-`--max-schema` or `--consumer-exec` the script prints the emitted version and
-marks the comparison SKIP.
+`--max-schema` or `--consumer-exec` the script compares against `LF_SCHEMA_DEFAULT`,
+defined with `LF_DOCLING_CORE_DEFAULT` at the top of the script; update both when
+the Langflow image's docling-core changes.
 
 To read the consumer's schema version by hand:
 

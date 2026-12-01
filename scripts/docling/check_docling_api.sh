@@ -8,6 +8,14 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_FILE="$SCRIPT_DIR/sample.pdf"
+# ── Expected versions: UPDATE when the OpenRAG Langflow image changes ──────
+# Dockerfile.langflow pins only "docling-core<3.0.0", so the schema Langflow
+# accepts depends on the docling-core resolved at build time. Read the real
+# values from a running pod with:
+#   oc -n <ns> exec deploy/openrag-lf -c langflow -- python -c 'import importlib.metadata as m; from docling_core.types.doc.document import CURRENT_VERSION; print(m.version("docling-core"), CURRENT_VERSION)'
+# Last verified 2026-12-01 against openrag-lf on the ool CPD cluster.
+LF_DOCLING_CORE_DEFAULT=2.105.0   # docling-core in the OpenRAG Langflow image
+LF_SCHEMA_DEFAULT=1.10.0          # highest DoclingDocument schema it accepts
 
 usage() {
   cat <<EOF
@@ -23,11 +31,12 @@ Usage: $(basename "$0") [options]
   -t, --timeout SECS   max seconds to wait for the conversion (default 300)
   -o, --out PATH       save the full /v1/result JSON to PATH
   -k, --insecure       skip TLS verification
-      --max-schema VER highest DoclingDocument schema the consumer accepts, e.g. 1.10.0
-                       (default: \$DOCLING_MAX_SCHEMA)
+      --max-schema VER highest DoclingDocument schema Langflow accepts
+                       (default: \$DOCLING_MAX_SCHEMA, else $LF_SCHEMA_DEFAULT, the schema of the
+                       docling-core shipped in the OpenRAG Langflow image)
       --consumer-exec CMD
-                       command prefix that runs python where the consumer lives; the
-                       script reads docling-core's schema version through it. Example:
+                       command prefix that runs python in the Langflow pod; the script
+                       reads its docling-core schema and uses it instead. Example:
                        "oc -n cpd-instance exec deploy/openrag-lf -c langflow --"
       --self-test      run the schema compatibility tests offline and exit
   -h, --help           show this help
@@ -46,6 +55,7 @@ TIMEOUT=300
 OUT=""
 INSECURE=()
 MAX_SCHEMA="${DOCLING_MAX_SCHEMA:-}"
+MAX_SCHEMA_SOURCE="--max-schema / \$DOCLING_MAX_SCHEMA"
 CONSUMER_EXEC=""
 SELF_TEST=false
 
@@ -90,18 +100,41 @@ schema_compatible() {
   return 0
 }
 
-# Fields OpenRAG and the Langflow Docling component read from /v1/result.
-# shape_problems RESULT_JSON_FILE -> prints one problem per line, nothing if OK
-shape_problems() {
+# OpenRAG backend contract: src/services/docling_service.py
+# (_extract_document_json_content) rejects a failed status, errors, or a null
+# json_content; src/utils/document_processing.py iterates texts, tables and
+# pictures; src/services/ingest_preview_service.py counts pages.
+# The backend never loads docling-core, so it does not care about the version.
+# be_problems RESULT_JSON_FILE -> one problem per line, nothing if OK
+be_problems() {
+  jq -r '
+    def need(c; msg): if c then empty else msg end;
+    need(.status != "failure"; "status is failure"),
+    need(((.errors // []) | length) == 0; "errors is not empty: \(.errors)"),
+    ((.document.json_content // null) as $d |
+     if ($d | type) != "object" then "document.json_content is missing or not an object"
+     else
+       need(($d.texts // [] | type) == "array"; "json_content.texts is not an array"),
+       need(($d.tables // [] | type) == "array"; "json_content.tables is not an array"),
+       need(($d.pictures // [] | type) == "array"; "json_content.pictures is not an array"),
+       need(($d.pages // {} | type) == "object"; "json_content.pages is not an object")
+     end)
+  ' "$1"
+}
+
+# Langflow contract: the DoclingRemoteComponent in flows/ingestion_flow.json
+# loads json_content with docling-core's DoclingDocument.model_validate, which
+# needs schema_name, version and body. The version itself is checked separately
+# by schema_compatible.
+# lf_problems RESULT_JSON_FILE -> one problem per line, nothing if OK
+lf_problems() {
   jq -r '
     def need(c; msg): if c then empty else msg end;
     (.document.json_content // null) as $d |
-    if $d == null then "document.json_content is missing or null"
+    if ($d | type) != "object" then "document.json_content is missing or not an object"
     else
       need($d.schema_name == "DoclingDocument"; "json_content.schema_name is \($d.schema_name // "missing"), expected DoclingDocument"),
       need(($d.version | type) == "string"; "json_content.version is missing"),
-      need(($d.texts | type) == "array"; "json_content.texts is not an array"),
-      need(($d.pages | type) == "object"; "json_content.pages is not an object"),
       need(($d.body | type) == "object"; "json_content.body is missing")
     end
   ' "$1"
@@ -127,16 +160,29 @@ if [ "$SELF_TEST" = true ]; then
   schema_compatible 1.12.0 1.10.0
   expect ok   "reason matches docling-core wording"       test "$SCHEMA_REASON" = "Doc version 1.12.0 incompatible with SDK schema version 1.10.0"
 
-  echo "shape_problems"
   F="$(mktemp)"
   # shellcheck disable=SC2329  # invoked indirectly through expect
-  shape_ok() { printf '%s' "$1" > "$F"; [ -z "$(shape_problems "$F")" ]; }
-  expect ok   "valid DoclingDocument"        shape_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.12.0","texts":[],"pages":{},"body":{}}}}'
-  expect fail "json_content null"            shape_ok '{"document":{"json_content":null}}'
-  expect fail "document missing"             shape_ok '{"status":"success"}'
-  expect fail "wrong schema_name"            shape_ok '{"document":{"json_content":{"schema_name":"Other","version":"1.0.0","texts":[],"pages":{},"body":{}}}}'
-  expect fail "version missing"              shape_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","texts":[],"pages":{},"body":{}}}}'
-  expect fail "texts not an array"           shape_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.0.0","texts":{},"pages":{},"body":{}}}}'
+  be_ok() { printf '%s' "$1" > "$F"; [ -z "$(be_problems "$F")" ]; }
+  # shellcheck disable=SC2329  # invoked indirectly through expect
+  lf_ok() { printf '%s' "$1" > "$F"; [ -z "$(lf_problems "$F")" ]; }
+  GOOD='{"status":"success","errors":[],"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.12.0","texts":[],"tables":[],"pictures":[],"pages":{},"body":{}}}}'
+
+  echo "OpenRAG BE expected schema (be_problems)"
+  expect ok   "valid result"                         be_ok "$GOOD"
+  expect ok   "schema version is irrelevant to BE"   be_ok '{"status":"success","document":{"json_content":{"version":"9.9.9","texts":[]}}}'
+  expect fail "status failure"                       be_ok '{"status":"failure","document":{"json_content":{}}}'
+  expect fail "errors present"                       be_ok '{"status":"success","errors":[{"error_message":"boom"}],"document":{"json_content":{}}}'
+  expect fail "json_content null"                    be_ok '{"status":"success","document":{"json_content":null}}'
+  expect fail "document missing"                     be_ok '{"status":"success"}'
+  expect fail "texts not an array"                   be_ok '{"status":"success","document":{"json_content":{"texts":{}}}}'
+  expect fail "pages not an object"                  be_ok '{"status":"success","document":{"json_content":{"pages":[]}}}'
+
+  echo "Langflow DoclingDocument shape (lf_problems)"
+  expect ok   "valid DoclingDocument"                lf_ok "$GOOD"
+  expect fail "json_content null"                    lf_ok '{"document":{"json_content":null}}'
+  expect fail "wrong schema_name"                    lf_ok '{"document":{"json_content":{"schema_name":"Other","version":"1.0.0","body":{}}}}'
+  expect fail "version missing"                      lf_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","body":{}}}}'
+  expect fail "body missing"                         lf_ok '{"document":{"json_content":{"schema_name":"DoclingDocument","version":"1.0.0"}}}'
   rm -f "$F"
 
   echo; echo "$pass passed, $fail failed"
@@ -195,11 +241,10 @@ sample() {
   return 0
 }
 
-record() { # record STATUS NAME DETAIL   (STATUS: OK, FAIL or SKIP)
+record() { # record STATUS NAME DETAIL   (STATUS: OK, FAIL)
   RESULTS+=("$1|$2|$3")
   case "$1" in
     OK) echo "  ${GREEN}OK${RESET}    $2 ${DIM}($3)${RESET}" ;;
-    SKIP) echo "  ${YELLOW}SKIP${RESET}  $2 ${DIM}($3)${RESET}" ;;
     *) FAILED=1; echo "  ${RED}FAIL${RESET}  $2 ${DIM}($3)${RESET}" ;;
   esac
 }
@@ -221,7 +266,10 @@ echo "  base url : $BASE_URL"
 echo "  auth     : $([ -n "$AUTH" ] && echo "Authorization: ${AUTH:0:14}…" || echo none)"
 echo "  file     : $FILE ($(wc -c < "$FILE" | tr -d ' ') bytes)"
 echo "  options  : do_ocr=$DO_OCR ocr_preset=$OCR_PRESET do_table_structure=$DO_TABLES preview=$PREVIEW"
-echo "  consumer : ${MAX_SCHEMA:+max schema $MAX_SCHEMA }${CONSUMER_EXEC:+via: $CONSUMER_EXEC}$([ -z "$MAX_SCHEMA$CONSUMER_EXEC" ] && echo "not set (schema compatibility is skipped)")"
+if [ -n "$CONSUMER_EXEC" ]; then LF_DESC="read from: $CONSUMER_EXEC"
+elif [ -n "$MAX_SCHEMA" ]; then LF_DESC="<= $MAX_SCHEMA (--max-schema)"
+else LF_DESC="<= $LF_SCHEMA_DEFAULT (default, docling-core $LF_DOCLING_CORE_DEFAULT)"; fi
+echo "  LF schema: $LF_DESC"
 
 # 1. Health ---------------------------------------------------------------
 step 1 "Health" "GET $BASE_URL/health"
@@ -334,22 +382,37 @@ else
   record FAIL "result" "skipped"
 fi
 
-# 6. Schema ---------------------------------------------------------------
-# OpenRAG hands the result to Langflow, whose docling-core rejects documents
-# with a newer schema; the Langflow component then yields an empty table and
-# ingestion fails with "Column 'doc' not found".
-step 6 "Schema" "DoclingDocument shape and schema version vs the consumer's docling-core"
+# 6. OpenRAG backend schema -----------------------------------------------
+step 6 "OpenRAG BE expected schema" "fields src/services read from /v1/result (no docling-core, version not checked)"
 if [ "$HTTP_CODE" = 200 ] && [ "${STATUS:-}" = success ]; then
-  PROBLEMS="$(shape_problems "$BODY")"
+  PROBLEMS="$(be_problems "$BODY")"
   if [ -z "$PROBLEMS" ]; then
-    record OK "schema shape" "fields OpenRAG reads are present"
+    record OK "BE schema" "status, json_content, texts/tables/pictures/pages as the backend reads them"
   else
     while IFS= read -r p; do echo "  - $p"; done <<<"$PROBLEMS"
-    record FAIL "schema shape" "$(echo "$PROBLEMS" | head -1)"
+    record FAIL "BE schema" "$(echo "$PROBLEMS" | head -1)"
+  fi
+else
+  echo "  skipped: no result to inspect"
+  record FAIL "BE schema" "no result"
+fi
+
+# 7. Langflow schema ------------------------------------------------------
+# Langflow validates json_content with its docling-core, which rejects any
+# document whose schema is newer than its own; the component then yields an
+# empty table and ingestion fails with "Column 'doc' not found".
+step 7 "Langflow DoclingDocument schema" "shape DoclingDocument.model_validate needs, and emitted schema vs Langflow's docling-core"
+if [ "$HTTP_CODE" = 200 ] && [ "${STATUS:-}" = success ]; then
+  PROBLEMS="$(lf_problems "$BODY")"
+  if [ -z "$PROBLEMS" ]; then
+    record OK "LF schema shape" "schema_name, version and body present"
+  else
+    while IFS= read -r p; do echo "  - $p"; done <<<"$PROBLEMS"
+    record FAIL "LF schema shape" "$(echo "$PROBLEMS" | head -1)"
   fi
 
   DOC_SCHEMA="$(jq -r '.document.json_content.version // empty' "$BODY" 2>/dev/null)"
-  echo "  emitted  : DoclingDocument ${DOC_SCHEMA:-unknown} (docling-serve docling-core ${DOCLING_CORE:-unknown})"
+  echo "  docling-serve emits : DoclingDocument ${DOC_SCHEMA:-unknown} (docling-core ${DOCLING_CORE:-unknown})"
 
   if [ -n "$CONSUMER_EXEC" ]; then
     read -r -a EXEC_ARGS <<<"$CONSUMER_EXEC"
@@ -358,37 +421,39 @@ from docling_core.types.doc.document import CURRENT_VERSION
 print(m.version("docling-core"), CURRENT_VERSION)' 2>"$TMP/consumer_err")"
     if [ -n "$CONSUMER_INFO" ]; then
       read -r CONSUMER_CORE CONSUMER_SCHEMA <<<"$CONSUMER_INFO"
-      echo "  consumer : DoclingDocument $CONSUMER_SCHEMA (docling-core $CONSUMER_CORE)"
       [ -n "$MAX_SCHEMA" ] && [ "$MAX_SCHEMA" != "$CONSUMER_SCHEMA" ] && \
-        echo "  ${YELLOW}note:${RESET} --max-schema $MAX_SCHEMA ignored; using $CONSUMER_SCHEMA read from the consumer"
+        echo "  ${YELLOW}note:${RESET} --max-schema $MAX_SCHEMA ignored; using $CONSUMER_SCHEMA read from the Langflow pod"
       MAX_SCHEMA="$CONSUMER_SCHEMA"
+      MAX_SCHEMA_SOURCE="docling-core $CONSUMER_CORE in the Langflow pod"
     else
       sed 's/^/  /' "$TMP/consumer_err" | tail -3
-      record FAIL "consumer schema" "could not read docling-core from: $CONSUMER_EXEC"
+      record FAIL "LF consumer" "could not read docling-core from: $CONSUMER_EXEC"
     fi
-  elif [ -n "$MAX_SCHEMA" ]; then
-    echo "  consumer : DoclingDocument $MAX_SCHEMA (from --max-schema)"
   fi
-
   if [ -z "$MAX_SCHEMA" ]; then
-    record SKIP "schema version" "emitted $DOC_SCHEMA; pass --max-schema or --consumer-exec to compare"
-  elif schema_compatible "$DOC_SCHEMA" "$MAX_SCHEMA"; then
-    record OK "schema version" "$SCHEMA_REASON"
+    MAX_SCHEMA="$LF_SCHEMA_DEFAULT"
+    MAX_SCHEMA_SOURCE="script default: docling-core $LF_DOCLING_CORE_DEFAULT; update LF_SCHEMA_DEFAULT at the top of this script, or use --consumer-exec"
+  fi
+  echo "  tested against       : Langflow DoclingDocument schema <= $MAX_SCHEMA ($MAX_SCHEMA_SOURCE)"
+
+  if schema_compatible "$DOC_SCHEMA" "$MAX_SCHEMA"; then
+    record OK "LF schema version" "$SCHEMA_REASON"
   else
-    record FAIL "schema version" "$SCHEMA_REASON"
-    echo "  ${YELLOW}hint:${RESET} upgrade docling-core in the consumer (Langflow) to a release whose schema is >= $DOC_SCHEMA,"
+    record FAIL "LF schema version" "$SCHEMA_REASON"
+    echo "  ${YELLOW}hint:${RESET} upgrade docling-core in the Langflow image to a release whose schema is >= $DOC_SCHEMA,"
     echo "        or pin docling-serve to an image that emits schema <= $MAX_SCHEMA."
   fi
 else
   echo "  skipped: no result to inspect"
-  record FAIL "schema" "skipped"
+  record FAIL "LF schema" "no result"
 fi
+
 # Summary -----------------------------------------------------------------
 echo
 echo "${BOLD}Summary${RESET}"
 for r in "${RESULTS[@]}"; do
   IFS='|' read -r st name detail <<<"$r"
-  case "$st" in OK) c="$GREEN" ;; SKIP) c="$YELLOW" ;; *) c="$RED" ;; esac
+  case "$st" in OK) c="$GREEN" ;; *) c="$RED" ;; esac
   printf '  %s%-4s%s  %-20s %s\n' "$c" "$st" "$RESET" "$name" "$detail"
 done
 echo
