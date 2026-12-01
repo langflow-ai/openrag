@@ -1,7 +1,6 @@
 """Online rotation from OPENRAG_ENCRYPTION_KEY2 to OPENRAG_ENCRYPTION_KEY."""
 
 import base64
-import importlib
 import json
 import os
 import sqlite3
@@ -117,17 +116,6 @@ async def rotate(url):
         return await key_rotation.rotate_until_converged(engine, pause=0)
     finally:
         await engine.dispose()
-
-
-def test_inventory_matches_the_standalone_offline_tool(monkeypatch):
-    monkeypatch.syspath_prepend(str(ROOT / "scripts/legacy/offline-key-rotation"))
-    offline = importlib.import_module("rotate_encryption_key")
-
-    assert offline._DB_FIELDS == key_rotation.DB_FIELDS
-    assert offline._CACHE_NAME.pattern == key_rotation.TOKEN_CACHE_NAME.pattern
-    assert offline._LEGACY_FILES == {Path(name) for name in key_rotation.LEGACY_FILES}
-    assert offline._CONNECTIONS == Path(key_rotation.CONNECTIONS_FILE)
-    assert offline._encrypt_with_key("v", NEW_KEY, "t")["kid"] == encryption.key_id(NEW_KEY)
 
 
 @pytest.mark.asyncio

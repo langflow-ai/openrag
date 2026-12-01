@@ -6,10 +6,7 @@ store, which key each stored value needs; operators run it with
 ``--require-primary`` before removing OPENRAG_ENCRYPTION_KEY2.
 
 The store inventory below is the source of truth for every place the backend
-keeps ciphertext. The standalone offline tool
-(scripts/legacy/offline-key-rotation/rotate_encryption_key.py) cannot import
-OpenRAG code, so it keeps its own copy; tests/unit/test_key_rotation.py
-asserts the two agree.
+keeps ciphertext.
 """
 
 from __future__ import annotations
