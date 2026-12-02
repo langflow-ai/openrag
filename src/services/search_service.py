@@ -972,6 +972,7 @@ class SearchService:
                 "chunk_overlap",
                 "allowed_users",
                 "allowed_groups",
+                "allowed_principals",
                 "allowed_principal_labels",
                 "indexed_time",
                 "document_id",
@@ -1143,6 +1144,7 @@ class SearchService:
                     # ACL fields (may be missing for some documents)
                     "allowed_users": source.get("allowed_users", []),
                     "allowed_groups": source.get("allowed_groups", []),
+                    "allowed_principals": source.get("allowed_principals", []),
                     "allowed_principal_labels": source.get("allowed_principal_labels", []),
                     "indexed_time": source.get("indexed_time"),
                     "document_id": source.get("document_id"),

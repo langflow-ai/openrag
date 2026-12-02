@@ -246,9 +246,11 @@ class _AclBuilder:
         if kind == _USER:
             principal = canonical_user_principal(_PROVIDER, self._origin, login.lower())
             email = _text(member, "Email")
-            if email:
-                # The host's DLS matches allowed_users against the OpenRAG login email.
-                self._users.extend((email, email.lower()))
+            # Like the SharePoint Online connector (e-mail, else a name). The DLS
+            # matches allowed_users against the OpenRAG login e-mail or user name;
+            # the claims login cannot collide with either. Access for a user
+            # without e-mail comes from allowed_principals via their own connection.
+            self._users.extend((email, email.lower()) if email else (login,))
             self._principals.append(principal)
             self._label(principal, "user", member, external_id=login)
         elif kind in (_SECURITY_GROUP, _DISTRIBUTION_LIST):
