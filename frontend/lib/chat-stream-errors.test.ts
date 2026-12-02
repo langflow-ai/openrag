@@ -166,9 +166,12 @@ const BENIGN_ERROR_KEY_TEXTS: string[] = [
   "Error code: 4000 - {'error': 'x'}",
   "Error code: 400; example: {'error': 'not found'}",
   "Example: {'error': 'not found'}; Error code: 400 - {'message': 'hello'}",
+  "SDK shape: Error code: 400 - {'message': 'hello'}.\nApplication example: {'error': 'not found'}",
+  "Error code: 400 - {'message': \"see 'error': for details\"}",
   "Error code: 400 - {\"error': 'x'}",
 ];
 const SDK_ERROR_TEXTS: string[] = [
+  "Error code: 400 - {} Error code: 400 - {'error': 'x'}",
   "Error code: 400 - {'error': {'message': 'Bad request'}}",
   "Error building Component Agent: Error code: 400 - {'error': {'message': 'Bad request'}}",
   'Error code: 400 - {"error": {"message": "Bad request"}}',

@@ -114,9 +114,81 @@ function extractBalancedJsonObject(text: string): string | null {
 }
 
 /** OpenAI SDK error prefix leading directly into the body object (matched on lowercased text). */
-const SDK_ERROR_PREFIX_GLOBAL = /\berror code:\s*[0-9]{3}\s*-?\s*\{/g;
-/** Quoted error key (paired quotes) followed by a colon. */
-const ERROR_OBJECT_KEY = /(["'])(?:error|errormessage|errorcode|errors)\1\s*:/;
+const SDK_ERROR_PREFIX = /\berror code:\s*[0-9]{3}\s*-?\s*\{/g;
+const ERROR_OBJECT_KEYS = new Set([
+  "error",
+  "errormessage",
+  "errorcode",
+  "errors",
+]);
+
+/**
+ * Scan the object opening at `start` once. A key is a whole quoted string followed
+ * by `:`, so `'error':` inside a quoted value does not count. Returns whether an
+ * error key was found and the index after the object (end of text if unterminated).
+ */
+function scanSdkObjectForErrorKey(
+  lowered: string,
+  start: number,
+): { found: boolean; end: number } {
+  let depth = 0;
+  let quote = "";
+  let escaped = false;
+  let tokenStart = 0;
+  const n = lowered.length;
+  for (let i = start; i < n; i++) {
+    const ch = lowered[i];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = "";
+        if (ERROR_OBJECT_KEYS.has(lowered.slice(tokenStart, i))) {
+          let j = i + 1;
+          while (j < n && /\s/.test(lowered[j])) {
+            j += 1;
+          }
+          if (lowered[j] === ":") {
+            return { found: true, end: n };
+          }
+        }
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      tokenStart = i + 1;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return { found: false, end: i + 1 };
+      }
+    }
+  }
+  return { found: false, end: n };
+}
+
+function hasSdkErrorBody(lowered: string): boolean {
+  let pos = 0;
+  while (pos < lowered.length) {
+    SDK_ERROR_PREFIX.lastIndex = pos;
+    const prefix = SDK_ERROR_PREFIX.exec(lowered);
+    if (!prefix) {
+      return false;
+    }
+    const { found, end } = scanSdkObjectForErrorKey(
+      lowered,
+      prefix.index + prefix[0].length - 1,
+    );
+    if (found) {
+      return true;
+    }
+    pos = end;
+  }
+  return false;
+}
 
 /**
  * True when assistant text looks like a provider/auth failure rather than a reply.
@@ -181,12 +253,9 @@ export function looksLikeProviderErrorContent(text: string): boolean {
   }
   // Ordinary assistant replies can contain error keys (examples, docs), so a
   // bare key is insufficient: require the OpenAI SDK's `Error code: NNN - {`
-  // prefix and a quoted error key inside the body that follows it.
-  for (const prefix of lowered.matchAll(SDK_ERROR_PREFIX_GLOBAL)) {
-    const body = lowered.slice((prefix.index ?? 0) + prefix[0].length);
-    if (ERROR_OBJECT_KEY.test(body)) {
-      return true;
-    }
+  // prefix and a quoted error key inside that object.
+  if (hasSdkErrorBody(lowered)) {
+    return true;
   }
   return false;
 }
