@@ -32,6 +32,13 @@ import requests
 from requests_ntlm import HttpNtlmAuth
 
 from connectors.base import BaseConnector, ConnectorDocument, DocumentACL
+from utils.group_acl import (
+    acl_principal_label,
+    canonical_group_role,
+    canonical_user_principal,
+    unique_acl_principal_labels,
+    unique_acl_principals,
+)
 
 # Stdlib logging is bridged into the host's structlog pipeline. The host drops
 # sub-ERROR records from installed packages, so operator-actionable
@@ -52,6 +59,18 @@ _LIBRARY_CACHE_SECONDS = 60
 _AUTH_CACHE_SECONDS = 300
 _SESSION_IDLE_SECONDS = 60
 _MAX_IDLE_SESSIONS = 4
+_MAX_ACL_PAGES = 100  # RoleAssignments / group-member pages per file or group
+
+# ACL principals: canonical "u:spserver:<origin>:<login>" / "g:spserver:<origin>:<id>".
+_PROVIDER = "spserver"
+# SP.PrincipalType values on role-assignment members and group members.
+_USER, _DISTRIBUTION_LIST, _SECURITY_GROUP, _SHAREPOINT_GROUP = 1, 2, 4, 8
+# SP.BasePermissions bits (low 32-bit half) that decide who can read a file version.
+_VIEW_LIST_ITEMS, _EDIT_LIST_ITEMS, _APPROVE_ITEMS = 0x1, 0x4, 0x10
+# SP.File.Level: Published, Draft (2) or Checkout.
+_PUBLISHED, _CHECKED_OUT = 1, 255
+# SP.List.DraftVersionVisibility (Reader, Author, Approver) -> right needed to see drafts.
+_DRAFT_RIGHT = {0: _VIEW_LIST_ITEMS, 1: _EDIT_LIST_ITEMS, 2: _APPROVE_ITEMS}
 
 
 def _token(value):
@@ -135,14 +154,19 @@ def _text(entry, key):
     return value if isinstance(value, str) and value else None
 
 
-def _size(value):
-    """A file Length. odata=verbose serialises Edm.Int64 as a decimal string."""
+def _int(value):
+    """An integer field. odata=verbose serialises Edm.Int64 as a decimal string."""
     if isinstance(value, bool) or not isinstance(value, int | str):
         raise ValueError("Invalid SharePoint REST response")
     try:
-        size = int(value)
+        return int(value)
     except ValueError:
         raise ValueError("Invalid SharePoint REST response") from None
+
+
+def _size(value):
+    """A file Length."""
+    size = _int(value)
     if size < 0:
         raise ValueError("Invalid SharePoint REST response")
     return size
@@ -159,11 +183,105 @@ def _date(value):
         raise ValueError("Invalid SharePoint modification time") from exc
 
 
+def _results(value):
+    """An expanded collection: odata=verbose wraps it as {"results": [...]}."""
+    if isinstance(value, dict):
+        value = value.get("results")
+    if not isinstance(value, list) or not all(isinstance(entry, dict) for entry in value):
+        raise ValueError("Invalid SharePoint REST response")
+    return value
+
+
+def _grants(bindings, right):
+    """True when any role definition bound to an assignment includes ``right``."""
+    for binding in _results(bindings):
+        permissions = binding.get("BasePermissions")
+        if not isinstance(permissions, dict):
+            raise ValueError("Invalid SharePoint REST response")
+        if _int(permissions.get("Low")) & right:
+            return True
+    return False
+
+
+def _principal_id(member):
+    value = member.get("Id")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("Invalid SharePoint principal")
+    return value
+
+
+def _sharepoint_group_role(origin, site, group_id):
+    # SharePoint group IDs are only unique within a site collection.
+    return canonical_group_role(_PROVIDER, origin, f"spgroup|{site}|{group_id}")
+
+
+class _AclBuilder:
+    """Collects one file's readers in the host's canonical ACL vocabulary."""
+
+    def __init__(self, origin):
+        self._origin = origin
+        self._users = []
+        self._groups = []
+        self._principals = []
+        self._labels = []
+
+    def _label(self, principal, kind, member, *, external_id):
+        self._labels.append(
+            acl_principal_label(
+                principal,
+                kind=kind,
+                provider=_PROVIDER,
+                display_name=_text(member, "Title") or external_id,
+                email=_text(member, "Email"),
+                external_id=external_id,
+            )
+        )
+
+    def add(self, member):
+        """A user or directory group, granted directly or through a SharePoint group."""
+        kind = member.get("PrincipalType")
+        login = _text(member, "LoginName")
+        if login is None:
+            raise ValueError("SharePoint principal has no login name")
+        if kind == _USER:
+            principal = canonical_user_principal(_PROVIDER, self._origin, login.lower())
+            email = _text(member, "Email")
+            if email:
+                # The host's DLS matches allowed_users against the OpenRAG login email.
+                self._users.extend((email, email.lower()))
+            self._principals.append(principal)
+            self._label(principal, "user", member, external_id=login)
+        elif kind in (_SECURITY_GROUP, _DISTRIBUTION_LIST):
+            # AD groups and claims such as "All Authenticated Users" are recorded,
+            # but SharePoint REST cannot list their members.
+            role = canonical_group_role(_PROVIDER, self._origin, login.lower())
+            self._groups.append(role)
+            self._principals.append(role)
+            self._label(role, "group", member, external_id=login)
+
+    def add_sharepoint_group(self, site, member):
+        group_id = _principal_id(member)
+        role = _sharepoint_group_role(self._origin, site, group_id)
+        self._groups.append(role)
+        self._principals.append(role)
+        self._label(role, "group", member, external_id=str(group_id))
+
+    def acl(self, owner):
+        return DocumentACL(
+            owner=owner,
+            allowed_users=unique_acl_principals(self._users),
+            allowed_groups=unique_acl_principals(self._groups),
+            allowed_principals=unique_acl_principals(self._principals),
+            allowed_principal_labels=unique_acl_principal_labels(self._labels),
+        )
+
+
 class SharePointOnPremConnector(BaseConnector):
     """NTLM REST integration for nominated SharePoint Server sites and libraries.
 
-    Does not enumerate a farm, synchronize permissions, or subscribe to changes.
-    Documents have owner-only OpenRAG ACLs, not inherited SharePoint ACLs.
+    Does not enumerate a farm or subscribe to changes. Each download reads the
+    file's effective SharePoint role assignments (see _item_acl); permission
+    changes reach the index on the next sync.
     """
 
     CONNECTOR_TYPE = "sharepoint_onprem"
@@ -206,6 +324,8 @@ class SharePointOnPremConnector(BaseConnector):
         self._lock = threading.Lock()
         self._idle_sessions: list[tuple[requests.Session, float]] = []
         self._library_cache: dict[str, tuple[float, dict[str, str]]] = {}
+        self._group_cache: dict[tuple[str, int], tuple[float, list[dict]]] = {}
+        self._identity_cache: tuple[float, DocumentACL] | None = None
         self._authenticated_until = 0.0
 
     @staticmethod
@@ -929,11 +1049,134 @@ class SharePointOnPremConnector(BaseConnector):
     async def is_definitively_missing(self, file_id: str) -> bool:
         return await asyncio.to_thread(self._is_definitively_missing, file_id)
 
+    def _collection(self, session, site, endpoint, params):
+        """Every entry of a paged collection; fails rather than truncating."""
+        entries = []
+        continuation = None
+        for _ in range(_MAX_ACL_PAGES):
+            page, continuation = self._page(session, site, endpoint, params, continuation)
+            entries.extend(page)
+            if not continuation:
+                return entries
+        raise ValueError("SharePoint collection exceeds page limit")
+
+    def _group_members(self, session, site, group_id):
+        """Users and directory groups in a SharePoint group (groups cannot nest).
+
+        Cached briefly: one group usually grants access to many files in a sync.
+        """
+        key = (site, group_id)
+        with self._lock:
+            cached = self._group_cache.get(key)
+        if cached is not None and time.monotonic() < cached[0]:
+            return cached[1]
+        members = self._collection(
+            session,
+            site,
+            f"sitegroups/getbyid({group_id})/users",
+            {"$select": "Id,LoginName,Title,Email,PrincipalType", "$top": str(_PAGE_SIZE)},
+        )
+        with self._lock:
+            self._group_cache[key] = (time.monotonic() + _LIBRARY_CACHE_SECONDS, members)
+        return members
+
+    def _can_view(self, session, site, item, user):
+        """Whether SharePoint lets ``user`` view the item, group memberships included.
+
+        Authorship widens draft visibility only within what the author may read.
+        """
+        login = _text(user, "LoginName")
+        if login is None:
+            raise ValueError("SharePoint principal has no login name")
+        result = self._json(
+            session,
+            self._url(site, item + "/GetUserEffectivePermissions(@user)"),
+            params={"@user": "'" + login.replace("'", "''") + "'"},
+        )
+        permissions = result.get("GetUserEffectivePermissions", result)
+        if not isinstance(permissions, dict):
+            raise ValueError("Invalid SharePoint REST response")
+        return bool(_int(permissions.get("Low")) & _VIEW_LIST_ITEMS)
+
+    def _item_acl(self, session, site, path, level, author):
+        """Readers of the file version this connector downloads.
+
+        RoleAssignments on an item that inherits returns its first unique
+        ancestor's assignments, so folder, library and site inheritance are
+        covered. Only assignments whose permission levels include the read right
+        count ("Limited Access" does not). A draft is visible only to whom the
+        library's draft visibility allows: editors, or approvers plus the item's
+        author. A checked-out file may be the account's own private copy, so it
+        gets no readers. Site collection administrators and web-application
+        policies are not role assignments and are not read.
+        """
+        level = None if level is None else _int(level)
+        if level == _CHECKED_OUT:
+            raise ValueError("file is checked out, so the downloaded copy may be private")
+        item = self._file_endpoint(path) + "/ListItemAllFields"
+        readers = _AclBuilder(self._approved_origin)
+        right = _VIEW_LIST_ITEMS
+        if level != _PUBLISHED:
+            library = self._json(
+                session,
+                self._url(site, item + "/ParentList"),
+                params={"$select": "DraftVersionVisibility"},
+            )
+            right = _DRAFT_RIGHT.get(_int(library.get("DraftVersionVisibility")))
+            if right is None:
+                raise ValueError("Unknown SharePoint draft visibility")
+            if right == _APPROVE_ITEMS and author and self._can_view(session, site, item, author):
+                readers.add(author)
+        assignments = self._collection(
+            session,
+            site,
+            item + "/RoleAssignments",
+            {"$expand": "Member,RoleDefinitionBindings", "$top": str(_PAGE_SIZE)},
+        )
+        for assignment in assignments:
+            if not _grants(assignment.get("RoleDefinitionBindings"), right):
+                continue
+            member = assignment.get("Member")
+            if not isinstance(member, dict):
+                raise ValueError("Invalid SharePoint REST response")
+            if member.get("PrincipalType") == _SHAREPOINT_GROUP:
+                readers.add_sharepoint_group(site, member)
+                for user in self._group_members(session, site, _principal_id(member)):
+                    readers.add(user)
+            else:
+                readers.add(member)
+        return readers
+
+    def _read_acl(self, session, site, path, metadata):
+        """The file's ACL, or an empty one when SharePoint's answer is definitive
+        but unusable (denied, missing, malformed, checked out).
+
+        An empty ACL leaves the file visible to the connection owner only, and
+        on re-sync it replaces grants an earlier sync recorded. Timeouts and
+        connection errors propagate instead, so a transient fault re-indexes
+        nothing.
+        """
+        author = metadata.get("Author")
+        author = author if isinstance(author, dict) else {}
+        owner = _text(author, "Email") or _text(author, "LoginName")
+        try:
+            return self._item_acl(session, site, path, metadata.get("Level"), author).acl(owner)
+        except PermissionError:
+            logger.error(
+                "Failed to read SharePoint permissions for a file. Error: access denied. "
+                "Reading permissions needs Full Control (Enumerate Permissions) on the "
+                "nominated sites; until then only the connection owner can search the file."
+            )
+        except (FileNotFoundError, ValueError) as error:
+            logger.error(
+                "Failed to read SharePoint permissions for a file. Error: %s. "
+                "Only the connection owner can search the file.",
+                error,
+            )
+        return DocumentACL(owner=owner)
+
     def _get_file_content(self, file_id):
         self._settings()
-        owner = self.config.get("user_id")
-        if not isinstance(owner, str) or not owner:
-            raise ValueError("OpenRAG connection owner is required for owner-only documents")
         with self._borrow_session() as session:
             identity = self._decode_id(file_id, session=session)
             if identity[0] != "f":
@@ -945,7 +1188,10 @@ class SharePointOnPremConnector(BaseConnector):
                     session,
                     self._url(site, endpoint),
                     params={
-                        "$select": "Name,ServerRelativeUrl,Length,TimeLastModified,TimeCreated,ETag"
+                        "$select": "Name,ServerRelativeUrl,Length,TimeLastModified,TimeCreated,"
+                        "ETag,Level,Author/LoginName,Author/Email,Author/Title,"
+                        "Author/PrincipalType",
+                        "$expand": "Author",
                     },
                 )
                 if not isinstance(metadata, dict) or metadata.get("ServerRelativeUrl") != path:
@@ -956,12 +1202,23 @@ class SharePointOnPremConnector(BaseConnector):
                 content = self._request(
                     session, self._url(site, endpoint + "/$value"), limit=_MAX_FILE_BYTES
                 )
+                # The ACL depends on the version's Level: refuse bytes that may
+                # belong to a version saved after the metadata was read.
+                current = self._json(
+                    session, self._url(site, endpoint), params={"$select": "ETag,Level"}
+                )
+                if (current.get("ETag"), current.get("Level")) != (
+                    metadata.get("ETag"),
+                    metadata.get("Level"),
+                ):
+                    raise RuntimeError("SharePoint file changed during download")
             except (FileNotFoundError, PermissionError):
                 # FileNotFoundError deletes indexed chunks. The scope above may
                 # come from a cached listing, so confirm it is still current: a
                 # vanished library or listing raises a non-deletion error instead.
                 self._decode_id(file_id, session=session, fresh=True)
                 raise
+            acl = self._read_acl(session, site, path, metadata)
         filename = _text(metadata, "Name") or path.rsplit("/", 1)[-1]
         modified = _date(metadata.get("TimeLastModified"))
         return ConnectorDocument(
@@ -970,7 +1227,7 @@ class SharePointOnPremConnector(BaseConnector):
             mimetype=mimetypes.guess_type(filename)[0] or "application/octet-stream",
             content=content,
             source_url=self._server + quote(path, safe="/"),
-            acl=DocumentACL(owner=owner, allowed_users=[owner]),
+            acl=acl,
             modified_time=modified,
             created_time=_date(metadata.get("TimeCreated"))
             if metadata.get("TimeCreated")
@@ -985,6 +1242,53 @@ class SharePointOnPremConnector(BaseConnector):
 
     async def get_file_content(self, file_id: str) -> ConnectorDocument:
         return await asyncio.to_thread(self._get_file_content, file_id)
+
+    def _current_identity(self):
+        """Principals of the connecting account, in the vocabulary _item_acl writes.
+
+        Lets a user who connects with their own SharePoint account match the
+        principals recorded at ingest: their user principal and the SharePoint
+        groups they belong to on each nominated site. Membership of directory
+        groups is not visible through SharePoint REST.
+        """
+        self._settings()
+        with self._lock:
+            cached = self._identity_cache
+        if cached is not None and time.monotonic() < cached[0]:
+            return cached[1]
+        identity = _AclBuilder(self._approved_origin)
+        with self._borrow_session() as session:
+            identity.add(
+                self._json(
+                    session,
+                    self._url(self._sites[0], "currentuser"),
+                    params={"$select": "Id,LoginName,Title,Email,PrincipalType"},
+                )
+            )
+            for site in self._sites:
+                groups = self._collection(
+                    session,
+                    site,
+                    "currentuser/groups",
+                    {"$select": "Id,LoginName,Title", "$top": str(_PAGE_SIZE)},
+                )
+                for group in groups:
+                    identity.add_sharepoint_group(site, group)
+        acl = identity.acl(None)
+        with self._lock:
+            self._identity_cache = (time.monotonic() + _LIBRARY_CACHE_SECONDS, acl)
+        return acl
+
+    async def get_current_user_principals(self) -> list[str]:
+        identity = await asyncio.to_thread(self._current_identity)
+        groups = set(identity.allowed_groups)
+        return [principal for principal in identity.allowed_principals if principal not in groups]
+
+    async def get_current_user_group_roles(self) -> list[str]:
+        return list((await asyncio.to_thread(self._current_identity)).allowed_groups)
+
+    async def get_current_user_principal_labels(self) -> list[dict]:
+        return list((await asyncio.to_thread(self._current_identity)).allowed_principal_labels)
 
     async def setup_subscription(self) -> str:
         return ""  # SharePoint Server REST has no connector-managed subscription.
