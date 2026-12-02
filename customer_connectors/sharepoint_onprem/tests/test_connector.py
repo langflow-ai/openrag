@@ -691,6 +691,14 @@ def missing_bindings(server):
     server.role_assignments.append({"Member": ALICE})
 
 
+def missing_level(server):
+    server.file_metadata = {"Level": None}
+
+
+def unknown_level(server):
+    server.file_metadata = {"Level": 3}
+
+
 def missing_login(server):
     server.role_assignments.append(
         {"Member": {"Id": 40, "PrincipalType": 1}, "RoleDefinitionBindings": READ}
@@ -723,6 +731,8 @@ def missing(endpoint):
         missing(MEMBERS_USERS),
         missing_bindings,
         missing_login,
+        missing_level,
+        unknown_level,
         unknown_draft_visibility,
         checked_out,
     ],
@@ -785,14 +795,12 @@ def test_role_assignments_and_group_members_follow_continuations(connector):
     assert any("sitegroups/getbyid(7)" in call for call in continued)
 
 
-def test_group_members_are_read_once_for_many_files(connector):
+def test_group_member_removed_between_syncs_loses_access(connector):
     adapter, server = connector
-    _, nested = navigate(adapter)
-    for node in run(adapter.list_children(nested["id"], None, 3))["nodes"]:
-        assert (
-            sharepoint_group_role(7) in run(adapter.get_file_content(node["id"])).acl.allowed_groups
-        )
-    assert sum(MEMBERS_USERS in unquote(call) for call in server.calls) == 1
+    file_id = first_file(adapter)
+    assert "bob@corp.example" in run(adapter.get_file_content(file_id)).acl.allowed_users
+    server.group_members[7] = [ENGINEERING]  # Bob leaves Alpha Members.
+    assert "bob@corp.example" not in run(adapter.get_file_content(file_id)).acl.allowed_users
 
 
 def test_connected_user_matches_the_principals_recorded_at_ingest(connector):
