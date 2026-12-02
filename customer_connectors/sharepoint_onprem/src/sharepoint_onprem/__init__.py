@@ -67,8 +67,8 @@ _PROVIDER = "spserver"
 _USER, _DISTRIBUTION_LIST, _SECURITY_GROUP, _SHAREPOINT_GROUP = 1, 2, 4, 8
 # SP.BasePermissions bits (low 32-bit half) that decide who can read a file version.
 _VIEW_LIST_ITEMS, _EDIT_LIST_ITEMS, _APPROVE_ITEMS = 0x1, 0x4, 0x10
-# SP.File.Level: Published, Draft (2) or Checkout.
-_PUBLISHED, _CHECKED_OUT = 1, 255
+# SP.File.Level: Published, Draft or Checkout; any other value is rejected.
+_PUBLISHED, _DRAFT, _CHECKED_OUT = 1, 2, 255
 # SP.List.DraftVersionVisibility (Reader, Author, Approver) -> right needed to see drafts.
 _DRAFT_RIGHT = {0: _VIEW_LIST_ITEMS, 1: _EDIT_LIST_ITEMS, 2: _APPROVE_ITEMS}
 
@@ -324,7 +324,6 @@ class SharePointOnPremConnector(BaseConnector):
         self._lock = threading.Lock()
         self._idle_sessions: list[tuple[requests.Session, float]] = []
         self._library_cache: dict[str, tuple[float, dict[str, str]]] = {}
-        self._group_cache: dict[tuple[str, int], tuple[float, list[dict]]] = {}
         self._identity_cache: tuple[float, DocumentACL] | None = None
         self._authenticated_until = 0.0
 
@@ -1063,22 +1062,15 @@ class SharePointOnPremConnector(BaseConnector):
     def _group_members(self, session, site, group_id):
         """Users and directory groups in a SharePoint group (groups cannot nest).
 
-        Cached briefly: one group usually grants access to many files in a sync.
+        Read for every file, never cached: a sync must not write back a member
+        removed since an earlier download.
         """
-        key = (site, group_id)
-        with self._lock:
-            cached = self._group_cache.get(key)
-        if cached is not None and time.monotonic() < cached[0]:
-            return cached[1]
-        members = self._collection(
+        return self._collection(
             session,
             site,
             f"sitegroups/getbyid({group_id})/users",
             {"$select": "Id,LoginName,Title,Email,PrincipalType", "$top": str(_PAGE_SIZE)},
         )
-        with self._lock:
-            self._group_cache[key] = (time.monotonic() + _LIBRARY_CACHE_SECONDS, members)
-        return members
 
     def _can_view(self, session, site, item, user):
         """Whether SharePoint lets ``user`` view the item, group memberships included.
@@ -1110,9 +1102,11 @@ class SharePointOnPremConnector(BaseConnector):
         gets no readers. Site collection administrators and web-application
         policies are not role assignments and are not read.
         """
-        level = None if level is None else _int(level)
+        level = _int(level)
         if level == _CHECKED_OUT:
             raise ValueError("file is checked out, so the downloaded copy may be private")
+        if level not in (_PUBLISHED, _DRAFT):
+            raise ValueError("Unknown SharePoint file level")
         item = self._file_endpoint(path) + "/ListItemAllFields"
         readers = _AclBuilder(self._approved_origin)
         right = _VIEW_LIST_ITEMS
