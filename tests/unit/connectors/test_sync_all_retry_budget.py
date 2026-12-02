@@ -85,6 +85,7 @@ def _service(listed):
     connector.CONNECTOR_TYPE = CONNECTOR
     connector.is_authenticated = True
     connector.cfg = None
+
     def list_files(page_token=None, max_files=None):
         return {"files": listed[:max_files], "next_page_token": None}
 
