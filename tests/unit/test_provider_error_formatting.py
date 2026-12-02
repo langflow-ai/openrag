@@ -122,6 +122,8 @@ def test_looks_like_provider_error_content_reads_the_sdk_python_dict():
 
 
 _BENIGN_ERROR_KEY_TEXTS = [
+    '{"error": {"code": "not_found_example"}}',
+    '{"error": "not found"}',
     "Example: {'error': 'not found'}",
     'Example: {"error": "not found"}',
     '```json\n{"error": "not found"}\n```',
@@ -138,6 +140,10 @@ _BENIGN_ERROR_KEY_TEXTS = [
     "Error code: 400 - {\"error': 'x'}",
 ]
 _SDK_ERROR_TEXTS = [
+    'Error code: 400 - {\'message\': \'unfinished\nError code: 500 - {"error":{"message":"Bad request"}}',
+    'Error code: 400-{"error": {"message": "x"}}',
+    '{"error": {"code": "context_length_exceeded"}}',
+    '{"errors": [{"code": "model_not_found", "message": "x"}]}',
     "Error code: 400 - {} Error code: 400 - {'error': 'x'}",
     "Error code: 400 - {'error': {'message': 'Bad request'}}",
     "Error building Component Agent: Error code: 400 - {'error': {'message': 'Bad request'}}",
@@ -752,4 +758,22 @@ def test_looks_like_provider_error_content_scales_linearly_with_repeated_prefixe
     text = "Error code: 400 - {} " * 4000
     start = time.perf_counter()
     assert not looks_like_provider_error_content(text)
+    assert time.perf_counter() - start < 0.5
+
+
+def test_looks_like_provider_error_content_separator_does_not_backtrack():
+    import time
+
+    text = "error code: 400" + " " * 20000
+    start = time.perf_counter()
+    assert not looks_like_provider_error_content(text)
+    assert time.perf_counter() - start < 0.2
+
+
+def test_looks_like_provider_error_content_unterminated_candidates_stay_linear():
+    import time
+
+    text = "Error code: 400 - {'a " * 6000
+    start = time.perf_counter()
+    looks_like_provider_error_content(text)
     assert time.perf_counter() - start < 0.5
