@@ -184,17 +184,20 @@ async def test_filtered_search_reads_the_vector_mapping_only_with_embeddings(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mode", "files"),
-    [("vector", ["exact.md", "similar.md"]), ("hybrid", ["exact.md"])],
+    [
+        ("vector", ["exact.md", "similar.md"]),
+        ("keyword", ["exact.md", "similar.md"]),
+        ("hybrid", ["exact.md"]),
+    ],
 )
-async def test_vector_mode_keeps_files_without_the_exact_text(monkeypatch, mode, files):
+async def test_diagnostic_modes_keep_files_without_the_exact_text(monkeypatch, mode, files):
     os_client, calls = _OpenSearch(), []
+    # A semantic neighbour for vector mode, a fuzzy match for keyword mode. The typo
+    # must not contain "chunk_overlap", or the filter counts it as exact.
+    similar_text = "chunk_ovelap" if mode == "keyword" else "overlap between chunks"
     os_client.hits = [
         {"_id": "1", "_score": 2.0, "_source": {"filename": "exact.md", "text": "chunk_overlap"}},
-        {
-            "_id": "2",
-            "_score": 1.0,
-            "_source": {"filename": "similar.md", "text": "overlap between chunks"},
-        },
+        {"_id": "2", "_score": 1.0, "_source": {"filename": "similar.md", "text": similar_text}},
     ]
     os_client.aggregations = {
         "data_sources": {"buckets": [{"key": "exact.md"}, {"key": "similar.md"}]}

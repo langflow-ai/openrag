@@ -1158,10 +1158,10 @@ class SearchService:
             )
 
         # If query text appears verbatim in one subset of files, prefer those files
-        # to avoid broad semantic spillover for unique lookups. Vector mode skips
-        # this: dropping a file it found would make that file look like a miss.
+        # to avoid broad semantic spillover for unique lookups. The diagnostic modes
+        # skip this: dropping a file they found would make that file look like a miss.
         aggregations = _normalize_file_facet_aggregations(results.get("aggregations", {}))
-        if search_mode != "vector":
+        if search_mode == "hybrid":
             chunks, aggregations = _apply_exact_match_file_filter(
                 query,
                 chunks,
