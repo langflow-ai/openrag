@@ -322,8 +322,57 @@ def is_generic_upstream_error(text: str | BaseException | None) -> bool:
 
 # OpenAI SDK prefix leading directly into the body object, e.g. `Error code: 400 - {`.
 _SDK_ERROR_PREFIX_RE = re.compile(r"\berror code:\s*[0-9]{3}\s*-?\s*\{")
-# Quoted error key (paired quotes) followed by a colon.
-_ERROR_OBJECT_KEY_RE = re.compile(r"([\"'])(?:error|errormessage|errorcode|errors)\1\s*:")
+_ERROR_OBJECT_KEYS = frozenset({"error", "errormessage", "errorcode", "errors"})
+
+
+def _sdk_object_has_error_key(lowered: str, start: int) -> tuple[bool, int]:
+    """Scan the object opening at ``start`` once; return (has error key, index after it).
+
+    Keys are whole quoted strings followed by ``:``, so ``'error':`` inside a quoted
+    value does not count. An unterminated object is scanned to the end of the text.
+    """
+    depth = 0
+    quote = ""
+    escaped = False
+    token_start = 0
+    n = len(lowered)
+    i = start
+    while i < n:
+        ch = lowered[i]
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+                if lowered[token_start:i] in _ERROR_OBJECT_KEYS:
+                    j = i + 1
+                    while j < n and lowered[j].isspace():
+                        j += 1
+                    if j < n and lowered[j] == ":":
+                        return True, n
+        elif ch in "\"'":
+            quote = ch
+            token_start = i + 1
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return False, i + 1
+        i += 1
+    return False, n
+
+
+def _has_sdk_error_body(lowered: str) -> bool:
+    """True when an `Error code: NNN - {...}` object contains a real error key."""
+    pos = 0
+    while (prefix := _SDK_ERROR_PREFIX_RE.search(lowered, pos)) is not None:
+        found, pos = _sdk_object_has_error_key(lowered, prefix.end() - 1)
+        if found:
+            return True
+    return False
 
 
 def looks_like_provider_error_content(text: str | None) -> bool:
@@ -342,10 +391,9 @@ def looks_like_provider_error_content(text: str | None) -> bool:
         return True
     # Ordinary assistant replies can contain error keys (examples, docs), so a
     # bare key is insufficient: require the SDK's `Error code: NNN - {` prefix
-    # and a quoted error key in the body that follows it.
-    for prefix in _SDK_ERROR_PREFIX_RE.finditer(lowered):
-        if _ERROR_OBJECT_KEY_RE.search(lowered, prefix.end()):
-            return True
+    # and a quoted error key inside that object.
+    if _has_sdk_error_body(lowered):
+        return True
     return False
 
 

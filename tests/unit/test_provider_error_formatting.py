@@ -133,9 +133,12 @@ _BENIGN_ERROR_KEY_TEXTS = [
     "Error code: 4000 - {'error': 'x'}",
     "Error code: 400; example: {'error': 'not found'}",
     "Example: {'error': 'not found'}; Error code: 400 - {'message': 'hello'}",
+    "SDK shape: Error code: 400 - {'message': 'hello'}.\nApplication example: {'error': 'not found'}",
+    "Error code: 400 - {'message': \"see 'error': for details\"}",
     "Error code: 400 - {\"error': 'x'}",
 ]
 _SDK_ERROR_TEXTS = [
+    "Error code: 400 - {} Error code: 400 - {'error': 'x'}",
     "Error code: 400 - {'error': {'message': 'Bad request'}}",
     "Error building Component Agent: Error code: 400 - {'error': {'message': 'Bad request'}}",
     'Error code: 400 - {"error": {"message": "Bad request"}}',
@@ -741,3 +744,12 @@ def test_is_provider_truncated_response_error(text):
 )
 def test_is_provider_truncated_response_error_rejects_other_failures(text):
     assert not is_provider_truncated_response_error(text)
+
+
+def test_looks_like_provider_error_content_scales_linearly_with_repeated_prefixes():
+    import time
+
+    text = "Error code: 400 - {} " * 4000
+    start = time.perf_counter()
+    assert not looks_like_provider_error_content(text)
+    assert time.perf_counter() - start < 0.5
