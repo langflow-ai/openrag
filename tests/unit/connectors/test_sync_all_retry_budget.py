@@ -85,7 +85,10 @@ def _service(listed):
     connector.CONNECTOR_TYPE = CONNECTOR
     connector.is_authenticated = True
     connector.cfg = None
-    connector.list_files = AsyncMock(return_value={"files": listed, "next_page_token": None})
+    def list_files(page_token=None, max_files=None):
+        return {"files": listed[:max_files], "next_page_token": None}
+
+    connector.list_files = AsyncMock(side_effect=list_files)
 
     service = ConnectorService.__new__(ConnectorService)
     service.session_manager = MagicMock()
@@ -163,7 +166,8 @@ async def test_another_users_failure_does_not_block(registry):
 
 
 @pytest.mark.asyncio
-async def test_skipped_documents_do_not_use_up_max_files(registry):
+@pytest.mark.parametrize("cap", [1, 2])
+async def test_skipped_documents_do_not_use_up_max_files(registry, cap):
     await _exhaust_budget(registry)
     service = _service(
         [
@@ -173,9 +177,9 @@ async def test_skipped_documents_do_not_use_up_max_files(registry):
         ]
     )
 
-    ids, _ = await _full_ingest(service, max_files=2)
+    ids, _ = await _full_ingest(service, max_files=cap)
 
-    assert ids == ["bucket::a.pdf", "bucket::b.pdf"]
+    assert ids == ["bucket::a.pdf", "bucket::b.pdf"][:cap]
 
 
 @pytest.mark.asyncio
