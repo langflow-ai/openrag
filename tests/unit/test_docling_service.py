@@ -500,6 +500,7 @@ async def test_build_docling_options_docling_default_vlm_sends_no_model(docling_
     assert options["do_picture_description"] is True
     assert "picture_description_local" not in options
     assert "picture_description_api" not in options
+    assert options["picture_description_preset"] == "default"
 
 
 @pytest.mark.asyncio
@@ -513,6 +514,7 @@ async def test_build_docling_options_docling_provider_never_sends_a_model(doclin
     assert options["do_picture_description"] is True
     assert "picture_description_local" not in options
     assert "picture_description_api" not in options
+    assert options["picture_description_preset"] == "default"
 
 
 @pytest.mark.asyncio
@@ -691,6 +693,8 @@ async def test_build_vlm_options_openai(docling_service):
     assert api["headers"]["Authorization"] == "Bearer sk-test"
     assert api["params"] == {"model": "gpt-4o", "max_completion_tokens": 5000}
     assert api["prompt"] == "Extract all text."
+    # A preset would take precedence over the custom model in docling-serve.
+    assert "picture_description_preset" not in options
 
 
 @pytest.mark.asyncio
