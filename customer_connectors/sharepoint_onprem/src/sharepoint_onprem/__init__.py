@@ -192,15 +192,17 @@ def _results(value):
     return value
 
 
-def _grants(bindings, right):
-    """True when any role definition bound to an assignment includes ``right``."""
+def _grants(bindings, rights):
+    """True when the role definitions bound to an assignment together hold every
+    bit of ``rights``. Custom roles need not include View Items with Edit or
+    Approve, so both bits are checked rather than either."""
+    held = 0
     for binding in _results(bindings):
         permissions = binding.get("BasePermissions")
         if not isinstance(permissions, dict):
             raise ValueError("Invalid SharePoint REST response")
-        if _int(permissions.get("Low")) & right:
-            return True
-    return False
+        held |= _int(permissions.get("Low"))
+    return held & rights == rights
 
 
 def _principal_id(member):
@@ -1131,7 +1133,7 @@ class SharePointOnPremConnector(BaseConnector):
             {"$expand": "Member,RoleDefinitionBindings", "$top": str(_PAGE_SIZE)},
         )
         for assignment in assignments:
-            if not _grants(assignment.get("RoleDefinitionBindings"), right):
+            if not _grants(assignment.get("RoleDefinitionBindings"), right | _VIEW_LIST_ITEMS):
                 continue
             member = assignment.get("Member")
             if not isinstance(member, dict):
