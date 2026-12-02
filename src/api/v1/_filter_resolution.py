@@ -21,6 +21,7 @@ _FILTER_DIMENSIONS = (
     "connector_types",
     "document_ids",
     "web_source_ids",
+    "labels",
 )
 _DATE_BOUNDS = ("created_after", "created_before")
 
