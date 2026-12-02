@@ -699,6 +699,31 @@ def test_draft_author_without_read_access_is_not_a_reader(connector):
     assert reader_names(run(adapter.get_file_content(first_file(adapter))).acl) == {"Alpha Owners"}
 
 
+@pytest.mark.parametrize(
+    ("visibility", "right"),
+    [(1, 0x4), (2, 0x10)],  # Edit Items, Approve Items without View Items
+)
+def test_draft_right_without_view_items_is_not_a_reader(connector, visibility, right):
+    adapter, server = connector
+    server.file_metadata = {"Level": 2}
+    server.draft_visibility = visibility
+    server.effective_low = {}
+    server.role_assignments = [
+        {"Member": BOB, "RoleDefinitionBindings": role("Custom", right)},
+        # Rights split across two bindings of one assignment still count.
+        {
+            "Member": ALICE,
+            "RoleDefinitionBindings": {
+                "results": [
+                    *role("Custom", right)["results"],
+                    *READ["results"],
+                ]
+            },
+        },
+    ]
+    assert reader_names(run(adapter.get_file_content(first_file(adapter))).acl) == {"Alice"}
+
+
 def missing_bindings(server):
     server.role_assignments.append({"Member": ALICE})
 
