@@ -99,11 +99,15 @@ function ChunksPageContent() {
       ? 0
       : chunks.reduce((acc, chunk) => acc + chunk.text.length, 0) / chunkCount;
 
-  const labels = new Map(
-    (fileData?.allowed_principal_labels ?? []).map((label) => [
-      label.principal,
-      label,
-    ]),
+  const labels = fileData?.allowed_principal_labels ?? [];
+  const byPrincipal = new Map(labels.map((label) => [label.principal, label]));
+  // allowed_users holds e-mails or connector logins; labels carry both.
+  const byIdentifier = new Map(
+    labels.flatMap((label) =>
+      [label.email, label.external_id]
+        .filter((id): id is string => Boolean(id))
+        .map((id) => [id.toLowerCase(), label] as const),
+    ),
   );
   const groupIds = new Set(fileData?.allowed_groups ?? []);
   // Groups are listed under "Allowed groups"; the rest are user principals.
@@ -111,13 +115,27 @@ function ChunksPageContent() {
     (principal) => !groupIds.has(principal),
   );
   const named = (principal: string): AclEntry => {
-    const label = labels.get(principal);
+    const label = byPrincipal.get(principal);
     return {
       key: principal,
       name: label?.display_name || label?.external_id || principal,
       detail: [label?.external_id, principal].filter(Boolean).join(" · "),
     };
   };
+  // One row per person: an e-mail stored as sent and lower-cased resolves to
+  // the same label, so rows are keyed by label (else by the raw value).
+  const allowedUsers = new Map<string, AclEntry>();
+  for (const user of fileData?.allowed_users ?? []) {
+    const label = byIdentifier.get(user.toLowerCase());
+    const key = label?.principal ?? user;
+    if (!allowedUsers.has(key)) {
+      allowedUsers.set(key, {
+        key,
+        name: label?.display_name || user,
+        detail: user,
+      });
+    }
+  }
 
   return (
     <div className="flex flex-col h-full">
@@ -248,11 +266,7 @@ function ChunksPageContent() {
               <AclSection
                 title="Allowed users"
                 tone="user"
-                entries={(fileData?.allowed_users ?? []).map((user) => ({
-                  key: user,
-                  name: user,
-                  detail: user,
-                }))}
+                entries={[...allowedUsers.values()]}
               />
               <AclSection
                 title="Allowed principals"
