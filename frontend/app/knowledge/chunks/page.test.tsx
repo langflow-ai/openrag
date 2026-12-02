@@ -229,4 +229,41 @@ describe("ChunksPage — access-control sections", () => {
     expect(screen.getByText("editors")).toBeTruthy();
     expect(screen.getByText("Allowed groups")).toBeTruthy();
   });
+
+  it("shows principal and group display names instead of canonical ids", async () => {
+    setMockLocation({
+      pathname: "/knowledge/chunks",
+      searchParams: { filename: "access-test.pdf" },
+    });
+    serveFile({
+      filename: "access-test.pdf",
+      allowed_groups: ["g:spserver:farm:members"],
+      allowed_principals: ["u:spserver:farm:alice", "g:spserver:farm:members"],
+      allowed_principal_labels: [
+        {
+          principal: "u:spserver:farm:alice",
+          kind: "user",
+          display_name: "Alice",
+          external_id: "i:0#.w|corp\\alice",
+        },
+        {
+          principal: "g:spserver:farm:members",
+          kind: "group",
+          display_name: "Alpha Members",
+          external_id: "7",
+        },
+      ],
+    });
+
+    renderWithProviders(<ProtectedChunksPage />, {
+      providers: ["tooltip", "auth", "knowledgeFilter"],
+      auth: authPresets.admin,
+    });
+
+    await screen.findByText("Alice", {}, { timeout: 5000 });
+    expect(screen.getByText("Allowed principals")).toBeTruthy();
+    expect(screen.getByText("Alpha Members")).toBeTruthy();
+    expect(screen.queryByText("g:spserver:farm:members")).toBeNull();
+    expect(screen.queryByText("u:spserver:farm:alice")).toBeNull();
+  });
 });
