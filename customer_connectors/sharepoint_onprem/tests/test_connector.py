@@ -664,13 +664,16 @@ def test_download_records_who_sharepoint_lets_read_the_file(connector):
     assert acl.owner == "Alice@Corp.example"
 
 
-def test_user_without_email_is_listed_by_login(connector):
+@pytest.mark.parametrize("login", ["i:0#.w|corp\\bob", "i:05.t|adfs|bob@corp.example"])
+def test_user_without_email_is_listed_by_full_login(connector, login):
+    # Stripped, the SAML account name would alias any OpenRAG user signing in as
+    # bob@corp.example; the full claims login cannot match an OpenRAG identity.
     adapter, server = connector
-    no_mail = {**BOB, "Email": ""}
+    no_mail = {**BOB, "LoginName": login, "Email": ""}
     server.role_assignments = [{"Member": no_mail, "RoleDefinitionBindings": READ}]
     acl = run(adapter.get_file_content(first_file(adapter))).acl
-    assert acl.allowed_users == ["i:0#.w|corp\\bob"]
-    assert acl.allowed_principals == [user_principal(BOB["LoginName"])]
+    assert acl.allowed_users == [login]
+    assert acl.allowed_principals == [user_principal(login)]
 
 
 @pytest.mark.parametrize(

@@ -248,8 +248,9 @@ class _AclBuilder:
             email = _text(member, "Email")
             # Like the SharePoint Online connector (e-mail, else a name). The DLS
             # matches allowed_users against the OpenRAG login e-mail or user name;
-            # the claims login cannot collide with either. Access for a user
-            # without e-mail comes from allowed_principals via their own connection.
+            # the full claims login cannot collide with either, whereas a bare
+            # account name could alias an unrelated OpenRAG identity. Users without
+            # e-mail are matched through allowed_principals via their own connection.
             self._users.extend((email, email.lower()) if email else (login,))
             self._principals.append(principal)
             self._label(principal, "user", member, external_id=login)
