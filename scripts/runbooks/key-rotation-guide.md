@@ -37,12 +37,15 @@ Pick the procedure by how the backend is deployed:
 - **OpenRAG Helm chart or Operator:** use the [offline full-restore runbook](../legacy/offline-key-rotation/full-restore-runbook.md). The chart doesn't render `OPENRAG_ENCRYPTION_KEY2`, and the Operator rejects any change to the encryption key, so online rotation isn't available there.
 - **Backend environment you control** (your own manifests or `.env`): follow [scripts/runbooks/openrag-two-key-rotation.md](openrag-two-key-rotation.md). The backend keeps serving throughout:
 
-1. **Phase 0.** Deploy the two-key release with the current key unchanged, and soak.
-2. **Phase 1.** Set `OPENRAG_ENCRYPTION_KEY` to the new key and `OPENRAG_ENCRYPTION_KEY2` to the current key. Restart once. The backend reads both keys and writes with the new one.
-3. **Phase 2.** The backend re-encrypts every stored secret in the background and logs `Key rotation complete`. Run `utils.key_rotation status --require-primary`. It must exit `0`.
-4. **Phase 3.** Remove `OPENRAG_ENCRYPTION_KEY2`, restart, and smoke test: no decrypt errors, a chat that uses a stored provider key, and a connector sync.
+1. **Prepare and upgrade (steps 1–2).** Back up, create the new key with `openssl rand -base64 32`, then deploy the two-key release with the current key unchanged, and soak.
+2. **Add the new key (step 3, restart).** Set `OPENRAG_ENCRYPTION_KEY` to the new key and `OPENRAG_ENCRYPTION_KEY2` to the current key, then restart. The backend reads both keys and writes with the new one.
+3. **Wait (step 4, automatic).** The backend re-encrypts every stored secret in the background and logs `Key rotation complete`. Run `utils.key_rotation status --require-primary`; it must exit `0`.
+4. **Remove the old key (step 5, restart).** Remove `OPENRAG_ENCRYPTION_KEY2`, restart, and smoke test: no decrypt errors, a chat that uses a stored provider key, and a connector sync.
+5. **Confirm (step 6).** The status check with only the old key exits `1`. Record both `kid`s.
 
-**Rollback (Phases 1 and 2):** swap the two keys and restart. The background job moves everything back to the old key.
+Every key change needs a restart; the backend reads the keys only at startup.
+
+**Rollback (steps 3–4):** swap the two keys and restart. The background job moves everything back to the old key.
 
 The offline runbook needs about 15 minutes of backend downtime and covers SQLite deployments only.
 
