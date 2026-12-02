@@ -1,10 +1,12 @@
 """Feature-flag gating for the date range v2 experience."""
 
 from config.settings import is_date_range_v2_flag_enabled
-from utils.run_mode_utils import RUN_MODE_OSS, get_run_mode
+from utils.run_mode_utils import RUN_MODE_OSS, RUN_MODE_SAAS, get_run_mode
 
-# Mirrors the frontend ``isDateRangeFilterEnabled`` run-mode gate (OSS only).
-_DATE_RANGE_V2_RUN_MODES = frozenset({RUN_MODE_OSS})
+# Run modes eligible once OPENRAG_DATE_RANGE_V2_ENABLED is on (OSS and SaaS;
+# on-prem is excluded). Mirrors the frontend ``isDateRangeFilterEnabled``
+# run-mode gate.
+_DATE_RANGE_V2_RUN_MODES = frozenset({RUN_MODE_OSS, RUN_MODE_SAAS})
 
 
 def is_date_range_v2_enabled() -> bool:
