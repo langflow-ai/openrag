@@ -320,7 +320,10 @@ def is_generic_upstream_error(text: str | BaseException | None) -> bool:
     return lowered in generics
 
 
-_ERROR_OBJECT_KEY_RE = re.compile(r"[\"'](?:error|errormessage|errorcode|errors)[\"']")
+# OpenAI SDK prefix leading directly into the body object, e.g. `Error code: 400 - {`.
+_SDK_ERROR_PREFIX_RE = re.compile(r"\berror code:\s*[0-9]{3}\s*-?\s*\{")
+# Quoted error key (paired quotes) followed by a colon.
+_ERROR_OBJECT_KEY_RE = re.compile(r"([\"'])(?:error|errormessage|errorcode|errors)\1\s*:")
 
 
 def looks_like_provider_error_content(text: str | None) -> bool:
@@ -337,10 +340,12 @@ def looks_like_provider_error_content(text: str | None) -> bool:
         _UNAUTHORIZED_PROVIDER_ERROR_CONTENT_RE.search(lowered)
     ):
         return True
-    # Raw provider payloads often embed an error object: as JSON, or as the
-    # Python dict the OpenAI SDK prints (`Error code: 400 - {'error': {...}}`).
-    if "{" in content and _ERROR_OBJECT_KEY_RE.search(lowered):
-        return True
+    # Ordinary assistant replies can contain error keys (examples, docs), so a
+    # bare key is insufficient: require the SDK's `Error code: NNN - {` prefix
+    # and a quoted error key in the body that follows it.
+    for prefix in _SDK_ERROR_PREFIX_RE.finditer(lowered):
+        if _ERROR_OBJECT_KEY_RE.search(lowered, prefix.end()):
+            return True
     return False
 
 

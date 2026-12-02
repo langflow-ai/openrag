@@ -121,6 +121,44 @@ def test_looks_like_provider_error_content_reads_the_sdk_python_dict():
     )
 
 
+_BENIGN_ERROR_KEY_TEXTS = [
+    "Example: {'error': 'not found'}",
+    'Example: {"error": "not found"}',
+    '```json\n{"error": "not found"}\n```',
+    "```python\nresp = {'error': 'not found'}\n```",
+    "Example: {'message': 'error'}",
+    "Error code: 400 - {'message': 'error'}",
+    "Error code: 400 - {'error'}",
+    "Error code: 40 - {'error': 'x'}",
+    "Error code: 4000 - {'error': 'x'}",
+    "Error code: 400; example: {'error': 'not found'}",
+    "Example: {'error': 'not found'}; Error code: 400 - {'message': 'hello'}",
+    "Error code: 400 - {\"error': 'x'}",
+]
+_SDK_ERROR_TEXTS = [
+    "Error code: 400 - {'error': {'message': 'Bad request'}}",
+    "Error building Component Agent: Error code: 400 - {'error': {'message': 'Bad request'}}",
+    'Error code: 400 - {"error": {"message": "Bad request"}}',
+    "ERROR CODE: 400 - {'error': 'x'}",
+    "error code: 429 {'error': 'x'}",
+    "Error code:\n 400 -\n {'error': 'x'}",
+    "Error code: 400 - {'message': 'x', 'error': 'y'}",
+    "Error code: 400 - {'errors': [{'message': 'x'}]}",
+    "Error code: 400 - {'errorMessage': 'x'}",
+    "Error code: 400 - {'errorCode': 'x'}",
+]
+
+
+@pytest.mark.parametrize("text", _BENIGN_ERROR_KEY_TEXTS)
+def test_looks_like_provider_error_content_ignores_bare_error_keys(text):
+    assert not looks_like_provider_error_content(text)
+
+
+@pytest.mark.parametrize("text", _SDK_ERROR_TEXTS)
+def test_looks_like_provider_error_content_requires_sdk_prefix_and_key(text):
+    assert looks_like_provider_error_content(text)
+
+
 def test_resolve_chat_stream_error_message_keeps_generic_without_probing():
     # Sync helper must not probe — that stays in the async path.
     assert (

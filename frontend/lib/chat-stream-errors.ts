@@ -113,6 +113,11 @@ function extractBalancedJsonObject(text: string): string | null {
   return null;
 }
 
+/** OpenAI SDK error prefix leading directly into the body object (matched on lowercased text). */
+const SDK_ERROR_PREFIX_GLOBAL = /\berror code:\s*[0-9]{3}\s*-?\s*\{/g;
+/** Quoted error key (paired quotes) followed by a colon. */
+const ERROR_OBJECT_KEY = /(["'])(?:error|errormessage|errorcode|errors)\1\s*:/;
+
 /**
  * True when assistant text looks like a provider/auth failure rather than a reply.
  * Marker list aligned with src/api/provider_validation.py (_PROVIDER_ERROR_CONTENT_MARKERS).
@@ -174,13 +179,14 @@ export function looksLikeProviderErrorContent(text: string): boolean {
   ) {
     return true;
   }
-  // Either quote: the OpenAI SDK prints an error body as a Python dict,
-  // `Error code: 400 - {'error': {...}}`, not as JSON.
-  if (
-    trimmed.includes("{") &&
-    /["'](?:error|errormessage|errorcode|errors)["']/.test(lowered)
-  ) {
-    return true;
+  // Ordinary assistant replies can contain error keys (examples, docs), so a
+  // bare key is insufficient: require the OpenAI SDK's `Error code: NNN - {`
+  // prefix and a quoted error key inside the body that follows it.
+  for (const prefix of lowered.matchAll(SDK_ERROR_PREFIX_GLOBAL)) {
+    const body = lowered.slice((prefix.index ?? 0) + prefix[0].length);
+    if (ERROR_OBJECT_KEY.test(body)) {
+      return true;
+    }
   }
   return false;
 }
