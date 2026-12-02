@@ -663,6 +663,7 @@ def test_download_records_who_sharepoint_lets_read_the_file(connector):
     assert reader_names(acl) == EVERY_READER
     assert acl.owner == "Alice@Corp.example"
 
+
 def test_user_without_email_is_listed_by_login(connector):
     adapter, server = connector
     no_mail = {**BOB, "Email": ""}
