@@ -5,7 +5,7 @@ Provides semantic search functionality.
 Uses API key authentication.
 """
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends
 from fastapi.responses import JSONResponse
@@ -33,6 +33,9 @@ class SearchV1Body(BaseModel):
     limit: int = 10
     score_threshold: float = 0
     filter_id: str | None = None
+    # Diagnostic: run only the vector or keyword half of hybrid search, to see
+    # which half finds or loses a document. Hybrid is what chat and the UI use.
+    search_mode: Literal["hybrid", "vector", "keyword"] = "hybrid"
 
 
 async def search_endpoint(
@@ -45,6 +48,12 @@ async def search_endpoint(
     query = body.query.strip()
     if not query:
         return JSONResponse({"error": "Query is required"}, status_code=400)
+    # A wildcard lists chunks without running either half of hybrid search.
+    if query == "*" and body.search_mode != "hybrid":
+        return JSONResponse(
+            {"error": "Wildcard queries are only supported in hybrid search mode"},
+            status_code=400,
+        )
 
     # API-key requests can arrive without a JWT. Set the auth context before
     # resolving filters so search_tool() can still identify the caller.
@@ -74,6 +83,7 @@ async def search_endpoint(
         limit=resolved_limit,
         score_threshold=resolved_score_threshold,
         filter_id=body.filter_id,
+        search_mode=body.search_mode,
     )
 
     try:
@@ -88,6 +98,7 @@ async def search_endpoint(
                 filters=resolved_filters or {},
                 limit=resolved_limit,
                 score_threshold=resolved_score_threshold,
+                search_mode=body.search_mode,
             )
 
         results = [
@@ -101,7 +112,11 @@ async def search_endpoint(
             for item in result.get("results", [])
         ]
 
-        return JSONResponse({"results": results})
+        payload: dict[str, Any] = {"results": results}
+        # Without the warning, a failed embedding looks like a search with no matches.
+        if result.get("warnings"):
+            payload["warnings"] = result["warnings"]
+        return JSONResponse(payload)
 
     except OpenSearchDiskSpaceError as e:
         logger.error("Search blocked by disk space constraint", error=str(e), user_id=user.user_id)
