@@ -320,7 +320,108 @@ def is_generic_upstream_error(text: str | BaseException | None) -> bool:
     return lowered in generics
 
 
-_ERROR_OBJECT_KEY_RE = re.compile(r"[\"'](?:error|errormessage|errorcode|errors)[\"']")
+# OpenAI SDK prefix leading directly into the body object, e.g. `Error code: 400 - {`.
+# `\s*(?:-\s*)?` (not `\s*-?\s*`) so two whitespace runs never compete for the same text.
+_SDK_ERROR_PREFIX_RE = re.compile(r"\berror code:\s*[0-9]{3}\s*(?:-\s*)?\{")
+_ERROR_OBJECT_KEYS = frozenset({"error", "errormessage", "errorcode", "errors"})
+# Longest object scanned for one SDK prefix, so an unterminated candidate cannot
+# swallow a genuine SDK error that follows it.
+_SDK_OBJECT_SCAN_WINDOW = 8192
+# Provider error codes that identify a raw `{"error": {"code": ...}}` envelope as a
+# failure. A bare `error` key is ordinary content, so only these count.
+_PROVIDER_ERROR_ENVELOPE_CODES = frozenset(
+    {
+        "context_length_exceeded",
+        "invalid_api_key",
+        "insufficient_quota",
+        "rate_limit_exceeded",
+        "model_not_found",
+        "authentication_error",
+    }
+)
+
+
+def _sdk_object_has_error_key(lowered: str, start: int) -> tuple[bool, int]:
+    """Scan the object opening at ``start`` once; return (has error key, resume index).
+
+    Keys are whole quoted strings followed by ``:``, so ``'error':`` inside a quoted
+    value does not count. An unterminated object resumes just after its opening brace
+    (within a bounded window) so a later SDK error is still found.
+    """
+    depth = 0
+    quote = ""
+    escaped = False
+    token_start = 0
+    n = len(lowered)
+    limit = min(n, start + _SDK_OBJECT_SCAN_WINDOW)
+    i = start
+    while i < limit:
+        ch = lowered[i]
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+                if lowered[token_start:i] in _ERROR_OBJECT_KEYS:
+                    j = i + 1
+                    while j < n and lowered[j].isspace():
+                        j += 1
+                    if j < n and lowered[j] == ":":
+                        return True, n
+        elif ch in "\"'":
+            quote = ch
+            token_start = i + 1
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return False, i + 1
+        i += 1
+    return False, start + 1
+
+
+def _has_sdk_error_body(lowered: str) -> bool:
+    """True when an `Error code: NNN - {...}` object contains a real error key."""
+    pos = 0
+    # Total work stays linear even when every candidate is unterminated.
+    budget = 4 * len(lowered) + _SDK_OBJECT_SCAN_WINDOW
+    while budget > 0 and (prefix := _SDK_ERROR_PREFIX_RE.search(lowered, pos)) is not None:
+        start = prefix.end() - 1
+        found, pos = _sdk_object_has_error_key(lowered, start)
+        if found:
+            return True
+        budget -= max(pos - start, 1) if pos > start + 1 else _SDK_OBJECT_SCAN_WINDOW
+    return False
+
+
+def _is_provider_error_envelope(content: str) -> bool:
+    """True when the whole reply is a JSON error envelope with a known provider code."""
+    if not content.startswith("{"):
+        return False
+    try:
+        data = json.loads(content)
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    entries: list[Any] = []
+    error = data.get("error")
+    if isinstance(error, dict):
+        entries.append(error)
+    errors = data.get("errors")
+    if isinstance(errors, list):
+        entries.extend(errors)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for field in ("code", "type"):
+            value = entry.get(field)
+            if isinstance(value, str) and value.lower() in _PROVIDER_ERROR_ENVELOPE_CODES:
+                return True
+    return False
 
 
 def looks_like_provider_error_content(text: str | None) -> bool:
@@ -337,9 +438,10 @@ def looks_like_provider_error_content(text: str | None) -> bool:
         _UNAUTHORIZED_PROVIDER_ERROR_CONTENT_RE.search(lowered)
     ):
         return True
-    # Raw provider payloads often embed an error object: as JSON, or as the
-    # Python dict the OpenAI SDK prints (`Error code: 400 - {'error': {...}}`).
-    if "{" in content and _ERROR_OBJECT_KEY_RE.search(lowered):
+    # Ordinary assistant replies can contain error keys (examples, docs), so a
+    # bare key is insufficient: require the SDK's `Error code: NNN - {` prefix
+    # and a quoted error key inside that object.
+    if _has_sdk_error_body(lowered) or _is_provider_error_envelope(content):
         return True
     return False
 

@@ -121,6 +121,53 @@ def test_looks_like_provider_error_content_reads_the_sdk_python_dict():
     )
 
 
+_BENIGN_ERROR_KEY_TEXTS = [
+    '{"error": {"code": "not_found_example"}}',
+    '{"error": "not found"}',
+    "Example: {'error': 'not found'}",
+    'Example: {"error": "not found"}',
+    '```json\n{"error": "not found"}\n```',
+    "```python\nresp = {'error': 'not found'}\n```",
+    "Example: {'message': 'error'}",
+    "Error code: 400 - {'message': 'error'}",
+    "Error code: 400 - {'error'}",
+    "Error code: 40 - {'error': 'x'}",
+    "Error code: 4000 - {'error': 'x'}",
+    "Error code: 400; example: {'error': 'not found'}",
+    "Example: {'error': 'not found'}; Error code: 400 - {'message': 'hello'}",
+    "SDK shape: Error code: 400 - {'message': 'hello'}.\nApplication example: {'error': 'not found'}",
+    "Error code: 400 - {'message': \"see 'error': for details\"}",
+    "Error code: 400 - {\"error': 'x'}",
+]
+_SDK_ERROR_TEXTS = [
+    'Error code: 400 - {\'message\': \'unfinished\nError code: 500 - {"error":{"message":"Bad request"}}',
+    'Error code: 400-{"error": {"message": "x"}}',
+    '{"error": {"code": "context_length_exceeded"}}',
+    '{"errors": [{"code": "model_not_found", "message": "x"}]}',
+    "Error code: 400 - {} Error code: 400 - {'error': 'x'}",
+    "Error code: 400 - {'error': {'message': 'Bad request'}}",
+    "Error building Component Agent: Error code: 400 - {'error': {'message': 'Bad request'}}",
+    'Error code: 400 - {"error": {"message": "Bad request"}}',
+    "ERROR CODE: 400 - {'error': 'x'}",
+    "error code: 429 {'error': 'x'}",
+    "Error code:\n 400 -\n {'error': 'x'}",
+    "Error code: 400 - {'message': 'x', 'error': 'y'}",
+    "Error code: 400 - {'errors': [{'message': 'x'}]}",
+    "Error code: 400 - {'errorMessage': 'x'}",
+    "Error code: 400 - {'errorCode': 'x'}",
+]
+
+
+@pytest.mark.parametrize("text", _BENIGN_ERROR_KEY_TEXTS)
+def test_looks_like_provider_error_content_ignores_bare_error_keys(text):
+    assert not looks_like_provider_error_content(text)
+
+
+@pytest.mark.parametrize("text", _SDK_ERROR_TEXTS)
+def test_looks_like_provider_error_content_requires_sdk_prefix_and_key(text):
+    assert looks_like_provider_error_content(text)
+
+
 def test_resolve_chat_stream_error_message_keeps_generic_without_probing():
     # Sync helper must not probe — that stays in the async path.
     assert (
@@ -703,3 +750,30 @@ def test_is_provider_truncated_response_error(text):
 )
 def test_is_provider_truncated_response_error_rejects_other_failures(text):
     assert not is_provider_truncated_response_error(text)
+
+
+def test_looks_like_provider_error_content_scales_linearly_with_repeated_prefixes():
+    import time
+
+    text = "Error code: 400 - {} " * 4000
+    start = time.perf_counter()
+    assert not looks_like_provider_error_content(text)
+    assert time.perf_counter() - start < 0.5
+
+
+def test_looks_like_provider_error_content_separator_does_not_backtrack():
+    import time
+
+    text = "error code: 400" + " " * 20000
+    start = time.perf_counter()
+    assert not looks_like_provider_error_content(text)
+    assert time.perf_counter() - start < 0.2
+
+
+def test_looks_like_provider_error_content_unterminated_candidates_stay_linear():
+    import time
+
+    text = "Error code: 400 - {'a " * 6000
+    start = time.perf_counter()
+    looks_like_provider_error_content(text)
+    assert time.perf_counter() - start < 0.5

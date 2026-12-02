@@ -154,6 +154,52 @@ describe("looksLikeProviderErrorContent", () => {
   });
 });
 
+const BENIGN_ERROR_KEY_TEXTS: string[] = [
+  '{"error": {"code": "not_found_example"}}',
+  '{"error": "not found"}',
+  "Example: {'error': 'not found'}",
+  'Example: {"error": "not found"}',
+  '```json\n{"error": "not found"}\n```',
+  "```python\nresp = {'error': 'not found'}\n```",
+  "Example: {'message': 'error'}",
+  "Error code: 400 - {'message': 'error'}",
+  "Error code: 400 - {'error'}",
+  "Error code: 40 - {'error': 'x'}",
+  "Error code: 4000 - {'error': 'x'}",
+  "Error code: 400; example: {'error': 'not found'}",
+  "Example: {'error': 'not found'}; Error code: 400 - {'message': 'hello'}",
+  "SDK shape: Error code: 400 - {'message': 'hello'}.\nApplication example: {'error': 'not found'}",
+  "Error code: 400 - {'message': \"see 'error': for details\"}",
+  "Error code: 400 - {\"error': 'x'}",
+];
+const SDK_ERROR_TEXTS: string[] = [
+  'Error code: 400 - {\'message\': \'unfinished\nError code: 500 - {"error":{"message":"Bad request"}}',
+  'Error code: 400-{"error": {"message": "x"}}',
+  '{"error": {"code": "context_length_exceeded"}}',
+  '{"errors": [{"code": "model_not_found", "message": "x"}]}',
+  "Error code: 400 - {} Error code: 400 - {'error': 'x'}",
+  "Error code: 400 - {'error': {'message': 'Bad request'}}",
+  "Error building Component Agent: Error code: 400 - {'error': {'message': 'Bad request'}}",
+  'Error code: 400 - {"error": {"message": "Bad request"}}',
+  "ERROR CODE: 400 - {'error': 'x'}",
+  "error code: 429 {'error': 'x'}",
+  "Error code:\n 400 -\n {'error': 'x'}",
+  "Error code: 400 - {'message': 'x', 'error': 'y'}",
+  "Error code: 400 - {'errors': [{'message': 'x'}]}",
+  "Error code: 400 - {'errorMessage': 'x'}",
+  "Error code: 400 - {'errorCode': 'x'}",
+];
+
+describe("looksLikeProviderErrorContent error-key rule", () => {
+  it.each(BENIGN_ERROR_KEY_TEXTS)("ignores bare error keys: %j", (text) => {
+    assert.equal(looksLikeProviderErrorContent(text), false);
+  });
+
+  it.each(SDK_ERROR_TEXTS)("flags SDK error bodies: %j", (text) => {
+    assert.equal(looksLikeProviderErrorContent(text), true);
+  });
+});
+
 describe("dedupeConsecutiveErrorMessages", () => {
   it("collapses repeated identical assistant errors", () => {
     const err = {
@@ -170,6 +216,17 @@ describe("dedupeConsecutiveErrorMessages", () => {
       ]),
       [{ role: "user", content: "hello" }, err],
     );
+  });
+
+  it("keeps identical unflagged benign replies containing an error key", () => {
+    const reply = {
+      role: "assistant",
+      content: "Example: {'error': 'not found'}",
+    };
+    assert.deepEqual(dedupeConsecutiveErrorMessages([reply, { ...reply }]), [
+      reply,
+      reply,
+    ]);
   });
 });
 

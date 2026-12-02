@@ -114,6 +114,136 @@ function extractBalancedJsonObject(text: string): string | null {
 }
 
 /**
+ * OpenAI SDK error prefix leading directly into the body object (matched on lowercased
+ * text). `\s*(?:-\s*)?` rather than `\s*-?\s*` so two whitespace runs never compete.
+ */
+const SDK_ERROR_PREFIX = /\berror code:\s*[0-9]{3}\s*(?:-\s*)?\{/g;
+const ERROR_OBJECT_KEYS = new Set([
+  "error",
+  "errormessage",
+  "errorcode",
+  "errors",
+]);
+/** Longest object scanned per SDK prefix, so an unterminated one cannot hide a later error. */
+const SDK_OBJECT_SCAN_WINDOW = 8192;
+/** Codes marking a raw `{"error": {"code": ...}}` envelope as a failure; a bare key is not enough. */
+const PROVIDER_ERROR_ENVELOPE_CODES = new Set([
+  "context_length_exceeded",
+  "invalid_api_key",
+  "insufficient_quota",
+  "rate_limit_exceeded",
+  "model_not_found",
+  "authentication_error",
+]);
+
+/**
+ * Scan the object opening at `start` once. A key is a whole quoted string followed
+ * by `:`, so `'error':` inside a quoted value does not count. Returns whether an
+ * error key was found and where to resume: after the object, or just after its
+ * opening brace when it is unterminated within the window.
+ */
+function scanSdkObjectForErrorKey(
+  lowered: string,
+  start: number,
+): { found: boolean; resume: number } {
+  let depth = 0;
+  let quote = "";
+  let escaped = false;
+  let tokenStart = 0;
+  const n = lowered.length;
+  const limit = Math.min(n, start + SDK_OBJECT_SCAN_WINDOW);
+  for (let i = start; i < limit; i++) {
+    const ch = lowered[i];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = "";
+        if (ERROR_OBJECT_KEYS.has(lowered.slice(tokenStart, i))) {
+          let j = i + 1;
+          while (j < n && /\s/.test(lowered[j])) {
+            j += 1;
+          }
+          if (lowered[j] === ":") {
+            return { found: true, resume: n };
+          }
+        }
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      tokenStart = i + 1;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return { found: false, resume: i + 1 };
+      }
+    }
+  }
+  return { found: false, resume: start + 1 };
+}
+
+function hasSdkErrorBody(lowered: string): boolean {
+  let pos = 0;
+  // Total work stays linear even when every candidate is unterminated.
+  let budget = 4 * lowered.length + SDK_OBJECT_SCAN_WINDOW;
+  while (pos < lowered.length && budget > 0) {
+    SDK_ERROR_PREFIX.lastIndex = pos;
+    const prefix = SDK_ERROR_PREFIX.exec(lowered);
+    if (!prefix) {
+      return false;
+    }
+    const start = prefix.index + prefix[0].length - 1;
+    const { found, resume } = scanSdkObjectForErrorKey(lowered, start);
+    if (found) {
+      return true;
+    }
+    budget -= resume > start + 1 ? resume - start : SDK_OBJECT_SCAN_WINDOW;
+    pos = resume;
+  }
+  return false;
+}
+
+/** True when the whole reply is a JSON error envelope carrying a known provider code. */
+function isProviderErrorEnvelope(content: string): boolean {
+  if (!content.startsWith("{")) {
+    return false;
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(content);
+  } catch {
+    return false;
+  }
+  if (!data || typeof data !== "object") {
+    return false;
+  }
+  const { error, errors } = data as { error?: unknown; errors?: unknown };
+  const entries: unknown[] = [];
+  if (error && typeof error === "object") {
+    entries.push(error);
+  }
+  if (Array.isArray(errors)) {
+    entries.push(...errors);
+  }
+  return entries.some((entry) => {
+    if (!entry || typeof entry !== "object") {
+      return false;
+    }
+    return ["code", "type"].some((field) => {
+      const value = (entry as Record<string, unknown>)[field];
+      return (
+        typeof value === "string" &&
+        PROVIDER_ERROR_ENVELOPE_CODES.has(value.toLowerCase())
+      );
+    });
+  });
+}
+
+/**
  * True when assistant text looks like a provider/auth failure rather than a reply.
  * Marker list aligned with src/api/provider_validation.py (_PROVIDER_ERROR_CONTENT_MARKERS).
  * Ambiguous phrases use tighter patterns so ordinary assistant prose is not flagged.
@@ -174,12 +304,10 @@ export function looksLikeProviderErrorContent(text: string): boolean {
   ) {
     return true;
   }
-  // Either quote: the OpenAI SDK prints an error body as a Python dict,
-  // `Error code: 400 - {'error': {...}}`, not as JSON.
-  if (
-    trimmed.includes("{") &&
-    /["'](?:error|errormessage|errorcode|errors)["']/.test(lowered)
-  ) {
+  // Ordinary assistant replies can contain error keys (examples, docs), so a
+  // bare key is insufficient: require the OpenAI SDK's `Error code: NNN - {`
+  // prefix and a quoted error key inside that object.
+  if (hasSdkErrorBody(lowered) || isProviderErrorEnvelope(trimmed)) {
     return true;
   }
   return false;
