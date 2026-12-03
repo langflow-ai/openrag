@@ -55,6 +55,74 @@ failure prints a hint for its HTTP status. When conversion succeeds it summarise
 `document.json_content`: page, text, table and picture counts, plus the first
 five text items.
 
+## CI compatibility check
+
+The `Docling API compatibility` job in `.github/workflows/test-ci.yml` catches
+upgrades where docling-serve converts a document successfully but Langflow
+cannot load the result (the 1.12.0 vs 1.10.0 schema incident). It runs
+`scripts/docling/run_compat_check.sh`, which:
+
+1. reads `docling-core` and `CURRENT_VERSION` from the OpenRAG Langflow image
+   (the PR's own image: GHCR for ordinary PRs, the image artifact for fork PRs);
+2. starts docling-serve with `scripts/docling_ctl.py`, so it uses the pins in
+   `src/tui/managers/docling_manager.py` (no second list of pins);
+3. runs `check_docling_api.sh` on `data/sample.pdf` (OCR and picture
+   descriptions off) with `--max-schema` set to the consumer's schema and
+   `--expect-text DOCLING-CHECK-001`, saving the full result;
+4. runs `validate_docling_result.py` in a short-lived container from the
+   Langflow image (entrypoint overridden, no Langflow server). It rejects
+   failure/error payloads and missing document data, then calls
+   `DoclingDocument.model_validate(result["document"]["json_content"])`.
+
+The full OpenRAG stack is not started. Passing means the pinned docling-serve
+output for this one PDF and these options is loadable by this Langflow image.
+It says nothing about OCR, preview, VLM or other formats.
+
+### Reproduce locally
+
+Prerequisites: `uv`, `docker`, `jq`, `curl`, network access (the first run
+downloads docling and models), and no docling-serve already running (the
+runner refuses to adopt one; stop yours with `make docling-stop`).
+
+```bash
+# use a locally built or pulled Langflow image
+docker build -f Dockerfile.langflow -t langflowai/openrag-langflow:local .
+LANGFLOW_IMAGE=langflowai/openrag-langflow:local scripts/docling/run_compat_check.sh
+# optional: DOCLING_PORT, DOCLING_START_TIMEOUT (600), DOCLING_CONVERT_TIMEOUT (300), output dir as $1
+
+# offline tests
+scripts/docling/check_docling_api.sh --self-test
+docker run --rm --entrypoint python -v "$PWD/scripts/docling:/check:ro" -w /check \
+  langflowai/openrag-langflow:local -B -m unittest test_validate_docling_result -v
+```
+
+Exit codes: `0` compatible; `1` any failure (consumer discovery, startup,
+request, conversion, timeout, expected text, validation). The runner stops the
+docling-serve it started, even on failure.
+
+Diagnostics are written to `docling-compat-out/` (CI artifact
+`docling-compat-diagnostics`): `consumer-version.txt`, `consumer-discovery.err`,
+`start.log`, `docling-serve.log`, `checker.log`, `result.json`,
+`validation.log`, `stop.log`.
+
+Common failures:
+
+| Symptom | Cause |
+|---|---|
+| `producer schema 1.12.0 ... consumer ... schema 1.10.0` | docling/docling-core pins in `docling_manager.py` emit a newer schema than the Langflow image's docling-core. Fix the pins or the image in a separate change |
+| `could not read docling-core from IMAGE` | wrong image name/tag or no docling-core in the image |
+| start timeout or `docling-serve failed to start` | package resolution or download failure; read `start.log` and `docling-serve.log` |
+| `expected text ... not found` | conversion succeeded but extraction is broken |
+| `a docling-serve is already running` | stop it first; the check never reuses someone else's instance |
+
+### Automated upgrade PRs
+
+`upstream-version-prs.yml` edits `docling_manager.py`, `Dockerfile.langflow`,
+etc., all of which trigger this job. Pull requests created with the default
+`GITHUB_TOKEN` do not trigger workflows, so this check only runs on those PRs
+when the `UPSTREAM_UPDATE_TOKEN` secret (a PAT or app token) is configured.
+Otherwise push an empty commit or close and reopen the PR to start CI.
+
 ## Schema check
 
 Step 6 checks the result against the schema the OpenRAG backend expects (shape, below).
