@@ -52,6 +52,34 @@ describe("ModelSelector custom entries", () => {
       "anthropic",
     );
   });
+
+  it("offers no typed model when every group disallows custom names", async () => {
+    const user = userEvent.setup();
+
+    renderWithProviders(
+      <ModelSelector
+        groupedOptions={[
+          {
+            group: "Docling",
+            provider: "docling",
+            allowCustom: false,
+            options: [
+              { value: "__docling_default__", label: "Docling default" },
+            ],
+          },
+        ]}
+        custom
+        value="gpt-4o"
+        selectedProvider="openai"
+        onValueChange={vi.fn()}
+        defaultOpen
+      />,
+    );
+
+    await user.type(screen.getByTestId("model-search-input"), "my-model");
+
+    expect(screen.queryAllByRole("option")).toHaveLength(0);
+  });
 });
 
 describe("ModelSelector flat previews", () => {
