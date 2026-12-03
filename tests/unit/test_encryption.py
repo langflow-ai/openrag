@@ -227,3 +227,115 @@ async def test_malformed_record_is_quarantined_and_preserved(tmp_path):
     assert malformed in saved
     assert {c["connection_id"] for c in saved} >= {"bad-1", "good-1"}
     assert len(saved) == 3
+
+
+OLD_KEY = base64.b64encode(b"o" * 32).decode("ascii")
+NEW_KEY = base64.b64encode(b"n" * 32).decode("ascii")
+
+
+def _use_keys(monkeypatch, primary, secondary=None):
+    import utils.encryption
+
+    monkeypatch.setattr(utils.encryption, "_cached_master_secret", None)
+    monkeypatch.setattr(utils.encryption, "_cached_secondary_secret", None)
+    if primary is None:
+        monkeypatch.delenv("OPENRAG_ENCRYPTION_KEY", raising=False)
+    else:
+        monkeypatch.setenv("OPENRAG_ENCRYPTION_KEY", primary)
+    if secondary is None:
+        monkeypatch.delenv("OPENRAG_ENCRYPTION_KEY2", raising=False)
+    else:
+        monkeypatch.setenv("OPENRAG_ENCRYPTION_KEY2", secondary)
+
+
+def test_value_written_under_old_key_decrypts_with_key2(monkeypatch):
+    from utils.encryption import KeySlot, decrypt_secret_with_slot, key_id
+
+    _use_keys(monkeypatch, OLD_KEY)
+    old_payload = encrypt_secret("s3cret", "t")
+    assert old_payload["kid"] == key_id(OLD_KEY)
+
+    _use_keys(monkeypatch, NEW_KEY, OLD_KEY)
+    assert decrypt_secret_with_slot(old_payload, "t") == ("s3cret", KeySlot.SECONDARY)
+
+    new_payload = encrypt_secret("s3cret", "t")
+    assert new_payload["kid"] == key_id(NEW_KEY)
+    _use_keys(monkeypatch, NEW_KEY)
+    assert decrypt_secret_with_slot(new_payload, "t") == ("s3cret", KeySlot.PRIMARY)
+
+
+def test_untagged_and_raw_key_envelopes_decrypt_with_either_key(monkeypatch):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    from utils.encryption import KeySlot, decrypt_secret_with_slot, needs_reencryption
+
+    _use_keys(monkeypatch, OLD_KEY)
+    untagged = {k: v for k, v in encrypt_secret("pbkdf2", "t").items() if k != "kid"}
+    nonce = b"\x01" * 12
+    raw_key = {
+        "algorithm": "AES-256-GCM",
+        "tenant_id": "t",
+        "nonce": base64.b64encode(nonce).decode(),
+        "ciphertext": base64.b64encode(
+            AESGCM(base64.b64decode(OLD_KEY)).encrypt(nonce, b"raw", b"tenant_id:t")
+        ).decode(),
+    }
+
+    for primary, secondary, slot in (
+        (OLD_KEY, None, KeySlot.PRIMARY),
+        (NEW_KEY, OLD_KEY, KeySlot.SECONDARY),
+    ):
+        _use_keys(monkeypatch, primary, secondary)
+        assert decrypt_secret_with_slot(untagged, "t") == ("pbkdf2", slot)
+        assert decrypt_secret_with_slot(raw_key, "t") == ("raw", slot)
+        assert needs_reencryption(raw_key, slot)
+        assert needs_reencryption(untagged, slot) is (slot is KeySlot.SECONDARY)
+
+
+def test_stale_kid_falls_back_to_the_other_key(monkeypatch):
+    from utils.encryption import KeySlot, decrypt_secret_with_slot, key_id
+
+    _use_keys(monkeypatch, NEW_KEY)
+    # An offline rewrite that kept the previous key's kid must still decrypt.
+    payload = {**encrypt_secret("v", "t"), "kid": key_id(OLD_KEY)}
+    _use_keys(monkeypatch, NEW_KEY, OLD_KEY)
+    assert decrypt_secret_with_slot(payload, "t") == ("v", KeySlot.PRIMARY)
+
+
+def test_value_under_an_unknown_key_is_rejected(monkeypatch):
+    _use_keys(monkeypatch, base64.b64encode(b"x" * 32).decode())
+    payload = encrypt_secret("v", "t")
+    _use_keys(monkeypatch, NEW_KEY, OLD_KEY)
+    with pytest.raises(ValueError, match="Failed to decrypt"):
+        decrypt_secret(payload, "t")
+
+
+@pytest.mark.asyncio
+async def test_token_file_on_key2_is_flagged_for_upgrade(tmp_path, monkeypatch):
+    from utils.encryption import read_encrypted_file, write_encrypted_file
+
+    monkeypatch.delenv("OPENRAG_TENANT_ID", raising=False)
+    path = tmp_path / "google_drive_token.json"
+    _use_keys(monkeypatch, OLD_KEY)
+    await write_encrypted_file(str(path), '{"token": "t"}')
+
+    _use_keys(monkeypatch, NEW_KEY, OLD_KEY)
+    assert await read_encrypted_file(str(path)) == ('{"token": "t"}', True)
+    await write_encrypted_file(str(path), '{"token": "t"}')
+    assert await read_encrypted_file(str(path)) == ('{"token": "t"}', False)
+
+
+def test_key2_without_key_refuses_to_start(monkeypatch):
+    from utils.encryption import enforce_startup_prerequisites
+
+    _use_keys(monkeypatch, None, OLD_KEY)
+    with pytest.raises(SystemExit):
+        enforce_startup_prerequisites()
+
+
+def test_key2_equal_to_key_is_ignored(monkeypatch):
+    from utils.encryption import enforce_startup_prerequisites, get_secondary_secret
+
+    _use_keys(monkeypatch, NEW_KEY, NEW_KEY)
+    enforce_startup_prerequisites()
+    assert get_secondary_secret() is None
