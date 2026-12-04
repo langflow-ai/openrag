@@ -81,8 +81,8 @@ It says nothing about OCR, preview, VLM or other formats.
 ### Reproduce locally
 
 Prerequisites: `uv`, `docker`, `jq`, `curl`, network access (the first run
-downloads docling and models), and no docling-serve already running (the
-runner refuses to adopt one; stop yours with `make docling-stop`).
+downloads docling and models), and an available `DOCLING_PORT` (default 5001).
+An existing Docling service can keep running on a different port.
 
 ```bash
 # use a locally built or pulled Langflow image
@@ -91,14 +91,25 @@ LANGFLOW_IMAGE=langflowai/openrag-langflow:local scripts/docling/run_compat_chec
 # optional: DOCLING_PORT, DOCLING_START_TIMEOUT (600), DOCLING_CONVERT_TIMEOUT (300), output dir as $1
 
 # offline tests
+uv run python -m unittest discover -s scripts/docling -p test_process_ownership.py -v
 scripts/docling/check_docling_api.sh --self-test
 docker run --rm --entrypoint python -v "$PWD/scripts/docling:/check:ro" -w /check \
   langflowai/openrag-langflow:local -B -m unittest test_validate_docling_result -v
 ```
 
 Exit codes: `0` compatible; `1` any failure (consumer discovery, startup,
-request, conversion, timeout, expected text, validation). The runner stops the
-docling-serve it started, even on failure.
+request, conversion, timeout, expected text, validation). SIGINT and SIGTERM
+exit with 130 and 143, respectively, and use the same cleanup path.
+
+Each invocation creates a fresh `.docling-state.*` directory inside its output
+directory and passes it to `docling_ctl.py --state-dir` for both start and stop.
+This private directory contains its own PID identity and service log; the
+user's `~/.openrag/tui/.docling.pid` and log are never adopted or overwritten.
+Cleanup checks both PID and process creation time before signaling, so a reused
+PID cannot authorize stopping a replacement process. Ownership is recorded
+before waiting for startup, allowing failed or interrupted starts to be cleaned
+up too. Repeated cleanup is harmless. Concurrent invocations need distinct
+available ports; each stops only its own process. SIGKILL cannot run cleanup.
 
 Diagnostics are written to `docling-compat-out/` (CI artifact
 `docling-compat-diagnostics`): `consumer-version.txt`, `consumer-discovery.err`,
@@ -113,7 +124,8 @@ Common failures:
 | `could not read docling-core from IMAGE` | wrong image name/tag or no docling-core in the image |
 | start timeout or `docling-serve failed to start` | package resolution or download failure; read `start.log` and `docling-serve.log` |
 | `expected text ... not found` | conversion succeeded but extraction is broken |
-| `a docling-serve is already running` | stop it first; the check never reuses someone else's instance |
+| port already in use | choose an available `DOCLING_PORT`; the check never reuses someone else's instance |
+| `Cannot verify owned Docling process` | process identity is missing, malformed or changed; cleanup refuses to signal an unverified process |
 
 ### Automated upgrade PRs
 

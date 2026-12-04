@@ -368,6 +368,9 @@ jobs:
       - name: Python version
         run: uv python install 3.13
 
+      - name: Process ownership regression tests (no Docling or Docker service)
+        run: uv run python -m unittest discover -s scripts/docling -p test_process_ownership.py -v
+
       - name: Download Langflow image artifact (Fork fallback)
         if: env.IS_FORK == 'true'
         uses: actions/download-artifact@v7
@@ -417,10 +420,6 @@ jobs:
           path: docling-compat-out/
           if-no-files-found: ignore
           retention-days: 7
-
-      - name: Stop docling-serve started by this job
-        if: always()
-        run: uv run python scripts/docling_ctl.py stop || true
 
   e2e-run:
     needs: [changes, build-images]

@@ -16,35 +16,33 @@ PORT="${DOCLING_PORT:-5001}"
 START_TIMEOUT="${DOCLING_START_TIMEOUT:-600}"   # first run downloads packages
 CONVERT_TIMEOUT="${DOCLING_CONVERT_TIMEOUT:-300}"
 MARKER="DOCLING-CHECK-001"                      # text inside the bundled sample.pdf
-DOCLING_LOG="$HOME/.openrag/tui/docling-serve.log"
 
 mkdir -p "$OUT_DIR"; chmod a+rx "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
-STARTED=0
+# Only this run knows this fresh directory. Never share the user's PID file.
+STATE_DIR="$(mktemp -d "$OUT_DIR/.docling-state.XXXXXX")" || exit 1
+DOCLING_LOG="$STATE_DIR/docling-serve.log"
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
 cleanup() {
   local rc=$?
+  trap - EXIT INT TERM
   [ -f "$DOCLING_LOG" ] && cp "$DOCLING_LOG" "$OUT_DIR/docling-serve.log" 2>/dev/null
-  if [ "$STARTED" = 1 ]; then
-    (cd "$ROOT" && uv run python scripts/docling_ctl.py stop) >>"$OUT_DIR/stop.log" 2>&1 || true
-  fi
+  (cd "$ROOT" && uv run python scripts/docling_ctl.py stop --state-dir "$STATE_DIR") >>"$OUT_DIR/stop.log" 2>&1 || true
   echo "diagnostics: $OUT_DIR (exit $rc)"
   exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 command -v uv >/dev/null || fail "uv is required"
 command -v docker >/dev/null || fail "docker is required"
 command -v jq >/dev/null || fail "jq is required"
 
-# Never adopt or stop a docling-serve this script did not start. docling_ctl
-# tracks one instance per user via ~/.openrag/tui/.docling.pid, so check both
-# the PID-file state and the port before starting anything.
-if (cd "$ROOT" && uv run python scripts/docling_ctl.py status) >/dev/null 2>&1; then
-  fail "a docling-serve is already running (PID file ~/.openrag/tui/.docling.pid); stop it with 'make docling-stop' first"
-fi
+# This is a diagnostic check, not an ownership check. If another caller wins
+# the port afterwards, our private launcher state still cannot adopt it.
 if curl -fsS -m 3 "http://localhost:$PORT/health" >/dev/null 2>&1; then
   fail "something already answers on port $PORT; stop it or set DOCLING_PORT"
 fi
@@ -61,8 +59,7 @@ echo "Langflow image docling-core $CORE_VERSION, DoclingDocument schema $SCHEMA_
 
 # 2. Start docling-serve with the launcher pins (src/tui/managers/docling_manager.py).
 echo "== starting docling-serve"
-STARTED=1   # from here on a (possibly half-started) instance is ours to stop
-(cd "$ROOT" && uv run python scripts/docling_ctl.py start --port "$PORT" --timeout "$START_TIMEOUT") 2>&1 | tee "$OUT_DIR/start.log"
+(cd "$ROOT" && uv run python scripts/docling_ctl.py start --state-dir "$STATE_DIR" --port "$PORT" --timeout "$START_TIMEOUT") 2>&1 | tee "$OUT_DIR/start.log"
 [ "${PIPESTATUS[0]}" = 0 ] || fail "docling-serve failed to start (see $OUT_DIR/start.log)"
 
 # 3. Existing checker against the real service; pipefail-safe through tee.

@@ -1,6 +1,7 @@
 """Docling serve manager for local document processing service."""
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -8,7 +9,10 @@ import tempfile
 import threading
 import time
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
+
+import psutil
 
 from utils.logging_config import get_logger
 
@@ -21,14 +25,17 @@ class DoclingManager:
     _instance = None
     _initialized = False
 
-    def __new__(cls) -> Any:
+    def __new__(cls, state_dir: Path | None = None) -> Any:
+        # Compatibility checks get a separate manager and process namespace.
+        if state_dir is not None:
+            return super().__new__(cls)
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         return cls._instance
 
-    def __init__(self) -> None:
+    def __init__(self, state_dir: Path | None = None) -> None:
         # Only initialize once
-        if self._initialized:
+        if state_dir is None and self._initialized:
             return
 
         self._process: subprocess.Popen | None = None
@@ -44,7 +51,9 @@ class DoclingManager:
         # PID file and log file to track docling-serve across sessions (centralized in ~/.openrag/tui/)
         from utils.paths import get_tui_dir
 
-        self._tui_dir = get_tui_dir()
+        self._isolated_state = state_dir is not None
+        self._tui_dir = Path(state_dir) if state_dir is not None else get_tui_dir()
+        self._tui_dir.mkdir(parents=True, exist_ok=True)
         self._pid_file = self._tui_dir / ".docling.pid"
         self._log_file_path = self._tui_dir / "docling-serve.log"
 
@@ -67,6 +76,32 @@ class DoclingManager:
 
     def _save_pid(self, pid: int) -> None:
         """Save the process PID to a file for persistence across sessions."""
+        if self._isolated_state:
+            # Record identity before the first startup await, including when
+            # startup later fails. psutil's signal methods also check PID reuse.
+            temporary_path = None
+            try:
+                process = psutil.Process(pid)
+                identity = {"pid": pid, "create_time": process.create_time()}
+                with tempfile.NamedTemporaryFile(mode="w", dir=self._tui_dir, delete=False) as f:
+                    temporary_path = Path(f.name)
+                    json.dump(identity, f)
+                temporary_path.replace(self._pid_file)
+            except Exception:
+                # A child without a persisted identity cannot be recovered by
+                # cleanup. Reap our direct child before start() drops its handle.
+                if self._process is not None:
+                    self._process.terminate()
+                    try:
+                        self._process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        self._process.kill()
+                        self._process.wait()
+                raise
+            finally:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
+            return
         try:
             self._pid_file.write_text(str(pid))
             self._add_log_entry(f"Saved PID {pid} to {self._pid_file}")
@@ -76,6 +111,9 @@ class DoclingManager:
     def _load_pid(self) -> int | None:
         """Load the process PID from file."""
         try:
+            if self._isolated_state:
+                process, _ = self._load_owned_process()
+                return process.pid
             if self._pid_file.exists():
                 pid_str = self._pid_file.read_text().strip()
                 if pid_str.isdigit():
@@ -83,6 +121,47 @@ class DoclingManager:
         except Exception as e:
             self._add_log_entry(f"Failed to load PID file: {e}")
         return None
+
+    def _load_owned_process(self) -> tuple[psutil.Process, str]:
+        """Resolve only the process recorded in this run's private state."""
+        record = self._pid_file.read_text()
+        identity = json.loads(record)
+        process = psutil.Process(identity["pid"])
+        if process.create_time() != identity["create_time"]:
+            raise ValueError("Docling process identity changed; refusing to stop it")
+        return process, record
+
+    async def _stop_owned_process(self) -> tuple[bool, str]:
+        try:
+            process, record = self._load_owned_process()
+        except (FileNotFoundError, psutil.NoSuchProcess):
+            return True, "Owned Docling process is not running"
+        except (OSError, ValueError, KeyError, TypeError, psutil.Error) as exc:
+            return False, f"Cannot verify owned Docling process: {exc}"
+
+        try:
+            process.terminate()
+            try:
+                await asyncio.to_thread(process.wait, timeout=10)
+            except psutil.TimeoutExpired:
+                process.kill()
+                await asyncio.to_thread(process.wait, timeout=10)
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.Error as exc:
+            return False, f"Error stopping owned Docling process: {exc}"
+
+        # Do not delete replacement state if it changed during shutdown.
+        try:
+            if self._pid_file.read_text() == record:
+                self._pid_file.unlink()
+        except FileNotFoundError:
+            pass
+        self._running = False
+        self._starting = False
+        self._process = None
+        self._external_process = False
+        return True, "Owned Docling process stopped"
 
     def _clear_pid_file(self) -> None:
         """Remove the PID file."""
@@ -334,8 +413,6 @@ class DoclingManager:
             # pipes and cause the uvicorn worker to crash and lose in-memory
             # async task state (leading to 404 on /v1/result/{id}).
             self._log_file_path.parent.mkdir(parents=True, exist_ok=True)
-            log_file = open(self._log_file_path, "w")
-
             env = os.environ.copy()
 
             # Disable PyTorch model compilation to prevent Dynamo/AttributeError issues on CPU/Mac
@@ -350,15 +427,16 @@ class DoclingManager:
             if "DOCLING_SERVE_ALLOW_CUSTOM_VLM_CONFIG" not in env:
                 env["DOCLING_SERVE_ALLOW_CUSTOM_VLM_CONFIG"] = "true"
 
-            self._process = subprocess.Popen(
-                cmd,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,  # Merge stderr into stdout log file
-                start_new_session=True,  # Detach from parent process group
-                env=env,
-            )
-            # Close parent's copy of the fd; the child has its own
-            log_file.close()
+            # Close our descriptor even if spawning raises; the child keeps
+            # its own descriptor after a successful launch.
+            with open(self._log_file_path, "w") as log_file:
+                self._process = subprocess.Popen(
+                    cmd,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,  # Merge stderr into stdout log file
+                    start_new_session=True,  # Detach from parent process group
+                    env=env,
+                )
 
             self._running = True
             self._add_log_entry("External process started")
@@ -491,6 +569,8 @@ class DoclingManager:
 
     async def stop(self) -> tuple[bool, str]:
         """Stop docling serve."""
+        if self._isolated_state:
+            return await self._stop_owned_process()
         if not self.is_running():
             return False, "Docling serve is not running"
 
