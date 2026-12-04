@@ -29,6 +29,10 @@ export interface PrincipalLabel {
   display_name?: string;
   email?: string;
   external_id?: string;
+  /** Granted on the item itself (connectors that record how access was granted). */
+  direct?: boolean;
+  /** Group principals this access came through. */
+  via?: string[];
 }
 
 export interface ChunkResult {

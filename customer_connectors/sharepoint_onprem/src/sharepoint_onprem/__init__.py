@@ -227,7 +227,7 @@ class _AclBuilder:
         self._principals = []
         self._labels = []
 
-    def _label(self, principal, kind, member, *, external_id):
+    def _label(self, principal, kind, member, *, external_id, via=None):
         self._labels.append(
             acl_principal_label(
                 principal,
@@ -236,11 +236,14 @@ class _AclBuilder:
                 display_name=_text(member, "Title") or external_id,
                 email=_text(member, "Email"),
                 external_id=external_id,
+                direct=via is None,
+                via=[via] if via else None,
             )
         )
 
-    def add(self, member):
-        """A user or directory group, granted directly or through a SharePoint group."""
+    def add(self, member, via=None):
+        """A user or directory group, granted directly or, with ``via``, as a
+        member of that SharePoint group (labels only; access is the same)."""
         kind = member.get("PrincipalType")
         login = _text(member, "LoginName")
         if login is None:
@@ -255,14 +258,14 @@ class _AclBuilder:
             # e-mail are matched through allowed_principals via their own connection.
             self._users.extend((email, email.lower()) if email else (login,))
             self._principals.append(principal)
-            self._label(principal, "user", member, external_id=login)
+            self._label(principal, "user", member, external_id=login, via=via)
         elif kind in (_SECURITY_GROUP, _DISTRIBUTION_LIST):
             # AD groups and claims such as "All Authenticated Users" are recorded,
             # but SharePoint REST cannot list their members.
             role = canonical_group_role(_PROVIDER, self._origin, login.lower())
             self._groups.append(role)
             self._principals.append(role)
-            self._label(role, "group", member, external_id=login)
+            self._label(role, "group", member, external_id=login, via=via)
 
     def add_sharepoint_group(self, site, member):
         group_id = _principal_id(member)
@@ -270,6 +273,7 @@ class _AclBuilder:
         self._groups.append(role)
         self._principals.append(role)
         self._label(role, "group", member, external_id=str(group_id))
+        return role
 
     def acl(self, owner):
         return DocumentACL(
@@ -1139,9 +1143,9 @@ class SharePointOnPremConnector(BaseConnector):
             if not isinstance(member, dict):
                 raise ValueError("Invalid SharePoint REST response")
             if member.get("PrincipalType") == _SHAREPOINT_GROUP:
-                readers.add_sharepoint_group(site, member)
+                group = readers.add_sharepoint_group(site, member)
                 for user in self._group_members(session, site, _principal_id(member)):
-                    readers.add(user)
+                    readers.add(user, via=group)
             else:
                 readers.add(member)
         return readers

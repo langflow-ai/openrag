@@ -734,6 +734,10 @@ ACL_PRINCIPAL_LABELS_MAPPING = {
         "display_name": {"type": "keyword"},
         "email": {"type": "keyword"},
         "external_id": {"type": "keyword"},
+        # Display only (DLS never reads labels): whether the principal was
+        # granted directly, and the group principals access came through.
+        "direct": {"type": "boolean"},
+        "via": {"type": "keyword"},
     },
 }
 
