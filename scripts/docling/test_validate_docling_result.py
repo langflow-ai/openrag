@@ -99,12 +99,16 @@ class ValidateTests(unittest.TestCase):
         def run(payload):
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
                 fh.write(payload)
-            return subprocess.run([sys.executable, str(SCRIPT), fh.name], capture_output=True, text=True)
+            return subprocess.run(
+                [sys.executable, str(SCRIPT), fh.name], capture_output=True, text=True
+            )
 
         self.assertEqual(run(json.dumps(make_result())).returncode, 0)
         self.assertEqual(run(json.dumps(make_result(newer_minor()))).returncode, 1)
         self.assertEqual(run("not json").returncode, 2)
-        self.assertEqual(subprocess.run([sys.executable, str(SCRIPT)], capture_output=True).returncode, 2)
+        self.assertEqual(
+            subprocess.run([sys.executable, str(SCRIPT)], capture_output=True).returncode, 2
+        )
 
 
 if __name__ == "__main__":

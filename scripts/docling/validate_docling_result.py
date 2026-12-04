@@ -42,8 +42,7 @@ def validate(result) -> tuple[bool, str]:
     content = result["document"]["json_content"]
     producer = content.get("version", "(none; docling-core defaults it)")
     consumer = (
-        f"docling-core {importlib.metadata.version('docling-core')}, "
-        f"schema {CURRENT_VERSION}"
+        f"docling-core {importlib.metadata.version('docling-core')}, schema {CURRENT_VERSION}"
     )
     try:
         DoclingDocument.model_validate(content)
@@ -52,7 +51,10 @@ def validate(result) -> tuple[bool, str]:
             f"DoclingDocument.model_validate rejected the result: producer schema "
             f"{producer}, consumer {consumer}\n{exc}"
         )
-    return True, f"DoclingDocument.model_validate accepted producer schema {producer}; consumer {consumer}"
+    return (
+        True,
+        f"DoclingDocument.model_validate accepted producer schema {producer}; consumer {consumer}",
+    )
 
 
 def main(argv: list[str]) -> int:
