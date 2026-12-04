@@ -65,6 +65,7 @@ from api.settings.models import (
 from config.config_manager import (
     ALLOWED_INDEX_NAME_PATTERNS,
     DEFAULT_SYSTEM_PROMPT,
+    CredentialTargetChangedError,
     is_permitted_index_name,
 )
 from config.settings import (
@@ -86,6 +87,9 @@ from config.settings import (
     clients,
     config_manager,
     get_openrag_config,
+    is_langflow_disabled,
+    is_langflow_env_disabled,
+    is_url_connector_enabled,
     is_workspace_oauth_overrides_enabled,
 )
 from dependencies import (
@@ -249,18 +253,19 @@ async def get_settings(
 
         # Only expose edit URLs when a public URL is configured
         langflow_edit_url = None
-        if LANGFLOW_PUBLIC_URL and LANGFLOW_CHAT_FLOW_ID:
+        langflow_enabled = not is_langflow_disabled(openrag_config)
+        if langflow_enabled and LANGFLOW_PUBLIC_URL and LANGFLOW_CHAT_FLOW_ID:
             langflow_edit_url = f"{LANGFLOW_PUBLIC_URL.rstrip('/')}/flow/{LANGFLOW_CHAT_FLOW_ID}"
 
         langflow_ingest_edit_url = None
-        if LANGFLOW_PUBLIC_URL and LANGFLOW_INGEST_FLOW_ID:
+        if langflow_enabled and LANGFLOW_PUBLIC_URL and LANGFLOW_INGEST_FLOW_ID:
             langflow_ingest_edit_url = (
                 f"{LANGFLOW_PUBLIC_URL.rstrip('/')}/flow/{LANGFLOW_INGEST_FLOW_ID}"
             )
 
         ingestion_defaults_obj = None
         # Fetch ingestion flow configuration to get actual component defaults
-        if LANGFLOW_INGEST_FLOW_ID and openrag_config.edited:
+        if langflow_enabled and LANGFLOW_INGEST_FLOW_ID and openrag_config.edited:
             try:
                 response = await clients.langflow_request(
                     "GET", f"/api/v1/flows/{LANGFLOW_INGEST_FLOW_ID}"
@@ -381,10 +386,14 @@ async def get_settings(
             show_vlm_settings=OPENRAG_SHOW_VLM_SETTINGS,
             local_vlm_models=await asyncio.to_thread(_detect_local_vlm_models),
             show_shared_upload_toggle=OPENRAG_SHOW_SHARED_UPLOAD_TOGGLE,
+            show_url_connector=is_url_connector_enabled(),
             show_workspace_oauth_overrides=is_workspace_oauth_overrides_enabled(),
             segment_write_key=SEGMENT_WRITE_KEY or None,
             environment=ENVIRONMENT or None,
             langflow_port=str(LANGFLOW_PORT),
+            disable_langflow=openrag_config.disable_langflow,
+            langflow_enabled=langflow_enabled,
+            langflow_configurable=not is_langflow_env_disabled(),
         )
 
     except Exception:
@@ -398,11 +407,13 @@ async def update_settings(
     user: User = Depends(require_permission("config:write")),
     models_service=Depends(get_models_service),
     rbac=Depends(get_rbac_service),
+    request: Request | None = None,
 ) -> SettingsUpdateResponse:
     """Update settings in configuration"""
     try:
         # Get current configuration
         current_config = get_openrag_config()
+        langflow_was_disabled = is_langflow_disabled(current_config)
 
         # Check if config is marked as edited
         if not current_config.edited:
@@ -437,6 +448,10 @@ async def update_settings(
             for name, fields in (body.provider_credential_removals or {}).items()
         }
         provider_update_keys = set(submitted_credentials) | set(removals_by_provider)
+        auth_methods_by_provider = {
+            _provider_key(name): method
+            for name, method in (body.provider_auth_methods or {}).items()
+        }
         should_validate = any(getattr(body, field) is not None for field in provider_fields)
 
         # Docling VLM settings reuse provider credentials, so they are gated
@@ -484,11 +499,11 @@ async def update_settings(
                 for provider_key in provider_update_keys:
                     submitted = submitted_credentials.get(provider_key, {})
                     removals = removals_by_provider.get(provider_key, set())
+                    auth_method = auth_methods_by_provider.get(provider_key)
                     credentials = current_config.providers.pending_credentials(
-                        provider_key, submitted, remove=removals
+                        provider_key, submitted, remove=removals, auth_method=auth_method
                     )
                     if provider_key == "azure":
-                        auth_method = (body.provider_auth_methods or {}).get(provider_key)
                         required_by_method = {
                             "api_key": {"api_key"},
                             "entra_token": {"azure_ad_token"},
@@ -519,7 +534,7 @@ async def update_settings(
                             provider=provider_key,
                             credentials=credentials,
                             stored_credentials=current_config.providers.pending_stored_credentials(
-                                provider_key, submitted, remove=removals
+                                provider_key, submitted, remove=removals, auth_method=auth_method
                             ),
                         )
 
@@ -548,6 +563,7 @@ async def update_settings(
                         llm_provider_key,
                         submitted_credentials.get(llm_provider_key, {}),
                         remove=removals_by_provider.get(llm_provider_key, set()),
+                        auth_method=auth_methods_by_provider.get(llm_provider_key),
                     )
                     api_key = credentials.get("api_key", api_key)
                     endpoint = credentials.get("api_base", endpoint)
@@ -574,6 +590,7 @@ async def update_settings(
                             llm_provider_key,
                             submitted_credentials.get(llm_provider_key, {}),
                             remove=removals_by_provider.get(llm_provider_key, set()),
+                            auth_method=auth_methods_by_provider.get(llm_provider_key),
                         ),
                         # A model the cluster does not serve must fail the
                         # save, not the first chat.
@@ -609,6 +626,7 @@ async def update_settings(
                         submitted_credentials.get(embedding_provider_key, {}),
                         kind="embedding",
                         remove=removals_by_provider.get(embedding_provider_key, set()),
+                        auth_method=auth_methods_by_provider.get(embedding_provider_key),
                     )
                     api_key = credentials.get("api_key", api_key)
                     endpoint = credentials.get("api_base", endpoint)
@@ -635,6 +653,7 @@ async def update_settings(
                             embedding_provider_key,
                             submitted_credentials.get(embedding_provider_key, {}),
                             remove=removals_by_provider.get(embedding_provider_key, set()),
+                            auth_method=auth_methods_by_provider.get(embedding_provider_key),
                         ),
                         verify_model=True,
                     )
@@ -642,6 +661,16 @@ async def update_settings(
                         f"Embedding provider validation successful for {embedding_provider}"
                     )
 
+            except CredentialTargetChangedError as e:
+                # Raised before any probe is sent; the message names form
+                # labels only, so it is returned as-is rather than run through
+                # the provider-error humaniser.
+                logger.warning(
+                    "Settings update refused: a credential target changed without its secrets",
+                    provider=e.provider,
+                    fields=list(e.fields),
+                )
+                return JSONResponse({"error": str(e)}, status_code=400)
             except Exception as e:
                 logger.error(f"Provider validation failed: {str(e)}")
                 return JSONResponse({"error": sanitize_provider_error_content(e)}, status_code=400)
@@ -653,6 +682,21 @@ async def update_settings(
         # leave the live cached config half-updated and unsaved.
         working_config = copy.deepcopy(current_config)
         config_updated = False
+
+        if body.disable_langflow is not None:
+            if is_langflow_env_disabled():
+                raise HTTPException(
+                    status_code=403,
+                    detail="DISABLE_LANGFLOW is controlled by deployment configuration",
+                )
+            working_config.disable_langflow = body.disable_langflow
+            if not body.disable_langflow:
+                # The master switch owns all three Langflow capabilities.
+                # Re-enabling it restores Langflow ingestion even on an older
+                # installation that had persisted its legacy ingest-only flag.
+                working_config.knowledge.disable_ingest_with_langflow = False
+            config_updated = True
+            logger.info("Disable Langflow changed", disabled=body.disable_langflow)
 
         # Update agent settings
         if body.llm_model is not None:
@@ -792,15 +836,16 @@ async def update_settings(
                 Category.SETTINGS_OPERATIONS, MessageId.ORB_SETTINGS_CHUNK_UPDATED
             )
 
-            # Also update the ingest flow with the new chunk size
-            try:
-                flows_service = _get_flows_service()
-                await flows_service.update_ingest_flow_chunk_size(body.chunk_size)
-                logger.info(f"Successfully updated ingest flow chunk size to {body.chunk_size}")
-            except Exception as e:
-                logger.error(f"Failed to update ingest flow chunk size: {str(e)}")
-                # Don't fail the entire settings update if flow update fails
-                # The config will still be saved
+            if not is_langflow_disabled(working_config):
+                # Also update the ingest flow with the new chunk size
+                try:
+                    flows_service = _get_flows_service()
+                    await flows_service.update_ingest_flow_chunk_size(body.chunk_size)
+                    logger.info(f"Successfully updated ingest flow chunk size to {body.chunk_size}")
+                except Exception as e:
+                    logger.error(f"Failed to update ingest flow chunk size: {str(e)}")
+                    # Don't fail the entire settings update if flow update fails
+                    # The config will still be saved
 
         if body.chunk_overlap is not None:
             effective_chunk_size = (
@@ -818,16 +863,17 @@ async def update_settings(
                 Category.SETTINGS_OPERATIONS, MessageId.ORB_SETTINGS_CHUNK_UPDATED
             )
 
-            # Also update the ingest flow with the new chunk overlap
-            try:
-                flows_service = _get_flows_service()
-                await flows_service.update_ingest_flow_chunk_overlap(body.chunk_overlap)
-                logger.info(
-                    f"Successfully updated ingest flow chunk overlap to {body.chunk_overlap}"
-                )
-            except Exception as e:
-                logger.error(f"Failed to update ingest flow chunk overlap: {str(e)}")
-                # Don't fail the entire settings update if flow update fails
+            if not is_langflow_disabled(working_config):
+                # Also update the ingest flow with the new chunk overlap
+                try:
+                    flows_service = _get_flows_service()
+                    await flows_service.update_ingest_flow_chunk_overlap(body.chunk_overlap)
+                    logger.info(
+                        f"Successfully updated ingest flow chunk overlap to {body.chunk_overlap}"
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to update ingest flow chunk overlap: {str(e)}")
+                    # Don't fail the entire settings update if flow update fails
         if body.index_name is not None:
             old_index_name = working_config.knowledge.index_name
             new_index_name = body.index_name.strip()
@@ -847,20 +893,21 @@ async def update_settings(
             )
             logger.info(f"Index name changed from {old_index_name} to {new_index_name}")
 
-            # Also update global variable with new index name
-            try:
-                await clients._create_langflow_global_variable(
-                    "OPENSEARCH_INDEX_NAME",
-                    new_index_name,
-                    modify=True,
-                    variable_type="Generic",
-                )
-                logger.info(
-                    f"Successfully updated global variable with new index name {new_index_name}"
-                )
-            except Exception as e:
-                logger.error(f"Failed to update global variable with new index name: {str(e)}")
-                # Don't fail the entire settings update if flow update fails
+            if not is_langflow_disabled(working_config):
+                # Also update global variable with new index name
+                try:
+                    await clients._create_langflow_global_variable(
+                        "OPENSEARCH_INDEX_NAME",
+                        new_index_name,
+                        modify=True,
+                        variable_type="Generic",
+                    )
+                    logger.info(
+                        f"Successfully updated global variable with new index name {new_index_name}"
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to update global variable with new index name: {str(e)}")
+                    # Don't fail the entire settings update if flow update fails
 
                 # The config will still be saved
 
@@ -874,13 +921,15 @@ async def update_settings(
                     effective_vlm_provider
                 )
                 credentials = current_config.providers.credential_values(effective_vlm_provider)
-                api_key = getattr(vlm_provider_config, "api_key", "") or credentials.get(
-                    "api_key", ""
-                )
-                vlm_provider_missing = not api_key or not vlm_provider_config.configured
+
+                # Whether the provider is usable at all is the provider's own
+                # question, and `configured` already answers it against that
+                # provider's required fields.
+                vlm_provider_missing = not vlm_provider_config.configured
                 if effective_vlm_provider in ("azure", "azure_ai"):
-                    endpoint = credentials.get("api_base", "")
-                    vlm_provider_missing = vlm_provider_missing or not endpoint
+                    vlm_provider_missing = vlm_provider_missing or not credentials.get(
+                        "api_base", ""
+                    )
                 if effective_vlm_provider == "watsonx":
                     vlm_provider_missing = (
                         vlm_provider_missing
@@ -893,6 +942,37 @@ async def update_settings(
                             "error": (
                                 f"Cannot enable Docling VLM: provider '{effective_vlm_provider}' "
                                 "is not configured. Configure it in Settings > Providers first."
+                            )
+                        },
+                        status_code=400,
+                    )
+
+                # Separately: docling-serve calls the model endpoint itself,
+                # with headers OpenRAG builds for it, and every remote branch
+                # in `docling_service` builds an API-key header. So VLM needs a
+                # key even where the provider itself can authenticate other
+                # ways — Azure OpenAI already accepts a Microsoft Entra token
+                # or a service principal for inference.
+                #
+                # This is a limit of the VLM integration, not of the provider,
+                # and it is reported as one. Rolling it into "provider is not
+                # configured" above sent operators to re-enter credentials that
+                # were already valid, and wrote "an API key is the only way to
+                # authenticate" into a gate that has no business saying so.
+                # Entra for VLM needs token acquisition, refresh and
+                # propagation to docling-serve, and is a separate change.
+                api_key = getattr(vlm_provider_config, "api_key", "") or credentials.get(
+                    "api_key", ""
+                )
+                if not api_key:
+                    return JSONResponse(
+                        {
+                            "error": (
+                                f"Cannot enable Docling VLM: provider "
+                                f"'{effective_vlm_provider}' is configured, but image "
+                                "descriptions are sent to the document converter, which "
+                                "authenticates with an API key. Add one in "
+                                "Settings > Providers, or turn off image descriptions."
                             )
                         },
                         status_code=400,
@@ -932,11 +1012,19 @@ async def update_settings(
         # Update provider-specific settings
         provider_updated = False
         for provider in provider_update_keys:
+            removals = removals_by_provider.get(provider, set())
+            auth_method = auth_methods_by_provider.get(provider)
+            logger.info(
+                "Saving provider credentials",
+                provider=provider,
+                auth_method=auth_method,
+                removed=sorted(removals),
+            )
             working_config.providers.set_credentials(
                 provider,
                 submitted_credentials.get(provider, {}),
-                auth_method=(body.provider_auth_methods or {}).get(provider),
-                remove=removals_by_provider.get(provider, set()),
+                auth_method=auth_method,
+                remove=removals,
             )
             config_updated = True
             provider_updated = True
@@ -1111,6 +1199,43 @@ async def update_settings(
         if not config_updated:
             return JSONResponse({"error": "No valid fields provided for update"}, status_code=400)
 
+        non_master_fields_changed = any(
+            field != "disable_langflow" for field in body.model_fields_set
+        )
+        if non_master_fields_changed and (
+            langflow_was_disabled or is_langflow_disabled(working_config)
+        ):
+            working_config.langflow_sync_pending = True
+
+        reenabled_langflow = current_config.disable_langflow and not working_config.disable_langflow
+        if reenabled_langflow:
+            # Prepare Langflow against the staged configuration before saving it.
+            # Until the save below, requests still observe the native-only config,
+            # so a failed preparation cannot send traffic to missing flows.
+            try:
+                from services.flows_service import FlowsService
+                from services.startup_orchestrator import initialize_langflow_services
+
+                services = (
+                    request.app.state.services
+                    if request is not None and hasattr(request.app.state, "services")
+                    else {"flows_service": FlowsService()}
+                )
+                await initialize_langflow_services(
+                    services,
+                    config=working_config,
+                    session_manager=session_manager,
+                    strict=True,
+                )
+            except Exception as e:
+                logger.error(
+                    "Failed to re-enable Langflow; keeping native mode active", error=str(e)
+                )
+                return JSONResponse(
+                    {"error": "Langflow could not be initialized. It remains disabled."},
+                    status_code=503,
+                )
+
         # Save the updated configuration
         if not config_manager.save_config_file(working_config):
             return JSONResponse({"error": "Failed to save configuration"}, status_code=500)
@@ -1123,6 +1248,12 @@ async def update_settings(
 
         # Refresh patched client immediately so subsequent requests pick up latest config.
         await clients.refresh_patched_client()
+
+        if reenabled_langflow:
+            if request is not None and hasattr(request.app.state, "services"):
+                from app.lifespan import ensure_langflow_maintenance_tasks
+
+                ensure_langflow_maintenance_tasks(request.app)
 
         # Run expensive Langflow sync in the background to keep settings updates responsive.
         if should_validate or provider_updated:
@@ -1164,12 +1295,34 @@ async def update_settings(
         # Preserve intentional client-error status codes (e.g. 422 validation
         # failures) instead of letting the catch-all below flatten them to 500.
         raise
+    except CredentialTargetChangedError as e:
+        # Normally caught during validation; this covers a save that skipped it.
+        # The changes were staged on `working_config`, so nothing was applied.
+        logger.warning(
+            "Settings update refused: a credential target changed without its secrets",
+            provider=e.provider,
+            fields=list(e.fields),
+        )
+        return JSONResponse({"error": str(e)}, status_code=400)
     except Exception:
         logger.exception("Failed to update settings")
         await TelemetryClient.send_event(
             Category.SETTINGS_OPERATIONS, MessageId.ORB_SETTINGS_UPDATE_FAILED
         )
         return JSONResponse({"error": "Failed to update settings"}, status_code=500)
+
+
+async def update_settings_endpoint(
+    request: Request,
+    body: SettingsUpdateBody,
+    session_manager=Depends(get_session_manager),
+    user: User = Depends(require_permission("config:write")),
+    models_service=Depends(get_models_service),
+    rbac=Depends(get_rbac_service),
+) -> SettingsUpdateResponse:
+    """FastAPI route wrapper with a required request object."""
+
+    return await update_settings(body, session_manager, user, models_service, rbac, request)
 
 
 async def onboarding(
@@ -1310,13 +1463,36 @@ async def onboarding(
             _provider_key(name): set(fields)
             for name, fields in (body.provider_credential_removals or {}).items()
         }
+        auth_methods_by_provider = {
+            _provider_key(name): method
+            for name, method in (body.provider_auth_methods or {}).items()
+        }
         for provider in set(submitted_credentials) | set(removals_by_provider):
-            current_config.providers.set_credentials(
-                provider,
-                submitted_credentials.get(provider, {}),
-                auth_method=(body.provider_auth_methods or {}).get(provider),
-                remove=removals_by_provider.get(provider, set()),
+            removals = removals_by_provider.get(provider, set())
+            auth_method = auth_methods_by_provider.get(provider)
+            logger.info(
+                "Saving provider credentials during onboarding",
+                provider=provider,
+                auth_method=auth_method,
+                removed=sorted(removals),
             )
+            try:
+                current_config.providers.set_credentials(
+                    provider,
+                    submitted_credentials.get(provider, {}),
+                    auth_method=auth_method,
+                    remove=removals,
+                )
+            except CredentialTargetChangedError as e:
+                # Refused before the validation probe below could send the
+                # stored secret to the new target; `current_config` is a copy,
+                # so nothing was applied.
+                logger.warning(
+                    "Onboarding refused: a credential target changed without its secrets",
+                    provider=e.provider,
+                    fields=list(e.fields),
+                )
+                return JSONResponse({"error": str(e)}, status_code=400)
             config_updated = True
 
         # Mark providers as configured if they were chosen during onboarding
@@ -1438,71 +1614,79 @@ async def onboarding(
                 status_code=400,
             )
 
-        # Ensure the Langflow service is ready before attempting to configure it
-        try:
-            await wait_for_langflow()
-        except LangflowNotReadyError as e:
-            message: str = "Aborted the Langflow service configuration process. The Langflow service is not ready."
-            logger.error(message, error=str(e))
+        if is_langflow_disabled(current_config):
+            logger.info("Langflow is disabled; skipping onboarding flow configuration")
+            # Onboarding can persist provider/model settings while Langflow is
+            # disabled. Queue the full replay for the next enabled startup.
+            current_config.langflow_sync_pending = True
+        else:
+            # Ensure the Langflow service is ready before attempting to configure it
+            try:
+                await wait_for_langflow()
+            except LangflowNotReadyError as e:
+                message: str = "Aborted the Langflow service configuration process. The Langflow service is not ready."
+                logger.error(message, error=str(e))
 
-            return JSONResponse(
-                {"error": message},
-                status_code=503,
-            )
-
-        # Set Langflow global variables and model values based on provider configuration
-        try:
-            # Check if any provider-related fields were provided
-            provider_fields_provided = any(
-                [
-                    body.openai_api_key,
-                    body.anthropic_api_key,
-                    body.watsonx_api_key,
-                    body.watsonx_endpoint,
-                    body.watsonx_project_id,
-                    body.ollama_endpoint,
-                    body.provider_credentials,
-                ]
-            )
-
-            # Update global variables if any provider fields were provided
-            # or if existing config has values (for OpenAI/Anthropic that might already be set)
-            if (
-                provider_fields_provided
-                or current_config.providers.openai.api_key != ""
-                or current_config.providers.anthropic.api_key != ""
-                or current_config.providers.any_configured()
-            ):
-                await _update_langflow_global_variables(current_config, flows_service=flows_service)
-
-            if body.embedding_provider or body.embedding_model:
-                await _update_mcp_server_urls(
-                    current_config,
-                    session_manager=session_manager,
-                    flows_service=flows_service,
+                return JSONResponse(
+                    {"error": message},
+                    status_code=503,
                 )
 
-            if (
-                body.llm_provider
-                or body.llm_model
-                or body.embedding_provider
-                or body.embedding_model
-            ):
-                await _update_langflow_model_values(
-                    current_config,
-                    flows_service,
-                    embedding_model=body.embedding_model,
-                    embedding_provider=body.embedding_provider,
-                    llm_model=body.llm_model,
-                    llm_provider=body.llm_provider,
+            # Set Langflow global variables and model values based on provider configuration
+            try:
+                # Check if any provider-related fields were provided
+                provider_fields_provided = any(
+                    [
+                        body.openai_api_key,
+                        body.anthropic_api_key,
+                        body.watsonx_api_key,
+                        body.watsonx_endpoint,
+                        body.watsonx_project_id,
+                        body.ollama_endpoint,
+                        body.provider_credentials,
+                    ]
                 )
 
-        except Exception as e:
-            logger.error(
-                "Failed to set Langflow global variables and model values",
-                error=str(e),
-            )
-            raise
+                # Update global variables if any provider fields were provided
+                # or if existing config has values (for OpenAI/Anthropic that might already be set)
+                if (
+                    provider_fields_provided
+                    or current_config.providers.openai.api_key != ""
+                    or current_config.providers.anthropic.api_key != ""
+                    or current_config.providers.any_configured()
+                ):
+                    await _update_langflow_global_variables(
+                        current_config, flows_service=flows_service
+                    )
+
+                if body.embedding_provider or body.embedding_model:
+                    await _update_mcp_server_urls(
+                        current_config,
+                        session_manager=session_manager,
+                        flows_service=flows_service,
+                    )
+
+                if (
+                    body.llm_provider
+                    or body.llm_model
+                    or body.embedding_provider
+                    or body.embedding_model
+                ):
+                    await _update_langflow_model_values(
+                        current_config,
+                        flows_service,
+                        embedding_provider=body.embedding_provider,
+                        embedding_model=body.embedding_model,
+                        llm_provider=body.llm_provider,
+                        llm_model=body.llm_model,
+                    )
+
+            except Exception as e:
+                logger.error(
+                    "Failed to set Langflow global variables and model values",
+                    error=str(e),
+                )
+                raise
 
         task_id = None
 
@@ -1873,25 +2057,30 @@ async def rollback_onboarding(
                         f"Purged task {task_id} completely from task_store for user {check_user_id}"
                     )
 
-        # 4. Reset Langflow flows to their original state
         reset_flows_count = 0
-        for flow_type in ["nudges", "retrieval", "ingest"]:
-            try:
-                result = await flows_service.reset_langflow_flow(flow_type)
-                if result.get("success"):
-                    reset_flows_count += 1
-                    logger.info(f"Successfully reset {flow_type} flow during rollback")
-                else:
-                    logger.warning(
-                        f"Failed to reset {flow_type} flow during rollback: {result.get('error')}"
-                    )
-            except Exception as e:
-                logger.error(f"Error resetting {flow_type} flow during rollback: {e}")
+        if is_langflow_disabled(current_config):
+            logger.info("Langflow is disabled; skipped flow reset during onboarding rollback")
+        else:
+            # Reset Langflow flows to their original state.
+            for flow_type in ["nudges", "retrieval", "ingest"]:
+                try:
+                    result = await flows_service.reset_langflow_flow(flow_type)
+                    if result.get("success"):
+                        reset_flows_count += 1
+                        logger.info(f"Successfully reset {flow_type} flow during rollback")
+                    else:
+                        logger.warning(
+                            f"Failed to reset {flow_type} flow during rollback: {result.get('error')}"
+                        )
+                except Exception as e:
+                    logger.error(f"Error resetting {flow_type} flow during rollback: {e}")
 
         # 5. Delete all user conversations
         deleted_conversations_count = 0
         try:
-            result = await chat_service.delete_all_user_sessions(user.user_id)
+            result = await chat_service.delete_all_user_sessions(
+                getattr(user, "db_user_id", None) or user.user_id
+            )
             if result.get("success"):
                 deleted_conversations_count = result.get("deleted_count", 0)
                 logger.info(f"Deleted {deleted_conversations_count} conversations during rollback")
@@ -2029,11 +2218,13 @@ async def update_docling_preset(
         )
         preset_config = DoclingConfig(**preset_config_dict)
 
-        # Use the helper function to update the flow
-        flows_service = _get_flows_service()
-        await flows_service.update_flow_docling_preset("custom", preset_config_dict)
-
-        logger.info("Successfully updated docling settings in ingest flow")
+        if is_langflow_disabled():
+            logger.info("Langflow is disabled; skipped deprecated ingest-flow docling update")
+        else:
+            # Use the helper function to update the flow
+            flows_service = _get_flows_service()
+            await flows_service.update_flow_docling_preset("custom", preset_config_dict)
+            logger.info("Successfully updated docling settings in ingest flow")
 
         return DoclingPresetResponse(
             message="Successfully updated docling settings",

@@ -129,6 +129,13 @@ interface OneDriveFile {
   };
 }
 
+export interface ConnectorConfigField {
+  name: string;
+  label: string;
+  type: "text" | "secret";
+  required: boolean;
+}
+
 export interface Connector {
   id: string;
   name: string;
@@ -143,6 +150,10 @@ export interface Connector {
   selectedFiles?: GoogleDriveFile[] | OneDriveFile[];
   available?: boolean;
   requiresOAuth?: boolean;
+  alwaysConnected?: boolean;
+  kind?: "oauth" | "bucket";
+  configFields?: ConnectorConfigField[];
+  browseCapability?: string;
 }
 
 interface Connection {
@@ -184,6 +195,9 @@ export const useGetConnectorsQuery = (
           description: string;
           icon: string;
           available?: boolean;
+          always_connected?: boolean;
+          config_fields?: ConnectorConfigField[];
+          browse_capability?: string;
         }
       >;
     }>("/connectors");
@@ -197,17 +211,32 @@ export const useGetConnectorsQuery = (
     const connectorsWithStatus = await Promise.all(
       connectorTypes.map(async (type) => {
         const connectorData = connectorsMap[type];
-        const statusResponse = await apiClient.get(
-          `/connectors/${type}/status`,
-        );
-
-        let status: Connector["status"] = "not_connected";
-        let connectionId: string | undefined;
-
         // Determine if this connector requires OAuth based on connector kind
         // "oauth" connectors require OAuth flow (Google Drive, OneDrive, SharePoint)
         // "bucket" connectors use credential-based auth (Azure Blob, S3, IBM COS)
         const requiresOAuth = connectorData.kind === "oauth";
+        const alwaysConnected = connectorData.always_connected === true;
+
+        if (alwaysConnected) {
+          return {
+            id: type,
+            name: connectorData.name,
+            description: connectorData.description,
+            icon: connectorData.icon,
+            status: "connected",
+            type,
+            connectionId: type,
+            available: connectorData.available,
+            requiresOAuth,
+            alwaysConnected,
+          } as Connector;
+        }
+
+        const statusResponse = await apiClient.get(
+          `/connectors/${type}/status`,
+        );
+        let status: Connector["status"] = "not_connected";
+        let connectionId: string | undefined;
 
         if (statusResponse.status >= 200 && statusResponse.status < 300) {
           const statusData = statusResponse.data;
@@ -230,6 +259,9 @@ export const useGetConnectorsQuery = (
               clientId: activeConnection.client_id,
               baseUrl: activeConnection.base_url,
               available: connectorData.available,
+              kind: connectorData.kind,
+              configFields: connectorData.config_fields,
+              browseCapability: connectorData.browse_capability,
               requiresOAuth,
             } as Connector;
           }
@@ -250,6 +282,9 @@ export const useGetConnectorsQuery = (
           connectionId,
           available: connectorData.available,
           requiresOAuth,
+          kind: connectorData.kind,
+          configFields: connectorData.config_fields,
+          browseCapability: connectorData.browse_capability,
         } as Connector;
       }),
     );

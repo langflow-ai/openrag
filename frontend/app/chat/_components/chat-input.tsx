@@ -9,17 +9,27 @@ import {
   PopoverAnchor,
   PopoverContent,
 } from "@/components/ui/popover";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { useIsCloudBrand } from "@/contexts/brand-context";
 import { useFileDrag } from "@/hooks/use-file-drag";
 import { useImeComposition } from "@/hooks/use-ime-composition";
 import { useSupportedFileTypes } from "@/hooks/use-supported-file-types";
 import type { FilterColor } from "@/lib/filter-constants";
+import { queryDataRestrictsChat } from "@/lib/filter-normalization";
 import type { ImeCompositionState } from "@/lib/ime-composition";
 import { cn } from "@/lib/utils";
 import { useGetAllFiltersQuery } from "../../api/queries/useGetAllFiltersQuery";
 import type { KnowledgeFilterData } from "../_types/types";
 import { FilePreview } from "./file-preview";
-import { SelectedKnowledgeFilter } from "./selected-knowledge-filter";
+import {
+  SelectedKnowledgeFilter,
+  TABLE_ONLY_FILTER_TOOLTIP,
+} from "./selected-knowledge-filter";
 
 export interface ChatInputHandle {
   focusInput: () => void;
@@ -109,6 +119,19 @@ export function ChatInput({
     return results.map((result) => result.item).slice(0, 20);
   }, [allFilters, filterSearchTerm]);
 
+  // Filters that restrict nothing chat applies are listed but not selectable,
+  // and keyboard navigation only moves through the selectable ones.
+  const [chatFilters, tableOnlyFilters] = useMemo(() => {
+    const selectable: KnowledgeFilterData[] = [];
+    const tableOnly: KnowledgeFilterData[] = [];
+    for (const filter of filteredFilters) {
+      (queryDataRestrictsChat(filter.query_data) ? selectable : tableOnly).push(
+        filter,
+      );
+    }
+    return [selectable, tableOnly];
+  }, [filteredFilters]);
+
   useImperativeHandle(ref, () => ({
     focusInput: () => {
       inputRef.current?.focus();
@@ -147,7 +170,6 @@ export function ChatInput({
       }
     } else {
       setIsFilterDropdownOpen(false);
-      setAnchorPosition(null);
     }
   };
 
@@ -288,7 +310,7 @@ export function ChatInput({
       if (e.key === "ArrowDown") {
         e.preventDefault();
         setSelectedFilterIndex((prev) =>
-          prev < filteredFilters.length - 1 ? prev + 1 : 0,
+          prev < chatFilters.length - 1 ? prev + 1 : 0,
         );
         return;
       }
@@ -296,7 +318,7 @@ export function ChatInput({
       if (e.key === "ArrowUp") {
         e.preventDefault();
         setSelectedFilterIndex((prev) =>
-          prev > 0 ? prev - 1 : filteredFilters.length - 1,
+          prev > 0 ? prev - 1 : chatFilters.length - 1,
         );
         return;
       }
@@ -308,9 +330,9 @@ export function ChatInput({
         const words = textBeforeCursor.split(" ");
         const lastWord = words[words.length - 1];
 
-        if (lastWord.startsWith("@") && filteredFilters[selectedFilterIndex]) {
+        if (lastWord.startsWith("@") && chatFilters[selectedFilterIndex]) {
           e.preventDefault();
-          handleFilterSelect(filteredFilters[selectedFilterIndex]);
+          handleFilterSelect(chatFilters[selectedFilterIndex]);
           return;
         }
       }
@@ -326,9 +348,9 @@ export function ChatInput({
         const words = textBeforeCursor.split(" ");
         const lastWord = words[words.length - 1];
 
-        if (lastWord.startsWith("@") && filteredFilters[selectedFilterIndex]) {
+        if (lastWord.startsWith("@") && chatFilters[selectedFilterIndex]) {
           e.preventDefault();
-          handleFilterSelect(filteredFilters[selectedFilterIndex]);
+          handleFilterSelect(chatFilters[selectedFilterIndex]);
           return;
         }
       }
@@ -345,14 +367,12 @@ export function ChatInput({
         <div
           className={cn(
             "flex flex-col w-full p-2 rounded-xl border transition-all",
-            isCloudBrand
-              ? "border-[color:var(--chat-input-border)]"
-              : "border-input",
-            isCloudBrand ? "bg-[var(--chat-prompt-bg)]" : "bg-transparent",
+            isCloudBrand ? "border-(--chat-input-border)" : "border-input",
+            isCloudBrand ? "bg-(--chat-prompt-bg)" : "bg-transparent",
             !isDragging &&
               (isCloudBrand
-                ? "hover:[&:not(:focus-within)]:border-muted-foreground focus-within:border-[color:var(--chat-input-border)]"
-                : "hover:[&:not(:focus-within)]:border-muted-foreground focus-within:border-foreground"),
+                ? "hover:not-focus-within:border-muted-foreground focus-within:border-(--chat-input-border)"
+                : "hover:not-focus-within:border-muted-foreground focus-within:border-foreground"),
             isDragging && "border-dashed",
           )}
         >
@@ -422,7 +442,7 @@ export function ChatInput({
                     className={cn(
                       "h-8 w-8 p-0 rounded-md",
                       isCloudBrand
-                        ? "hover:bg-[var(--layered-select-bg)]"
+                        ? "hover:bg-(--layered-select-bg)"
                         : "hover:bg-muted/50",
                     )}
                     onMouseDown={(e) => {
@@ -447,7 +467,7 @@ export function ChatInput({
                   placeholder="Ask a question..."
                   data-testid="chat-input"
                   disabled={loading}
-                  className={`w-full text-sm bg-transparent focus-visible:outline-none resize-none`}
+                  className={`w-full text-sm bg-transparent focus-visible:outline-hidden resize-none`}
                   rows={1}
                 />
               </div>
@@ -475,7 +495,7 @@ export function ChatInput({
                     className={cn(
                       "h-8 w-8 p-0 rounded-md",
                       isCloudBrand
-                        ? "hover:bg-[var(--layered-select-bg)]"
+                        ? "hover:bg-(--layered-select-bg)"
                         : "hover:bg-muted/50",
                     )}
                     onMouseDown={(e) => {
@@ -496,9 +516,9 @@ export function ChatInput({
                     onClick={onFilePickerClick}
                     disabled={isUploading}
                     className={cn(
-                      "h-8 w-8 p-0 !rounded-md",
+                      "h-8 w-8 p-0 rounded-md!",
                       isCloudBrand
-                        ? "hover:bg-[var(--layered-select-bg)]"
+                        ? "hover:bg-(--layered-select-bg)"
                         : "hover:bg-muted/50",
                     )}
                   >
@@ -510,7 +530,7 @@ export function ChatInput({
                   type="submit"
                   size="iconSm"
                   disabled={(!input.trim() && !uploadedFile) || loading}
-                  className="chat-submit !rounded-md h-8 w-8 p-0"
+                  className="chat-submit rounded-md! h-8 w-8 p-0"
                   data-testid="send-button"
                 >
                   {loading ? (
@@ -583,11 +603,11 @@ export function ChatInput({
                       className={cn(
                         "w-full text-left px-2 py-2 text-sm rounded flex items-center justify-between",
                         isCloudBrand
-                          ? "hover:bg-[var(--layered-select-bg)]"
+                          ? "hover:bg-(--layered-select-bg)"
                           : "hover:bg-muted/50",
                         selectedFilterIndex === -1 &&
                           (isCloudBrand
-                            ? "bg-[var(--layered-select-bg)]"
+                            ? "bg-(--layered-select-bg)"
                             : "bg-muted/50"),
                       )}
                     >
@@ -597,7 +617,7 @@ export function ChatInput({
                       )}
                     </button>
                   )}
-                  {filteredFilters.map((filter, index) => (
+                  {chatFilters.map((filter, index) => (
                     <button
                       key={filter.id}
                       type="button"
@@ -605,11 +625,11 @@ export function ChatInput({
                       className={cn(
                         "w-full overflow-hidden text-left px-2 py-2 gap-2 text-sm rounded flex items-center justify-between",
                         isCloudBrand
-                          ? "hover:bg-[var(--layered-select-bg)]"
+                          ? "hover:bg-(--layered-select-bg)"
                           : "hover:bg-muted/50",
                         index === selectedFilterIndex &&
                           (isCloudBrand
-                            ? "bg-[var(--layered-select-bg)]"
+                            ? "bg-(--layered-select-bg)"
                             : "bg-muted/50"),
                       )}
                     >
@@ -628,6 +648,44 @@ export function ChatInput({
                       )}
                     </button>
                   ))}
+                  {tableOnlyFilters.length > 0 && (
+                    <TooltipProvider>
+                      <hr className="-mx-2 my-1 border-border" />
+                      <div className="px-2 pt-1 pb-1 text-sm font-semibold text-foreground">
+                        Knowledge table only
+                      </div>
+                      {tableOnlyFilters.map((filter) => (
+                        <Tooltip key={filter.id}>
+                          <TooltipTrigger asChild>
+                            <span className="block">
+                              <button
+                                type="button"
+                                disabled
+                                aria-describedby={`table-only-${filter.id}`}
+                                className="w-full overflow-hidden text-left px-2 py-2 text-sm rounded text-muted-foreground cursor-not-allowed"
+                              >
+                                <div className="truncate">{filter.name}</div>
+                                {filter.description && (
+                                  <div className="text-xs truncate opacity-80">
+                                    {filter.description}
+                                  </div>
+                                )}
+                              </button>
+                              <span
+                                id={`table-only-${filter.id}`}
+                                className="sr-only"
+                              >
+                                {TABLE_ONLY_FILTER_TOOLTIP}
+                              </span>
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent side="right" className="max-w-56">
+                            {TABLE_ONLY_FILTER_TOOLTIP}
+                          </TooltipContent>
+                        </Tooltip>
+                      ))}
+                    </TooltipProvider>
+                  )}
                   {filteredFilters.length === 0 && filterSearchTerm && (
                     <div className="px-2 py-3 text-sm text-muted-foreground">
                       No filters match &quot;{filterSearchTerm}&quot;

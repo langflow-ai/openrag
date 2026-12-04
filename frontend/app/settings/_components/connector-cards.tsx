@@ -8,7 +8,9 @@ import {
   type Connector as QueryConnector,
   useGetConnectorsQuery,
 } from "@/app/api/queries/useGetConnectorsQuery";
+import { useGetSettingsQuery } from "@/app/api/queries/useGetSettingsQuery";
 import { DeleteConfirmationDialog } from "@/components/delete-confirmation-dialog";
+import { UrlSourceDialog } from "@/components/url-source-dialog";
 import { useAuth } from "@/contexts/auth-context";
 import { useBrand } from "@/contexts/brand-context";
 import { isSaasPolicyContext } from "@/lib/brand";
@@ -19,6 +21,7 @@ import {
 import { frontendUrl } from "@/lib/frontend-base-path";
 import ConnectorCard, { type Connector } from "./connector-card";
 import ConnectorsSkeleton from "./connectors-skeleton";
+import PluginSettingsDialog from "./plugin-settings-dialog";
 
 export default function ConnectorCards() {
   const { isAuthenticated, isNoAuthMode, isIbmAuthMode, cloudContext } =
@@ -31,6 +34,7 @@ export default function ConnectorCards() {
   });
   const router = useRouter();
   const [openDialog, setOpenDialog] = useState<string | null>(null);
+  const [urlDialogOpen, setUrlDialogOpen] = useState(false);
   const [disconnectTarget, setDisconnectTarget] = useState<Connector | null>(
     null,
   );
@@ -39,29 +43,43 @@ export default function ConnectorCards() {
     useGetConnectorsQuery({
       enabled: isAuthenticated || isNoAuthMode,
     });
+  const { data: apiSettings } = useGetSettingsQuery({
+    enabled: isAuthenticated || isNoAuthMode,
+  });
+  const showUrlConnector = apiSettings?.show_url_connector ?? false;
 
   const connectMutation = useConnectConnectorMutation();
   const disconnectMutation = useDisconnectConnectorMutation();
 
-  const getConnectorIcon = useCallback((connectorType: string) => {
-    const Icon = getConnectorDescriptor(connectorType)?.Icon;
-    if (!Icon) {
-      return (
-        <div className="w-8 h-8 bg-gray-500 rounded flex items-center justify-center text-white font-bold leading-none shrink-0">
-          ?
-        </div>
-      );
-    }
-    return <Icon />;
-  }, []);
+  const getConnectorIcon = useCallback(
+    (connectorType: string, icon?: string) => {
+      // Plugins have no built-in descriptor; they name a built-in icon instead.
+      const Icon = (
+        getConnectorDescriptor(connectorType) ??
+        (icon ? getConnectorDescriptor(icon) : undefined)
+      )?.Icon;
+      if (!Icon) {
+        return (
+          <div className="w-8 h-8 bg-gray-500 rounded flex items-center justify-center text-white font-bold leading-none shrink-0">
+            ?
+          </div>
+        );
+      }
+      return <Icon />;
+    },
+    [],
+  );
 
   const connectors = queryConnectors.reduce<Connector[]>((acc, c) => {
+    if (c.type === "url" && !showUrlConnector) {
+      return acc;
+    }
     // Keep OAuth connectors regardless of availability
     // Only hide credential-based connectors when unavailable
     if (c.requiresOAuth || c.available !== false) {
       acc.push({
         ...c,
-        icon: getConnectorIcon(c.type),
+        icon: getConnectorIcon(c.type, c.icon),
       } as Connector);
     }
     return acc;
@@ -89,14 +107,18 @@ export default function ConnectorCards() {
     }
   };
 
-  const navigateToKnowledgePage = (connector: Connector) => {
+  const handleAddKnowledge = (connector: Connector) => {
+    if (connector.type === "url") {
+      setUrlDialogOpen(true);
+      return;
+    }
     const provider = connector.type.replace(/-/g, "_");
     router.push(`/upload/${provider}`);
   };
 
   const getConfigureHandler = (connector: Connector) => {
     const descriptor = getConnectorDescriptor(connector.type);
-    if (descriptor?.SettingsDialog) {
+    if (descriptor?.SettingsDialog || (!descriptor && connector.configFields)) {
       return () => setOpenDialog(connector.type);
     }
     return undefined;
@@ -117,9 +139,12 @@ export default function ConnectorCards() {
     (d) => d.SettingsDialog,
   );
 
-  // Split connectors into OAuth and credential-based
+  // Split connectors into OAuth, built-in managed, and credential-based.
   const oauthConnectors = connectors.filter((c) => c.requiresOAuth);
-  const credentialConnectors = connectors.filter((c) => !c.requiresOAuth);
+  const managedConnectors = connectors.filter((c) => c.alwaysConnected);
+  const credentialConnectors = connectors.filter(
+    (c) => !c.requiresOAuth && !c.alwaysConnected,
+  );
 
   return (
     <>
@@ -150,11 +175,32 @@ export default function ConnectorCards() {
                   }
                   onConnect={handleConnect}
                   onDisconnect={handleDisconnect}
-                  onNavigateToKnowledge={navigateToKnowledgePage}
+                  onAddKnowledge={handleAddKnowledge}
                   onConfigure={getConfigureHandler(connector)}
                 />
               ))
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Credential-Based Connectors Section */}
+      {managedConnectors.length > 0 && (
+        <div className="space-y-4">
+          <h3 className="text-lg font-semibold">Built-in Connectors</h3>
+          <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
+            {managedConnectors.map((connector) => (
+              <ConnectorCard
+                key={connector.id}
+                connector={connector}
+                isConnecting={false}
+                isDisconnecting={false}
+                onConnect={handleConnect}
+                onDisconnect={handleDisconnect}
+                onAddKnowledge={handleAddKnowledge}
+                onConfigure={getConfigureHandler(connector)}
+              />
+            ))}
           </div>
         </div>
       )}
@@ -185,7 +231,7 @@ export default function ConnectorCards() {
                   }
                   onConnect={handleConnect}
                   onDisconnect={handleDisconnect}
-                  onNavigateToKnowledge={navigateToKnowledgePage}
+                  onAddKnowledge={handleAddKnowledge}
                   onConfigure={getConfigureHandler(connector)}
                 />
               ))
@@ -214,6 +260,27 @@ export default function ConnectorCards() {
           />
         );
       })}
+
+      {showUrlConnector && (
+        <UrlSourceDialog open={urlDialogOpen} onOpenChange={setUrlDialogOpen} />
+      )}
+
+      {openDialog &&
+        !getConnectorDescriptor(openDialog)?.SettingsDialog &&
+        (() => {
+          const connector = queryConnectors.find(
+            (item) => item.type === openDialog,
+          );
+          return connector?.configFields ? (
+            <PluginSettingsDialog
+              key={openDialog}
+              connector={connector}
+              setOpen={(open) => {
+                if (!open) setOpenDialog(null);
+              }}
+            />
+          ) : null;
+        })()}
 
       <DeleteConfirmationDialog
         open={disconnectTarget !== null}

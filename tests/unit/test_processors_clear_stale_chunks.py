@@ -84,7 +84,7 @@ def _patch_embedding_pipeline(monkeypatch, chunk_count: int, write_client=None):
     monkeypatch.setattr(
         ds_mod,
         "chunk_texts_for_embeddings",
-        lambda texts, max_tokens=8000: [list(texts)],
+        lambda texts, max_tokens=8000, model=None: [list(texts)],
     )
 
     # Embeddings go through the gateway for every provider, so stub it at its
@@ -101,6 +101,136 @@ def _patch_embedding_pipeline(monkeypatch, chunk_count: int, write_client=None):
     fake_clients = MagicMock()
     fake_clients.opensearch = write_client
     monkeypatch.setattr(processors_mod, "clients", fake_clients)
+
+
+@pytest.mark.asyncio
+async def test_url_reconciliation_excludes_managed_website_chunks(monkeypatch):
+    """Only legacy chat chunks, not managed website pages, are reconciled."""
+    processor, user_client = _make_processor_with_mocks()
+    write_client = AsyncMock()
+    write_client.delete = AsyncMock(return_value={"result": "deleted"})
+    _patch_embedding_pipeline(monkeypatch, chunk_count=1, write_client=write_client)
+    processor.check_document_exists = AsyncMock(return_value=True)
+    candidates = [("legacy-chat-chunk", False), ("website-chunk", True)]
+
+    async def search(**kwargs):
+        query = kwargs["body"]["query"]
+        assert {"exists": {"field": "web_source_id"}} in query["bool"]["must_not"]
+        return {
+            "_scroll_id": None,
+            "hits": {
+                "hits": [
+                    {"_id": chunk_id}
+                    for chunk_id, has_web_source in candidates
+                    if not has_web_source
+                ]
+            },
+        }
+
+    user_client.search = AsyncMock(side_effect=search)
+
+    result = await processor.process_document_standard(
+        file_path="unused.txt",
+        file_hash="stable-url-id",
+        document_id="stable-url-id",
+        reconcile_source_url=True,
+        source_url="https://example.test/page",
+        connector_type="url",
+        owner_user_id="alice",
+    )
+
+    assert result == {"status": "unchanged", "id": "stable-url-id"}
+    assert user_client.search.await_args.kwargs["body"]["query"] == {
+        "bool": {
+            "filter": [
+                {"term": {"source_url": "https://example.test/page"}},
+                {"term": {"connector_type": "url"}},
+                {"term": {"owner": "alice"}},
+            ],
+            "must_not": [
+                {"term": {"document_id": "stable-url-id"}},
+                {"exists": {"field": "web_source_id"}},
+            ],
+        }
+    }
+    write_client.delete.assert_awaited_once_with(
+        index="test-index", id="legacy-chat-chunk", refresh=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_url_reconciliation_preserves_legacy_chunks_when_replacement_fails(monkeypatch):
+    """An indexing failure must leave the prior URL content available."""
+    processor, user_client = _make_processor_with_mocks()
+    write_client = AsyncMock()
+    write_client.delete = AsyncMock(return_value={"result": "deleted"})
+    _patch_embedding_pipeline(monkeypatch, chunk_count=1, write_client=write_client)
+    processor.check_document_exists = AsyncMock(return_value=False)
+    user_client.search = AsyncMock(
+        return_value={"_scroll_id": None, "hits": {"hits": [{"_id": "legacy-chunk"}]}}
+    )
+
+    async def fail_embeddings(*_args, **_kwargs):
+        raise RuntimeError("embedding unavailable")
+
+    monkeypatch.setattr("services.llm_gateway.embeddings", fail_embeddings)
+
+    with pytest.raises(RuntimeError, match="embedding unavailable"):
+        await processor.process_document_standard(
+            file_path="unused.txt",
+            file_hash="stable-url-id",
+            document_id="stable-url-id",
+            reconcile_source_url=True,
+            source_url="https://example.test/page",
+            connector_type="url",
+            owner_user_id="alice",
+        )
+
+    write_client.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_url_reconciliation_deletes_legacy_chunks_after_indexing(monkeypatch):
+    """A new stable URL document is published before legacy cleanup begins."""
+    processor, user_client = _make_processor_with_mocks()
+    events: list[str] = []
+    write_client = AsyncMock()
+
+    async def delete(**_kwargs):
+        events.append("delete")
+        return {"result": "deleted"}
+
+    async def search(**kwargs):
+        query = kwargs["body"]["query"]
+        filters = query.get("bool", {}).get("filter", [])
+        if filters and filters[0] == {"term": {"source_url": "https://example.test/page"}}:
+            return {"_scroll_id": None, "hits": {"hits": [{"_id": "legacy-chunk"}]}}
+        return {"_scroll_id": None, "hits": {"hits": []}}
+
+    class Writer:
+        async def index_chunks(self, _context, _chunks, *, final):
+            assert final is True
+            events.append("index")
+            return {"indexed_chunks": 1}
+
+    write_client.delete = AsyncMock(side_effect=delete)
+    _patch_embedding_pipeline(monkeypatch, chunk_count=1, write_client=write_client)
+    processor.check_document_exists = AsyncMock(return_value=False)
+    user_client.search = AsyncMock(side_effect=search)
+    processor.document_service.document_index_writer = Writer()
+
+    result = await processor.process_document_standard(
+        file_path="unused.txt",
+        file_hash="stable-url-id",
+        document_id="stable-url-id",
+        reconcile_source_url=True,
+        source_url="https://example.test/page",
+        connector_type="url",
+        owner_user_id="alice",
+    )
+
+    assert result["status"] == "indexed"
+    assert events == ["index", "delete"]
 
 
 @pytest.mark.asyncio
@@ -145,6 +275,7 @@ async def test_stale_chunks_cleared_before_reindex(monkeypatch):
     opensearch_client.search = AsyncMock(side_effect=_search)
     opensearch_client.delete = AsyncMock(side_effect=_delete)
     processor.document_service.document_index_writer = _FakeDocumentIndexWriter()
+    before_index_write = AsyncMock()
 
     with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp:
         tmp.write(b"hello world")
@@ -157,6 +288,7 @@ async def test_stale_chunks_cleared_before_reindex(monkeypatch):
             owner_user_id="alice",
             original_filename="renamed.txt",
             connector_type="sharepoint",
+            before_index_write=before_index_write,
         )
     finally:
         Path(tmp_path).unlink(missing_ok=True)
@@ -193,10 +325,44 @@ async def test_stale_chunks_cleared_before_reindex(monkeypatch):
     assert index_call["context"].filename == "renamed.txt"
     assert len(index_call["chunks"]) == 3
     assert index_call["final"] is True
+    assert before_index_write.await_count == 1
 
     # 5) delete_by_query must NEVER be used (DLS would silently filter it).
     if hasattr(opensearch_client, "delete_by_query"):
         opensearch_client.delete_by_query.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_source_deletion_guard_aborts_before_cleanup_or_indexing(monkeypatch):
+    """A source deleted mid-crawl must not be recreated by this page write."""
+    processor, opensearch_client = _make_processor_with_mocks()
+    _patch_embedding_pipeline(monkeypatch, chunk_count=1, write_client=opensearch_client)
+    # The document-exists check runs before the source-deletion guard. Return
+    # no existing document there, then verify the later stale-cleanup search
+    # never starts.
+    opensearch_client.search = AsyncMock(return_value={"hits": {"hits": []}})
+    index_chunks = AsyncMock()
+    processor.document_service.document_index_writer = MagicMock(index_chunks=index_chunks)
+    before_index_write = AsyncMock(side_effect=RuntimeError("Website source is deleting"))
+
+    with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp:
+        tmp.write(b"hello world")
+        tmp_path = tmp.name
+
+    try:
+        with pytest.raises(RuntimeError, match="source is deleting"):
+            await processor.process_document_standard(
+                file_path=tmp_path,
+                file_hash="abc123",
+                owner_user_id="alice",
+                before_index_write=before_index_write,
+            )
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
+
+    before_index_write.assert_awaited_once()
+    opensearch_client.search.assert_awaited_once()
+    index_chunks.assert_not_awaited()
 
 
 @pytest.mark.asyncio

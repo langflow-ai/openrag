@@ -63,6 +63,7 @@ from .models import (
     SearchFilters,
     SearchResponse,
     SearchResult,
+    SearchWarning,
     SettingsResponse,
     SettingsUpdateOptions,
     SettingsUpdateResponse,
@@ -72,7 +73,7 @@ from .models import (
     UpdateKnowledgeFilterOptions,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.8.2"
 
 __all__ = [
     # Main client
@@ -100,6 +101,7 @@ __all__ = [
     "Source",
     "SearchResponse",
     "SearchResult",
+    "SearchWarning",
     "SearchFilters",
     "IngestResponse",
     "DeleteDocumentResponse",

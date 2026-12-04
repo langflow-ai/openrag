@@ -2,9 +2,12 @@ import asyncio
 import mimetypes
 import os
 import time
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Literal
 
 from config.settings import clients, get_embedding_model, get_index_name, get_openrag_config
+from observability.spans import trace_root, trace_span
+from services.search_cache import invalidate_corpus_caches
 from session_manager import AnonymousUser
 from utils.document_processing import (
     extract_relevant,
@@ -32,6 +35,32 @@ DOCLING_PARSER_LABEL = "Docling Serve 1.20.0"
 TEXT_PARSER_LABEL = "Text Parser"
 
 DUPLICATE_FILENAME_WARNING = "A file with this name already exists."
+
+
+def _docling_counts(doc: Any) -> dict[str, int]:
+    """What Docling produced, for the parse span: element counts, never text."""
+    if not isinstance(doc, dict):
+        return {}
+    return {key: len(doc.get(key) or ()) for key in ("pages", "texts", "tables", "pictures")}
+
+
+def _chunk_type_counts(chunks: list[dict]) -> dict[str, int]:
+    """Chunk count, and per type (text/table/picture) where non-zero."""
+    counts: dict[str, int] = {"chunks": len(chunks)}
+    for chunk in chunks:
+        key = f"chunks_{chunk.get('type') or 'unknown'}"
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _prompt_tokens(response: Any) -> int:
+    """Input tokens an embedding response reports, or 0."""
+    usage = response.get("usage") if isinstance(response, dict) else None
+    if not isinstance(usage, dict):
+        return 0
+    tokens = usage.get("prompt_tokens") or usage.get("total_tokens") or 0
+    return tokens if isinstance(tokens, int) else 0
+
 
 # Both outcomes finish the file the same way — SKIPPED, counted successful,
 # duplicate warning — but only "skip" means a document with this name is
@@ -268,6 +297,7 @@ class TaskProcessor:
         allow_anonymous_delete: bool,
         shared: bool = False,
         claim_holder: str | None = None,
+        file_task: FileTask | None = None,
     ) -> Literal["proceed", "skip", "skip_in_flight", "replaced"]:
         """Single duplicate-filename policy shared by every processor.
 
@@ -296,6 +326,10 @@ class TaskProcessor:
 
         ``allow_anonymous_delete`` is handed to ``delete_document_by_filename``
         and, like there, has no default: see that docstring.
+
+        On replace, the filters the old chunks belonged to are merged into
+        ``file_task.filter_ids`` before they are deleted, so the replacement
+        keeps its memberships.
         """
         if claim_holder is not None and not filename_claims.claim(
             claim_holder, filename, owner_user_id=owner_user_id, shared=shared
@@ -310,6 +344,10 @@ class TaskProcessor:
             return "skip"
 
         logger.info(f"Replacing existing document: {filename}")
+        if file_task is not None:
+            from services.collection_membership import carry_over_memberships
+
+            await carry_over_memberships(file_task, filename, owner_user_id)
         deleted = await self.delete_document_by_filename(
             filename,
             opensearch_client,
@@ -530,6 +568,16 @@ class TaskProcessor:
         ocr: bool | None = None,
         picture_descriptions: bool | None = None,
         shared: bool = False,
+        document_id: str | None = None,
+        replace_existing: bool = False,
+        reconcile_source_url: bool = False,
+        source_url: str | None = None,
+        web_source_id: str | None = None,
+        web_page_id: str | None = None,
+        web_page_depth: int | None = None,
+        root_source_url: str | None = None,
+        canonical_url: str | None = None,
+        before_index_write: Callable[[], Awaitable[object]] | None = None,
     ):
         """
         Standard processing pipeline for non-Langflow processors:
@@ -560,227 +608,372 @@ class TaskProcessor:
         if chunk_overlap is None:
             chunk_overlap = config.knowledge.chunk_overlap
 
-        # Get user's OpenSearch client with JWT for OIDC auth
-        opensearch_client = self.document_service.session_manager.get_user_opensearch_client(
-            owner_user_id, jwt_token
-        )
-
-        # Check if already exists
-        if await self.check_document_exists(file_hash, opensearch_client):
-            return {"status": "unchanged", "id": file_hash}
-
-        logger.info(
-            "Processing document with embedding model",
-            embedding_model=embedding_model,
-            file_hash=file_hash,
-        )
-
-        # Check if this is a .txt or .md file - use simple processing instead of docling
+        stable_document_id = document_id or file_hash
         file_ext = os.path.splitext(file_path)[1].lower()
 
-        if file_ext in (".txt", ".md"):
-            # Simple text file processing without docling
-            logger.info(
-                "Processing as plain text file (bypassing docling)",
-                file_path=file_path,
-                file_hash=file_hash,
-            )
-            slim_doc = process_text_file(file_path)
-            slim_doc["parser"] = TEXT_PARSER_LABEL
-        else:
-            full_doc = await self.docling_service.convert_file(
-                file_path,
-                user_id=owner_user_id,
-                auth_header=jwt_token,
-                ocr=ocr,
-                picture_descriptions=picture_descriptions,
-            )
-            slim_doc = extract_relevant(full_doc)
-            slim_doc["parser"] = DOCLING_PARSER_LABEL
+        # One trace per file, with a span per stage; no-ops while tracing is off.
+        with trace_root(
+            "ingest.file",
+            user_id=owner_user_id,
+            tags=["ingest_path:openrag", f"connector:{connector_type}"],
+            attributes={
+                "document_id": stable_document_id,
+                "ingest_path": "openrag",
+                "connector_type": connector_type,
+                "embedding_model": embedding_model,
+                "embedding_provider": embedding_provider,
+                "file.extension": file_ext or None,
+                "file.size": file_size,
+                "sample_data": is_sample_data or None,
+            },
+        ) as ingest_trace:
+            ingest_trace.set_content(filename=original_filename or os.path.basename(file_path))
 
-        # Override filename with original_filename if provided
-        if original_filename:
-            slim_doc["filename"] = original_filename
+            # Get user's OpenSearch client with JWT for OIDC auth
+            opensearch_client = self.document_service.session_manager.get_user_opensearch_client(
+                owner_user_id, jwt_token
+            )
+            legacy_chunk_ids: list[str] = []
 
-        if chunk_size is not None:
-            try:
-                cs = int(chunk_size)
-            except (TypeError, ValueError):
-                cs = 0
-            if cs > 0:
+            if reconcile_source_url and source_url and owner_user_id:
+                # URL documents used to derive their ID from temporary-file content.
+                # Stage only this user's older chunks. They are deleted only once
+                # a stable replacement has been confirmed or indexed successfully.
+                from utils.opensearch_delete import collect_visible_document_ids
+
+                legacy_chunk_ids = await collect_visible_document_ids(
+                    opensearch_client,
+                    index=get_index_name(),
+                    query={
+                        "bool": {
+                            "filter": [
+                                {"term": {"source_url": source_url}},
+                                {"term": {"connector_type": connector_type}},
+                                {"term": {"owner": owner_user_id}},
+                            ],
+                            "must_not": [
+                                {"term": {"document_id": stable_document_id}},
+                                {"exists": {"field": "web_source_id"}},
+                            ],
+                        }
+                    },
+                )
+
+            async def delete_legacy_chunks() -> None:
+                if not legacy_chunk_ids:
+                    return
                 try:
-                    co = int(chunk_overlap) if chunk_overlap is not None else 0
-                except (TypeError, ValueError):
-                    co = 0
-                if co < cs:
-                    slim_doc["chunks"] = resplit_chunks_character_windows(
-                        slim_doc["chunks"], cs, max(0, co)
+                    from utils.opensearch_delete import delete_document_ids
+
+                    write_client = clients.opensearch
+                    if write_client is None:
+                        raise RuntimeError("Backend OpenSearch write client is unavailable")
+                    await delete_document_ids(
+                        write_client,
+                        index=get_index_name(),
+                        document_ids=legacy_chunk_ids,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to clear replaced legacy URL chunks",
+                        document_id=stable_document_id,
+                        error=str(exc),
                     )
 
-        # Filter out chunks with empty or whitespace-only text before generating embeddings.
-        # This ensures the length of chunks matches the length of the embeddings array,
-        # since chunk_texts_for_embeddings also drops empty texts.
-        slim_doc["chunks"] = [c for c in slim_doc["chunks"] if c.get("text") and c["text"].strip()]
+            # URL sources own normalized-content deduplication. A page re-sync
+            # deliberately replaces chunks under its stable document ID.
+            if not replace_existing and await self.check_document_exists(
+                stable_document_id, opensearch_client
+            ):
+                await delete_legacy_chunks()
+                ingest_trace.set(status="unchanged")
+                return {"status": "unchanged", "id": stable_document_id}
 
-        litellm_embedding_model = (
-            await self.models_service.get_litellm_model_name(
-                embedding_model,
-                provider=embedding_provider,
-            )
-            if self.models_service is not None
-            else embedding_model
-        )
-
-        litellm_model_lower = litellm_embedding_model.lower() if litellm_embedding_model else ""
-        if "watsonx" in litellm_model_lower:
-            max_tokens = 500
-        elif "ollama" in litellm_model_lower:
-            max_tokens = 2000
-        else:
-            max_tokens = 8000
-
-        # Split any chunks that exceed max_tokens before embedding, ensuring chunks and embeddings align 1-to-1.
-        slim_doc["chunks"] = split_chunks_by_max_tokens(
-            slim_doc["chunks"], max_tokens, litellm_embedding_model
-        )
-        # Re-filter out chunks with empty or whitespace-only text that may have resulted from splitting
-        slim_doc["chunks"] = [c for c in slim_doc["chunks"] if c.get("text") and c["text"].strip()]
-        texts = [c["text"] for c in slim_doc["chunks"]]
-
-        text_batches = chunk_texts_for_embeddings(texts, max_tokens=max_tokens)
-        embeddings = []
-        # Every provider goes through the gateway, not just the aliased ones.
-        # The gateway resolves credentials per call from config; the direct
-        # client resolved them from process-global environment written once per
-        # process, which is never unset when a provider is deconfigured and is
-        # shared by every provider in the process. Gating on "is this provider
-        # aliased?" also meant the correctness of ingestion depended on an
-        # unrelated routing detail.
-        from services.llm_gateway import embeddings as gateway_embeddings
-        from services.llm_gateway import qualified_model_id
-
-        gateway_model = qualified_model_id(embedding_provider, embedding_model)
-
-        for batch in text_batches:
-            response = await gateway_embeddings({"model": gateway_model, "input": batch})
-            data = response.get("data", [])
-            embeddings.extend(
-                [item["embedding"] if isinstance(item, dict) else item.embedding for item in data]
-            )
-
-        if not embeddings or len(embeddings) == 0:
-            logger.error(
-                "No embeddings generated — document may be empty or unreadable",
-                file_hash=file_hash,
+            logger.info(
+                "Processing document with embedding model",
                 embedding_model=embedding_model,
-            )
-            return {"status": "error", "error": "No text content could be extracted from document"}
-
-        from services.document_index_writer import (
-            DocumentIndexChunk,
-            DocumentIndexContext,
-            DocumentIndexWriter,
-        )
-
-        document_index_writer = getattr(self.document_service, "document_index_writer", None)
-        if document_index_writer is None:
-            document_index_writer = DocumentIndexWriter()
-
-        # Clear stale chunks from a prior indexing of this document. Chunks are
-        # stored under ids {file_hash}_{i}; if the new chunk count is lower
-        # than the prior one, trailing chunks would otherwise survive the
-        # writer's idempotent upsert.
-        # DLS-safe: enumerate visible chunk ids with the scoped user client,
-        # then delete concrete ids with the trusted backend client.
-        try:
-            from utils.opensearch_delete import (
-                collect_visible_document_ids,
-                delete_document_ids,
+                file_hash=stable_document_id,
             )
 
-            write_client = clients.opensearch
-            if write_client is None:
-                raise RuntimeError("Backend OpenSearch write client is unavailable")
-
-            stale_chunk_ids = await collect_visible_document_ids(
-                opensearch_client,
-                index=get_index_name(),
-                query={"term": {"document_id": file_hash}},
-            )
-            await delete_document_ids(
-                write_client,
-                index=get_index_name(),
-                document_ids=stale_chunk_ids,
-                refresh=True,
-            )
-        except Exception as e:
-            logger.warning(
-                "Failed to clear stale chunks before re-index; proceeding",
-                file_hash=file_hash,
-                error=str(e),
-            )
-
-        # Owner is always the authenticated uploading/syncing user unless shared=True,
-        # in which case owner fields are omitted so DLS makes the doc visible to all users.
-        owner, owner_name, owner_email = resolve_shared_owner_fields(
-            owner_user_id, owner_name, owner_email, shared
-        )
-        if acl:
-            allowed_users = acl.allowed_users or []
-            allowed_groups = acl.allowed_groups or []
-            allowed_principals = acl.allowed_principals or []
-            allowed_principal_labels = acl.allowed_principal_labels or []
-        else:
-            allowed_users = []
-            allowed_groups = []
-            allowed_principals = []
-            allowed_principal_labels = []
-
-        filename = original_filename if original_filename else slim_doc["filename"]
-        index_context = DocumentIndexContext(
-            document_id=file_hash,
-            filename=filename,
-            mimetype=slim_doc["mimetype"],
-            embedding_model=embedding_model,
-            embedding_provider=embedding_provider,
-            owner=owner,
-            owner_name=owner_name,
-            owner_email=owner_email,
-            file_size=file_size,
-            connector_type=connector_type,
-            allowed_users=allowed_users,
-            allowed_groups=allowed_groups,
-            allowed_principals=allowed_principals,
-            allowed_principal_labels=allowed_principal_labels,
-            is_sample_data=is_sample_data,
-        )
-        parser_name = slim_doc.get("parser")
-        if not parser_name:
+            # Check if this is a .txt or .md file - use simple processing instead of docling
             if file_ext in (".txt", ".md"):
-                parser_name = TEXT_PARSER_LABEL
+                # Simple text file processing without docling
+                logger.info(
+                    "Processing as plain text file (bypassing docling)",
+                    file_path=file_path,
+                    file_hash=file_hash,
+                )
+                with trace_span("ingest.parse", parser=TEXT_PARSER_LABEL) as parse:
+                    slim_doc = process_text_file(file_path)
+                    parse.set(chunks=len(slim_doc["chunks"]))
+                slim_doc["parser"] = TEXT_PARSER_LABEL
             else:
-                parser_name = DOCLING_PARSER_LABEL
+                with trace_span(
+                    "ingest.parse",
+                    parser=DOCLING_PARSER_LABEL,
+                    # Unset per-request options fall back to config, as in Docling.
+                    ocr=ocr if ocr is not None else getattr(config.knowledge, "ocr", None),
+                    picture_descriptions=picture_descriptions
+                    if picture_descriptions is not None
+                    else getattr(config.knowledge, "picture_descriptions", None),
+                    table_structure=getattr(config.knowledge, "table_structure", None),
+                ) as parse:
+                    full_doc = await self.docling_service.convert_file(
+                        file_path,
+                        user_id=owner_user_id,
+                        auth_header=jwt_token,
+                        ocr=ocr,
+                        picture_descriptions=picture_descriptions,
+                    )
+                    parse.set(**_docling_counts(full_doc))
+                with trace_span("ingest.extract") as extract:
+                    slim_doc = extract_relevant(full_doc)
+                    extract.set(**_chunk_type_counts(slim_doc["chunks"]))
+                slim_doc["parser"] = DOCLING_PARSER_LABEL
+            ingest_trace.set(mimetype=slim_doc.get("mimetype"))
 
-        chunk_metadata = {"parser": parser_name}
-        if chunk_size is not None:
-            chunk_metadata["chunk_size"] = chunk_size
-        if chunk_overlap is not None:
-            chunk_metadata["chunk_overlap"] = chunk_overlap
-        if connector_file_id:
-            chunk_metadata["connector_file_id"] = connector_file_id
+            # Override filename with original_filename if provided
+            if original_filename:
+                slim_doc["filename"] = original_filename
 
-        index_chunks = [
-            DocumentIndexChunk(
-                chunk_id=f"{file_hash}_{i}",
-                text=chunk["text"],
-                vector=vect,
-                page=chunk["page"],
-                metadata=chunk_metadata,
+            if chunk_size is not None:
+                try:
+                    cs = int(chunk_size)
+                except (TypeError, ValueError):
+                    cs = 0
+                if cs > 0:
+                    try:
+                        co = int(chunk_overlap) if chunk_overlap is not None else 0
+                    except (TypeError, ValueError):
+                        co = 0
+                    if co < cs:
+                        with trace_span(
+                            "ingest.resplit",
+                            chunk_size=cs,
+                            chunk_overlap=max(0, co),
+                            chunks_in=len(slim_doc["chunks"]),
+                        ) as resplit:
+                            slim_doc["chunks"] = resplit_chunks_character_windows(
+                                slim_doc["chunks"], cs, max(0, co)
+                            )
+                            resplit.set(chunks_out=len(slim_doc["chunks"]))
+
+            litellm_embedding_model = (
+                await self.models_service.get_litellm_model_name(
+                    embedding_model,
+                    provider=embedding_provider,
+                )
+                if self.models_service is not None
+                else embedding_model
             )
-            for i, (chunk, vect) in enumerate(zip(slim_doc["chunks"], embeddings, strict=True))
-        ]
-        await document_index_writer.index_chunks(index_context, index_chunks, final=True)
-        return {"status": "indexed", "id": file_hash}
+
+            litellm_model_lower = litellm_embedding_model.lower() if litellm_embedding_model else ""
+            if "watsonx" in litellm_model_lower:
+                max_tokens = 500
+            elif "ollama" in litellm_model_lower:
+                max_tokens = 2000
+            else:
+                max_tokens = 8000
+
+            with trace_span(
+                "ingest.token_cap", max_tokens=max_tokens, chunks_in=len(slim_doc["chunks"])
+            ) as token_cap:
+                # Filter out chunks with empty or whitespace-only text before generating embeddings.
+                # This ensures the length of chunks matches the length of the embeddings array,
+                # since chunk_texts_for_embeddings also drops empty texts.
+                slim_doc["chunks"] = [
+                    c for c in slim_doc["chunks"] if c.get("text") and c["text"].strip()
+                ]
+                non_empty = len(slim_doc["chunks"])
+
+                # Split any chunks that exceed max_tokens before embedding, ensuring chunks and embeddings align 1-to-1.
+                slim_doc["chunks"] = split_chunks_by_max_tokens(
+                    slim_doc["chunks"], max_tokens, litellm_embedding_model
+                )
+                # Re-filter out chunks with empty or whitespace-only text that may have resulted from splitting
+                slim_doc["chunks"] = [
+                    c for c in slim_doc["chunks"] if c.get("text") and c["text"].strip()
+                ]
+                token_cap.set(non_empty=non_empty, chunks_out=len(slim_doc["chunks"]))
+            texts = [c["text"] for c in slim_doc["chunks"]]
+
+            text_batches = chunk_texts_for_embeddings(
+                texts, max_tokens=max_tokens, model=litellm_embedding_model
+            )
+            embeddings = []
+            # Every provider goes through the gateway, not just the aliased ones.
+            # The gateway resolves credentials per call from config; the direct
+            # client resolved them from process-global environment written once per
+            # process, which is never unset when a provider is deconfigured and is
+            # shared by every provider in the process. Gating on "is this provider
+            # aliased?" also meant the correctness of ingestion depended on an
+            # unrelated routing detail.
+            from services.llm_gateway import embeddings as gateway_embeddings
+            from services.llm_gateway import qualified_model_id
+
+            gateway_model = qualified_model_id(embedding_provider, embedding_model)
+
+            with trace_span("ingest.embed", batches=len(text_batches), inputs=len(texts)) as embed:
+                prompt_tokens = 0
+                for batch in text_batches:
+                    response = await gateway_embeddings({"model": gateway_model, "input": batch})
+                    data = response.get("data", [])
+                    embeddings.extend(
+                        [
+                            item["embedding"] if isinstance(item, dict) else item.embedding
+                            for item in data
+                        ]
+                    )
+                    prompt_tokens += _prompt_tokens(response)
+                embed.set(
+                    vectors=len(embeddings),
+                    dimensions=len(embeddings[0]) if embeddings else None,
+                    prompt_tokens=prompt_tokens or None,
+                )
+
+            if not embeddings or len(embeddings) == 0:
+                logger.error(
+                    "No embeddings generated — document may be empty or unreadable",
+                    file_hash=file_hash,
+                    embedding_model=embedding_model,
+                )
+                ingest_trace.fail("NoEmbeddings")
+                return {
+                    "status": "error",
+                    "error": "No text content could be extracted from document",
+                }
+
+            from services.document_index_writer import (
+                DocumentIndexChunk,
+                DocumentIndexContext,
+                DocumentIndexWriter,
+            )
+
+            document_index_writer = getattr(self.document_service, "document_index_writer", None)
+            if document_index_writer is None:
+                document_index_writer = DocumentIndexWriter()
+
+            # Owner is always the authenticated uploading/syncing user unless shared=True,
+            # in which case owner fields are omitted so DLS makes the doc visible to all users.
+            owner, owner_name, owner_email = resolve_shared_owner_fields(
+                owner_user_id, owner_name, owner_email, shared
+            )
+            if acl:
+                allowed_users = acl.allowed_users or []
+                allowed_groups = acl.allowed_groups or []
+                allowed_principals = acl.allowed_principals or []
+                allowed_principal_labels = acl.allowed_principal_labels or []
+            else:
+                allowed_users = []
+                allowed_groups = []
+                allowed_principals = []
+                allowed_principal_labels = []
+
+            filename = original_filename if original_filename else slim_doc["filename"]
+            index_context = DocumentIndexContext(
+                document_id=stable_document_id,
+                filename=filename,
+                mimetype=slim_doc["mimetype"],
+                embedding_model=embedding_model,
+                embedding_provider=embedding_provider,
+                owner=owner,
+                owner_name=owner_name,
+                owner_email=owner_email,
+                file_size=file_size,
+                connector_type=connector_type,
+                source_url=source_url,
+                record_kind="web_page" if web_source_id else None,
+                web_source_id=web_source_id,
+                web_page_id=web_page_id,
+                web_page_depth=web_page_depth,
+                root_source_url=root_source_url,
+                canonical_url=canonical_url,
+                allowed_users=allowed_users,
+                allowed_groups=allowed_groups,
+                allowed_principals=allowed_principals,
+                allowed_principal_labels=allowed_principal_labels,
+                is_sample_data=is_sample_data,
+            )
+            parser_name = slim_doc.get("parser")
+            if not parser_name:
+                if file_ext in (".txt", ".md"):
+                    parser_name = TEXT_PARSER_LABEL
+                else:
+                    parser_name = DOCLING_PARSER_LABEL
+
+            chunk_metadata = {"parser": parser_name}
+            if chunk_size is not None:
+                chunk_metadata["chunk_size"] = chunk_size
+            if chunk_overlap is not None:
+                chunk_metadata["chunk_overlap"] = chunk_overlap
+            if connector_file_id:
+                chunk_metadata["connector_file_id"] = connector_file_id
+
+            index_chunks = [
+                DocumentIndexChunk(
+                    chunk_id=f"{stable_document_id}_{i}",
+                    text=chunk["text"],
+                    vector=vect,
+                    page=chunk["page"],
+                    metadata=chunk_metadata,
+                )
+                for i, (chunk, vect) in enumerate(zip(slim_doc["chunks"], embeddings, strict=True))
+            ]
+
+            with trace_span("ingest.index") as index:
+                # This guard is intentionally outside the stale-cleanup handler.
+                # A URL source can be deleted while its crawl is still processing;
+                # in that case indexing must stop rather than recreating chunks for
+                # the deleted source.
+                if before_index_write is not None:
+                    await before_index_write()
+
+                # Clear stale chunks from a prior indexing of this document. Chunks are
+                # stored under ids {file_hash}_{i}; if the new chunk count is lower
+                # than the prior one, trailing chunks would otherwise survive the
+                # writer's idempotent upsert.
+                # DLS-safe: enumerate visible chunk ids with the scoped user client,
+                # then delete concrete ids with the trusted backend client.
+                try:
+                    from utils.opensearch_delete import (
+                        collect_visible_document_ids,
+                        delete_document_ids,
+                    )
+
+                    write_client = clients.opensearch
+                    if write_client is None:
+                        raise RuntimeError("Backend OpenSearch write client is unavailable")
+
+                    stale_chunk_ids = await collect_visible_document_ids(
+                        opensearch_client,
+                        index=get_index_name(),
+                        query={"term": {"document_id": stable_document_id}},
+                    )
+                    await delete_document_ids(
+                        write_client,
+                        index=get_index_name(),
+                        document_ids=stale_chunk_ids,
+                        refresh=True,
+                    )
+                    index.set(stale_chunks_deleted=len(stale_chunk_ids))
+                except Exception as e:
+                    logger.warning(
+                        "Failed to clear stale chunks before re-index; proceeding",
+                        file_hash=stable_document_id,
+                        error=str(e),
+                    )
+                    index.set(stale_cleanup_failed=True)
+
+                await document_index_writer.index_chunks(index_context, index_chunks, final=True)
+                index.set(chunks_indexed=len(index_chunks))
+
+            await delete_legacy_chunks()
+            ingest_trace.set(status="indexed", chunks=len(index_chunks))
+            return {
+                "status": "indexed",
+                "id": stable_document_id,
+                "chunk_count": len(index_chunks),
+            }
 
     async def process_item(self, upload_task: UploadTask, item: Any, file_task: FileTask) -> None:
         """
@@ -868,6 +1061,7 @@ class DocumentFileProcessor(TaskProcessor):
                 owner_user_id=self.owner_user_id,
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
+                file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
                 self.mark_duplicate_skipped(upload_task, file_task)
@@ -977,6 +1171,7 @@ class ConnectorFileProcessor(TaskProcessor):
         shared: bool | None = False,
         *,
         allow_anonymous_delete: bool,
+        file_versions: dict[str, tuple[str | None, str | None]] | None = None,
     ):
         super().__init__(
             document_service=document_service,
@@ -999,6 +1194,10 @@ class ConnectorFileProcessor(TaskProcessor):
         # to the replace path so an overwrite cannot delete a shared document
         # the user is not allowed to delete.
         self.allow_anonymous_delete = allow_anonymous_delete
+        # {file_id: (etag, modified_time)} as reported by the source listing.
+        # Lets the failed-ingestion registry remember which version of a file
+        # failed, so a file changed at the source is retried.
+        self.file_versions = file_versions or {}
 
     async def _indexed_shared_state(
         self,
@@ -1138,7 +1337,9 @@ class ConnectorFileProcessor(TaskProcessor):
                             },
                         },
                     },
+                    refresh=True,
                 )
+                invalidate_corpus_caches()
             except Exception as e:
                 logger.warning(
                     "Failed to reconcile owner fields for skipped duplicate",
@@ -1147,6 +1348,40 @@ class ConnectorFileProcessor(TaskProcessor):
                 )
 
     async def process_item(self, upload_task: UploadTask, item: str, file_task: FileTask) -> None:
+        await self._process_connector_file(upload_task, item, file_task)
+
+    async def on_file_finished(
+        self, upload_task: UploadTask, item: str, file_task: FileTask
+    ) -> None:
+        """Update the failed-ingestion registry once the file's final status is set.
+
+        TaskService calls this after it has settled the status, so failures it
+        assigns itself (e.g. the ingestion timeout, which cancels process_item
+        while the file is still RUNNING) are recorded too. A FAILED outcome
+        counts toward the retry budget; a COMPLETED one clears any earlier entry.
+        """
+        await self._update_failure_registry(item, file_task)
+
+    async def _update_failure_registry(self, file_id: str, file_task: FileTask) -> None:
+        if not self.user_id or not self.connector_type or self.preview_mode:
+            return
+        from services import failed_ingestion_service
+
+        if file_task.status == TaskStatus.FAILED:
+            await failed_ingestion_service.record_failure(
+                self.user_id,
+                self.connector_type,
+                file_id,
+                file_task.error,
+                filename=file_task.filename if file_task.filename != file_id else None,
+                version=self.file_versions.get(file_id),
+            )
+        elif file_task.status == TaskStatus.COMPLETED:
+            await failed_ingestion_service.clear_failure(self.user_id, self.connector_type, file_id)
+
+    async def _process_connector_file(
+        self, upload_task: UploadTask, item: str, file_task: FileTask
+    ) -> None:
         """Process a connector file using unified methods"""
         file_task.status = TaskStatus.RUNNING
         file_task.updated_at = time.time()
@@ -1212,65 +1447,55 @@ class ConnectorFileProcessor(TaskProcessor):
             # Get file content from connector
             try:
                 document = await connector.get_file_content(file_id)
-            except (FileNotFoundError, ValueError) as e:
-                msg = str(e).lower()
-                if "not found" in msg or "404" in msg:
-                    # File gone at source — remove its indexed chunks by the
-                    # stable connector id (matches both connector_file_id and
-                    # document_id) so it stops appearing in search/chat.
-                    opensearch_client = (
-                        self.document_service.session_manager.get_user_opensearch_client(
-                            self.user_id, self.jwt_token
-                        )
+            except FileNotFoundError as e:
+                # Only an explicit missing-file signal authorizes indexed cleanup.
+                # Invalid scope and transient failures must leave chunks intact.
+                opensearch_client = (
+                    self.document_service.session_manager.get_user_opensearch_client(
+                        self.user_id, self.jwt_token
                     )
-                    try:
-                        deleted_chunks = await self._delete_connector_chunks(
-                            file_id,
-                            opensearch_client,
-                            self.user_id,
-                            shared=await self._resolve_shared(
-                                file_id, opensearch_client, connector_type
-                            ),
-                            connector_type=connector_type,
-                            ignore_errors=False,
-                        )
-                    except Exception:
-                        file_task.status = TaskStatus.FAILED
-                        file_task.error = (
-                            "File no longer exists at source, but removing it "
-                            "from the index failed."
-                        )
-                        file_task.updated_at = time.time()
-                        upload_task.failed_files += 1
-                        return
-
-                    logger.info(
-                        "File no longer exists at source — removed from index",
-                        file_id=file_id,
-                        connection_id=self.connection_id,
-                        deleted_chunks=deleted_chunks,
-                        source_error=str(e),
-                    )
-                    # Successful cleanup: the file is gone at the source and its
-                    # chunks were removed. Mark completed (not skipped) so the
-                    # tasks view does not treat this as a warning. Enhanced
-                    # listing still surfaces this reason so the dialog can show
-                    # it as Removed instead of omitting it like a normal ingest.
-                    file_task.status = TaskStatus.COMPLETED
-                    file_task.error = None
-                    file_task.result = {
-                        "status": "completed",
-                        "reason": "deleted_at_source",
-                        "deleted_chunks": deleted_chunks,
-                        "message": (
-                            f"File no longer exists at source; removed from index "
-                            f"({deleted_chunks} chunk(s) deleted)."
+                )
+                try:
+                    deleted_chunks = await self._delete_connector_chunks(
+                        file_id,
+                        opensearch_client,
+                        self.user_id,
+                        shared=await self._resolve_shared(
+                            file_id, opensearch_client, connector_type
                         ),
-                    }
+                        connector_type=connector_type,
+                        ignore_errors=False,
+                    )
+                except Exception:
+                    file_task.status = TaskStatus.FAILED
+                    file_task.error = (
+                        "File no longer exists at source, but removing it from the index failed."
+                    )
                     file_task.updated_at = time.time()
-                    upload_task.successful_files += 1
+                    upload_task.failed_files += 1
                     return
-                raise
+
+                logger.info(
+                    "File no longer exists at source — removed from index",
+                    file_id=file_id,
+                    connection_id=self.connection_id,
+                    deleted_chunks=deleted_chunks,
+                    source_error=str(e),
+                )
+                file_task.status = TaskStatus.COMPLETED
+                file_task.error = None
+                file_task.result = {
+                    "status": "completed",
+                    "reason": "deleted_at_source",
+                    "deleted_chunks": deleted_chunks,
+                    "message": (
+                        f"File no longer exists at source; removed from index "
+                        f"({deleted_chunks} chunk(s) deleted)."
+                    ),
+                }
+                file_task.updated_at = time.time()
+                upload_task.successful_files += 1
+                return
 
             # Update filename in task once we have it from the connector
             file_task.filename = clean_connector_filename(document.filename, document.mimetype)
@@ -1306,6 +1531,7 @@ class ConnectorFileProcessor(TaskProcessor):
                 shared=shared,
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
+                file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
                 # Only for a real duplicate. The reconcile rewrites owner fields
@@ -1646,6 +1872,7 @@ class S3FileProcessor(TaskProcessor):
                 owner_user_id=self.owner_user_id,
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
+                file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
                 self.mark_duplicate_skipped(upload_task, file_task)
@@ -1742,12 +1969,11 @@ class LangflowFileProcessor(TaskProcessor):
         # Update task status
         file_task.status = TaskStatus.RUNNING
         file_task.updated_at = time.time()
+        original_filename = file_task.filename or os.path.basename(item)
 
         try:
             # Use the ORIGINAL filename stored in file_task (not the transformed temp path)
             # This ensures we check/store the original filename with spaces, etc.
-            original_filename = file_task.filename or os.path.basename(item)
-
             # Check if document with same filename already exists
             opensearch_client = self.session_manager.get_user_opensearch_client(
                 self.owner_user_id, self.jwt_token
@@ -1760,6 +1986,7 @@ class LangflowFileProcessor(TaskProcessor):
                 owner_user_id=self.owner_user_id,
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
+                file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
                 self.mark_duplicate_skipped(upload_task, file_task)
@@ -1890,4 +2117,14 @@ class LangflowFileProcessor(TaskProcessor):
             file_task.error = str(e) or repr(e)
             file_task.updated_at = time.time()
             upload_task.failed_files += 1
+            # Keep the raw service error in backend logs. The task API exposes
+            # a deliberately safe, actionable message instead, so this is the
+            # correlation point for failed onboarding/sample-document ingests.
+            logger.error(
+                "Langflow ingestion task failed",
+                task_id=upload_task.task_id,
+                filename=original_filename,
+                connector_type=self.connector_type,
+                error=file_task.error,
+            )
             raise

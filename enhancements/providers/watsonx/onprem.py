@@ -152,13 +152,13 @@ CREDENTIAL_FIELDS: list[dict[str, Any]] = [
     },
     {
         "key": "ssl_verify",
-        "label": "TLS certificate verification",
+        "label": "Verify TLS certificates",
         "placeholder": "/etc/ssl/certs/openrag-ca.pem",
-        "tooltip": "Verify the cluster certificate using OpenRAG's trust store, or provide "
-        "the backend path to a mounted CA bundle. Disabling verification is for local "
-        "development only.",
+        "tooltip": "Optional backend filesystem path to a mounted CA bundle. Include public "
+        "roots too if this OpenRAG deployment also calls public providers.",
         "required": False,
-        "field_type": "text",
+        # A switch plus a CA path; `default_value` is what "verify" is stored as.
+        "field_type": "tls_verify",
         "options": None,
         "default_value": "true",
     },
@@ -188,6 +188,15 @@ def credential_fields_for_auth_method(auth_method: str) -> frozenset[str]:
     if active is None:
         raise ValueError("Choose a valid watsonx.ai on-prem authentication method")
     return SHARED_CREDENTIAL_FIELDS | active
+
+
+def default_auth_method(stored: Mapping[str, Any] | None) -> str:
+    """The authentication method stored credentials imply when none was recorded.
+
+    A Zen API key means `zen_api_key`; anything else is the username and API
+    key pair, which is also the method the form offers first.
+    """
+    return "zen_api_key" if _values(stored).get("zen_api_key") else "username_api_key"
 
 
 def _values(stored: Mapping[str, Any] | None) -> dict[str, str]:
@@ -714,8 +723,6 @@ async def fetch_models(credentials: Mapping[str, Any]) -> ClusterModels | None:
     catalogue request never fails because the cluster is unreachable; the caller
     keeps whatever it had.
     """
-    import httpx
-
     values = litellm_credentials(credentials)
     api_base = (values.get("api_base") or "").strip()
     header = auth_header(credentials)
@@ -733,6 +740,38 @@ async def fetch_models(credentials: Mapping[str, Any]) -> ClusterModels | None:
     fresh = cached_models()
     if fresh is not None and _models_cache["key"] == key:
         return fresh
+
+    models = await list_cluster_models(credentials)
+    if models is None:
+        return None
+    _models_cache.update(key=key, at=time.monotonic(), value=models)
+    return models
+
+
+async def list_cluster_models(credentials: Mapping[str, Any]) -> ClusterModels | None:
+    """List the cluster's foundation models without touching the cache.
+
+    `fetch_models()` is this plus the TTL cache the catalogue reads. Called
+    directly for credentials that have not been saved yet — the onboarding form
+    asking what a cluster serves — because caching a draft listing would hand
+    an unsaved cluster's models to every picker through `cached_models()`.
+
+    None on any failure, or when the credentials are incomplete.
+    """
+    import httpx
+
+    values = litellm_credentials(credentials)
+    api_base = (values.get("api_base") or "").strip()
+    header = auth_header(credentials)
+    if not api_base or not header:
+        # Debug, not warning: onboarding reaches this on purpose while the
+        # form is still being filled. Presence flags only — never values.
+        logger.debug(
+            "Not listing models on the watsonx.ai cluster: draft credentials are incomplete",
+            has_cluster_url=bool(api_base),
+            has_credentials=bool(header),
+        )
+        return None
 
     headers = {"Authorization": header, "Accept": "application/json"}
     url = model_specs_url(api_base)
@@ -787,7 +826,6 @@ async def fetch_models(credentials: Mapping[str, Any]) -> ClusterModels | None:
         )
         return None
 
-    _models_cache.update(key=key, at=time.monotonic(), value=models)
     logger.info(
         "Listed models on the watsonx.ai cluster",
         chat=len(models.chat),
@@ -805,9 +843,11 @@ def forget_models() -> None:
 # LiteLLM compatibility
 # --------------------------------------------------------------------------
 
-#: Modules that bound `_get_api_params` at import time. Patching
-#: `common_utils._get_api_params` alone would miss all of them.
+#: Watsonx call modules bind either the private (pre-1.106) or public
+#: (1.106+) parameter helper at import time. Patching common_utils alone would
+#: miss those bound references.
 _API_PARAM_CALL_SITES = (
+    "litellm.llms.watsonx.common_utils",
     "litellm.llms.watsonx.chat.handler",
     "litellm.llms.watsonx.embed.transformation",
     "litellm.llms.watsonx.completion.transformation",
@@ -853,7 +893,15 @@ def install_litellm_compatibility() -> None:
         )
         return
 
-    original_get_api_params = common_utils._get_api_params
+    original_get_api_params = getattr(common_utils, "get_api_params", None) or getattr(
+        common_utils, "_get_api_params", None
+    )
+    if original_get_api_params is None:
+        logger.warning(
+            "Could not find LiteLLM's watsonx parameter helper; scope-less "
+            "on-prem calls will remain unsupported"
+        )
+        return
     watsonx_error = common_utils.WatsonXAIError
 
     def _get_api_params_allowing_no_scope(params: dict, model: str | None = None):
@@ -881,14 +929,15 @@ def install_litellm_compatibility() -> None:
     patched = []
     for module_name in _API_PARAM_CALL_SITES:
         try:
-            module = cast(Any, __import__(module_name, fromlist=["_get_api_params"]))
+            module = cast(Any, __import__(module_name, fromlist=["get_api_params"]))
         except Exception:
             continue
-        current = getattr(module, "_get_api_params", None)
-        if current is None or getattr(current, _PATCH_MARKER, False):
-            continue
-        module._get_api_params = _get_api_params_allowing_no_scope
-        patched.append(module_name)
+        for helper_name in ("_get_api_params", "get_api_params"):
+            current = getattr(module, helper_name, None)
+            if current is None or getattr(current, _PATCH_MARKER, False):
+                continue
+            setattr(module, helper_name, _get_api_params_allowing_no_scope)
+            patched.append(f"{module_name}.{helper_name}")
 
     mixin = cast(Any, common_utils.IBMWatsonXMixin)
     if not getattr(mixin._prepare_payload, _PATCH_MARKER, False):

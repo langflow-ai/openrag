@@ -28,10 +28,14 @@ import {
   handleInputKeyDown,
   type ImeCompositionState,
 } from "@/lib/ime-composition";
-import { uploadFileForContext } from "@/lib/upload-utils";
+import { uploadFailureText, uploadFileForContext } from "@/lib/upload-utils";
 import { resolveDisplayName } from "@/lib/user";
 import { cn } from "@/lib/utils";
 import { useGetConversationsQuery } from "../api/queries/useGetConversationsQuery";
+import {
+  getFilterById,
+  latestSavedFilter,
+} from "../api/queries/useGetFilterByIdQuery";
 import { useGetNudgesQuery } from "../api/queries/useGetNudgesQuery";
 import { useGetSettingsQuery } from "../api/queries/useGetSettingsQuery";
 import { AssistantMessage } from "./_components/assistant-message";
@@ -154,6 +158,58 @@ function ChatPage() {
 
   // Use conversation-specific filter instead of global filter
   const selectedFilter = conversationFilter;
+
+  // The context keeps the filter as it was when picked. Refresh it when this
+  // chat is shown, when the user comes back to the tab, and again before send.
+  const conversationFilterRef = useRef(conversationFilter);
+  conversationFilterRef.current = conversationFilter;
+  const setConversationFilterRef = useRef(setConversationFilter);
+  setConversationFilterRef.current = setConversationFilter;
+  const conversationFilterId = conversationFilter?.id;
+  const sendGenerationRef = useRef(0);
+  const seenConversationIdRef = useRef(currentConversationId);
+  if (seenConversationIdRef.current !== currentConversationId) {
+    seenConversationIdRef.current = currentConversationId;
+    sendGenerationRef.current += 1;
+    setLoading(false);
+  }
+  useEffect(() => {
+    if (!conversationFilterId) return;
+    let cancelled = false;
+    let requestId = 0;
+    const refresh = () => {
+      const refreshId = ++requestId;
+      void getFilterById(conversationFilterId).then((fresh) => {
+        const current = conversationFilterRef.current;
+        if (
+          cancelled ||
+          refreshId !== requestId ||
+          !fresh ||
+          current?.id !== fresh.id
+        ) {
+          return;
+        }
+        if (
+          fresh.query_data !== current.query_data ||
+          fresh.name !== current.name
+        ) {
+          setConversationFilterRef.current(fresh);
+        }
+      });
+    };
+    refresh();
+    const onFocus = () => refresh();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [conversationFilterId]);
 
   // Parse the conversation filter data
   const parsedFilterData = useMemo(() => {
@@ -343,11 +399,12 @@ function ChatPage() {
       setChatError(true);
       const errorMessage: Message = {
         role: "assistant",
-        content: `❌ Failed to process document. Please try again.`,
+        content: `❌ ${uploadFailureText(error)}`,
         timestamp: new Date(),
         error: true,
       };
       setMessages((prev) => [...prev.slice(0, -1), errorMessage]);
+      return { type: "failed" as const };
     } finally {
       setIsUploading(false);
       setLoading(false);
@@ -372,6 +429,7 @@ function ChatPage() {
   // Explicitly handle external new conversation trigger
   useEffect(() => {
     const handleNewConversation = () => {
+      sendGenerationRef.current += 1;
       // Abort any in-flight streaming so it doesn't bleed into new chat
       abortStream();
       // Reset chat UI even if context state was already 'new'
@@ -687,17 +745,44 @@ function ChatPage() {
     },
   );
 
+  const resolveSendScope = async (generation: number) => {
+    const current = conversationFilterRef.current;
+    const filter = await latestSavedFilter(current);
+    if (generation !== sendGenerationRef.current) return null;
+    if (
+      filter &&
+      current &&
+      (filter.query_data !== current.query_data || filter.name !== current.name)
+    ) {
+      setConversationFilterRef.current(filter);
+    }
+    let parsed: {
+      filters?: Parameters<typeof buildSearchPayloadFilters>[0];
+      limit?: number;
+      scoreThreshold?: number;
+    } | null = null;
+    if (filter?.query_data) {
+      try {
+        parsed = JSON.parse(filter.query_data);
+      } catch (error) {
+        console.error("Error parsing filter data:", error);
+      }
+    }
+    return {
+      filter,
+      processedFilters: parsed?.filters
+        ? buildSearchPayloadFilters(parsed.filters)
+        : undefined,
+      limit: parsed?.limit ?? 10,
+      scoreThreshold: parsed?.scoreThreshold ?? 0,
+    };
+  };
+
   const handleSSEStream = async (
     userMessage: Message,
-    previousResponseId?: string,
+    previousResponseId: string | undefined,
+    scope: NonNullable<Awaited<ReturnType<typeof resolveSendScope>>>,
   ) => {
-    // Prepare filters
-    const processedFilters = parsedFilterData?.filters
-      ? (() => {
-          return buildSearchPayloadFilters(parsedFilterData.filters);
-        })()
-      : undefined;
-
     // OpenRAG sidebar thread vs Langflow session are separate:
     // - conversationId keeps the same list entry after errors
     // - previousResponseId is omitted after an error so Langflow starts fresh
@@ -713,10 +798,10 @@ function ChatPage() {
       prompt: userMessage.content,
       previousResponseId: langflowSessionId,
       conversationId: currentConversationId || undefined,
-      filters: processedFilters,
-      filter_id: conversationFilter?.id, // ✅ Add filter_id for this conversation
-      limit: parsedFilterData?.limit ?? 10,
-      scoreThreshold: parsedFilterData?.scoreThreshold ?? 0,
+      filters: scope.processedFilters,
+      filter_id: scope.filter?.id,
+      limit: scope.limit,
+      scoreThreshold: scope.scoreThreshold,
     });
     scrollToBottom({
       animation: "smooth",
@@ -750,8 +835,12 @@ function ChatPage() {
       duration: 1000,
     });
 
+    const generation = sendGenerationRef.current;
+    const scope = await resolveSendScope(generation);
+    if (!scope || generation !== sendGenerationRef.current) return;
+
     if (asyncMode) {
-      await handleSSEStream(userMessage, previousResponseId);
+      await handleSSEStream(userMessage, previousResponseId, scope);
     } else {
       // Original non-streaming logic
       try {
@@ -759,16 +848,11 @@ function ChatPage() {
 
         const requestBody: RequestBody = {
           prompt: userMessage.content,
-          ...(parsedFilterData?.filters
-            ? (() => {
-                const processedFilters = buildSearchPayloadFilters(
-                  parsedFilterData.filters,
-                );
-                return processedFilters ? { filters: processedFilters } : {};
-              })()
+          ...(scope.processedFilters
+            ? { filters: scope.processedFilters }
             : {}),
-          limit: parsedFilterData?.limit ?? 10,
-          scoreThreshold: parsedFilterData?.scoreThreshold ?? 0,
+          limit: scope.limit,
+          scoreThreshold: scope.scoreThreshold,
         };
 
         // Add previous_response_id if we have one for this endpoint
@@ -777,9 +861,8 @@ function ChatPage() {
           requestBody.previous_response_id = currentResponseId;
         }
 
-        // Add filter_id if a filter is selected for this conversation
-        if (conversationFilter) {
-          requestBody.filter_id = conversationFilter.id;
+        if (scope.filter) {
+          requestBody.filter_id = scope.filter.id;
         }
 
         const response = await apiClient.post(
@@ -819,9 +902,9 @@ function ChatPage() {
             }
 
             // Carry forward the filter association to the new response_id
-            if (conversationFilter && typeof window !== "undefined") {
+            if (scope.filter && typeof window !== "undefined") {
               const newKey = `conversation_filter_${result.response_id}`;
-              localStorage.setItem(newKey, conversationFilter.id);
+              localStorage.setItem(newKey, scope.filter.id);
             }
           }
         } else {
@@ -862,6 +945,14 @@ function ChatPage() {
     if (uploadedFile) {
       const uploadResult = await handleFileUpload(uploadedFile);
       setUploadedFile(null);
+
+      if (
+        uploadResult &&
+        typeof uploadResult === "object" &&
+        uploadResult.type === "failed"
+      ) {
+        return;
+      }
 
       if (uploadResult && typeof uploadResult === "object") {
         // File is being processed asynchronously — don't send the message yet.
@@ -1237,7 +1328,7 @@ export default function ProtectedChatPage() {
           "flex w-full h-full overflow-hidden",
           isCloudBrand && "ibm-chat-page",
           isCloudBrand &&
-            "bg-[var(--chat-surface-bg)] [background-image:linear-gradient(0deg,var(--chat-surface-gradient),transparent_280px)]",
+            "bg-(--chat-surface-bg) bg-[linear-gradient(0deg,var(--chat-surface-gradient),transparent_280px)]",
         )}
       >
         <StickToBottom

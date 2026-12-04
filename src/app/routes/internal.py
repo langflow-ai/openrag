@@ -23,6 +23,7 @@ from api import (
     models,
     nudges,
     oidc,
+    plugin_connectors,
     provider_health,
     router,
     search,
@@ -40,7 +41,7 @@ from api.health import (
     sync_console_component,
 )
 from api.schemas.tasks import ErrorResponse, TaskRetryResponse
-from connectors.registry import get_connector_classes
+from connectors.registry import get_route_connector_classes
 from utils.run_mode_utils import is_run_mode_oss
 
 
@@ -157,10 +158,14 @@ def register_internal_routes(app: FastAPI):
 
     # Search endpoint
     app.add_api_route("/search", search.search, methods=["POST"], tags=["internal"])
+    app.add_api_route("/search/suggest", search.suggest, methods=["POST"], tags=["internal"])
 
     # File listing/search endpoints
     app.add_api_route("/files", files.list_files, methods=["GET"], tags=["internal"])
     app.add_api_route("/files/search", files.search_files, methods=["GET"], tags=["internal"])
+    app.add_api_route(
+        "/files/upload-histogram", files.upload_histogram, methods=["GET"], tags=["internal"]
+    )
 
     # Knowledge Filter endpoints
     app.add_api_route(
@@ -296,10 +301,34 @@ def register_internal_routes(app: FastAPI):
         methods=["DELETE"],
         tags=["internal"],
     )
-    # Per-connector routes (defaults, configure, bucket listing, etc.) — registered before
-    # the generic /{connector_type}/... routes to avoid path shadowing.
-    for cls in get_connector_classes():
+    # Built-ins and enhancements can register provider-specific routes. Customer
+    # plugins only use the host's validated generic routes below.
+    for cls in get_route_connector_classes():
         cls.register_routes(app)
+    app.add_api_route(
+        "/connectors/{connector_type}/plugin-defaults",
+        plugin_connectors.plugin_defaults,
+        methods=["GET"],
+        tags=["internal"],
+    )
+    app.add_api_route(
+        "/connectors/{connector_type}/plugin-test",
+        plugin_connectors.plugin_test,
+        methods=["POST"],
+        tags=["internal"],
+    )
+    app.add_api_route(
+        "/connectors/{connector_type}/plugin-configure",
+        plugin_connectors.plugin_configure,
+        methods=["POST"],
+        tags=["internal"],
+    )
+    app.add_api_route(
+        "/connectors/{connector_type}/{connection_id}/picker/children",
+        plugin_connectors.plugin_picker_children,
+        methods=["GET"],
+        tags=["internal"],
+    )
     app.add_api_route(
         "/connectors/{connector_type}/sync",
         connectors.connector_sync,
@@ -315,6 +344,20 @@ def register_internal_routes(app: FastAPI):
     app.add_api_route(
         "/connectors/{connector_type}/sync-preview",
         connectors.connector_sync_preview,
+        methods=["POST"],
+        tags=["internal"],
+    )
+    # Failed-ingestion registry (list / retry). Static paths, so they must not be
+    # swallowed by a /connectors/{connector_type}/... route registered after them.
+    app.add_api_route(
+        "/connectors/failed-ingestions",
+        connectors.list_failed_ingestions,
+        methods=["GET"],
+        tags=["internal"],
+    )
+    app.add_api_route(
+        "/connectors/failed-ingestions/clear",
+        connectors.clear_failed_ingestions,
         methods=["POST"],
         tags=["internal"],
     )
@@ -392,7 +435,9 @@ def register_internal_routes(app: FastAPI):
 
     # Settings endpoints
     app.add_api_route("/settings", settings.get_settings, methods=["GET"], tags=["internal"])
-    app.add_api_route("/settings", settings.update_settings, methods=["POST"], tags=["internal"])
+    app.add_api_route(
+        "/settings", settings.update_settings_endpoint, methods=["POST"], tags=["internal"]
+    )
     app.add_api_route(
         "/onboarding/state",
         settings.update_onboarding_state,
@@ -462,6 +507,12 @@ def register_internal_routes(app: FastAPI):
     app.add_api_route(
         "/models/watsonx_onprem/spaces",
         models.get_watsonx_onprem_spaces,
+        methods=["POST"],
+        tags=["internal"],
+    )
+    app.add_api_route(
+        "/models/{provider}/discover",
+        models.discover_provider_models,
         methods=["POST"],
         tags=["internal"],
     )

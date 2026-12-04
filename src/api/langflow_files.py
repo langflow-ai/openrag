@@ -6,6 +6,7 @@ from fastapi import Depends, File, Form, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from config.settings import is_langflow_disabled
 from dependencies import (
     get_current_user,
     get_langflow_file_service,
@@ -16,8 +17,13 @@ from dependencies import (
 from session_manager import User
 from utils.file_utils import langflow_safe_filename_and_mimetype
 from utils.logging_config import get_logger
+from utils.upload_limits import UploadTooLarge, read_upload_within_limit, upload_too_large_message
 
 logger = get_logger(__name__)
+
+
+def _langflow_disabled_response() -> JSONResponse:
+    return JSONResponse({"error": "Langflow is disabled"}, status_code=404)
 
 
 class RunIngestionBody(BaseModel):
@@ -39,11 +45,13 @@ async def upload_user_file(
     user: User = Depends(require_permission("knowledge:upload")),
 ):
     """Upload a file to Langflow's Files API"""
+    if is_langflow_disabled():
+        return _langflow_disabled_response()
     try:
         logger.debug("upload_user_file endpoint called")
         logger.debug("Processing file", filename=file.filename, size=file.size)
 
-        content = await file.read()
+        content = await read_upload_within_limit(file)
         # Langflow's docling chokes on text/plain — rename .txt -> .md.
         upload_filename, upload_mimetype = langflow_safe_filename_and_mimetype(
             file.filename, file.content_type
@@ -54,12 +62,16 @@ async def upload_user_file(
         result = await langflow_file_service.upload_user_file(file_tuple, user.jwt_token)
         logger.debug("Upload successful", result=result)
         return JSONResponse(result, status_code=201)
+    except UploadTooLarge as e:
+        message = upload_too_large_message(e.filename, e.size_bytes, e.limit_mb)
+        logger.warning("Upload rejected: file too large", error_type=type(e).__name__)
+        return JSONResponse({"error": message}, status_code=413)
     except Exception as e:
         logger.error("upload_user_file endpoint failed", error_type=type(e).__name__, error=str(e))
         import traceback
 
         logger.error("Full traceback", traceback=traceback.format_exc())
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": "An internal error occurred."}, status_code=500)
 
 
 async def run_ingestion(
@@ -69,6 +81,8 @@ async def run_ingestion(
     user: User = Depends(require_permission("knowledge:upload")),
 ):
     """Run a Langflow ingestion flow"""
+    if is_langflow_disabled():
+        return _langflow_disabled_response()
     if not body.file_paths and not body.file_ids:
         return JSONResponse({"error": "Provide file_paths or file_ids"}, status_code=400)
 
@@ -110,7 +124,8 @@ async def run_ingestion(
         )
         return JSONResponse(result)
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        logger.error("run_ingestion endpoint failed", error_type=type(e).__name__, error=str(e))
+        return JSONResponse({"error": "An internal error occurred."}, status_code=500)
 
 
 async def upload_and_ingest_user_file(
@@ -124,6 +139,8 @@ async def upload_and_ingest_user_file(
     user: User = Depends(require_permission("knowledge:upload")),
 ):
     """Upload and ingest a file via Langflow (async background task)"""
+    if is_langflow_disabled():
+        return _langflow_disabled_response()
     try:
         settings = None
         tweaks = None
@@ -141,7 +158,7 @@ async def upload_and_ingest_user_file(
                 return JSONResponse({"error": f"Invalid tweaks JSON: {e}"}, status_code=400)
 
         jwt_token = user.jwt_token
-        content = await file.read()
+        content = await read_upload_within_limit(file)
 
         temp_dir = tempfile.gettempdir()
         safe_filename = file.filename.replace(" ", "_").replace("/", "_")
@@ -181,6 +198,10 @@ async def upload_and_ingest_user_file(
             safe_unlink(temp_path)
             raise
 
+    except UploadTooLarge as e:
+        message = upload_too_large_message(e.filename, e.size_bytes, e.limit_mb)
+        logger.warning("Upload rejected: file too large", error=message)
+        return JSONResponse({"error": message}, status_code=413)
     except Exception as e:
         logger.error("upload_and_ingest_user_file endpoint failed", error=str(e))
         return JSONResponse({"error": str(e)}, status_code=500)
@@ -192,6 +213,8 @@ async def delete_user_files(
     user: User = Depends(get_current_user),
 ):
     """Delete files from Langflow's Files API"""
+    if is_langflow_disabled():
+        return _langflow_disabled_response()
     errors = []
     for fid in body.file_ids:
         try:

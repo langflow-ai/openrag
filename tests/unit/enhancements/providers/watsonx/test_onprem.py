@@ -39,6 +39,22 @@ def _providers(**credentials) -> ProvidersConfig:
     )
 
 
+def _chat_api_params(params: dict[str, Any], model: str):
+    """Call the Watsonx chat module's bound parameter helper.
+
+    LiteLLM renamed this private helper to ``get_api_params`` in 1.106. Test
+    the actual chat call site so the compatibility patch works across both
+    layouts rather than importing either private spelling directly.
+    """
+    from litellm.llms.watsonx.chat import handler
+
+    legacy_helper_name = "_get_api_params"
+    get_api_params = getattr(handler, "get_api_params", None) or getattr(
+        handler, legacy_helper_name
+    )
+    return get_api_params(params=params, model=model)
+
+
 def test_zen_api_key_is_the_base64_cpd_docs_describe() -> None:
     # `echo "<username>:<apikey>" | base64`, which is what the cluster expects
     # after `Authorization: ZenApiKey `.
@@ -208,6 +224,7 @@ def test_the_settings_form_asks_for_cluster_credentials_not_ibm_cloud_ones() -> 
         "project_id",
         "ssl_verify",
     }
+    assert fields["ssl_verify"]["field_type"] == "tls_verify"
     assert fields["ssl_verify"]["default_value"] == "true"
     assert model_catalog.secret_field_keys(PROVIDER) == {"api_key", "zen_api_key"}
 
@@ -246,19 +263,29 @@ def test_an_id_both_watsonx_rows_serve_is_never_handed_to_its_prefix(monkeypatch
     assert split_model_id(model) == (None, model)
 
 
-def test_a_scopeless_cluster_call_carries_no_null_space_id() -> None:
+def test_a_scopeless_cluster_call_carries_no_null_space_id(monkeypatch) -> None:
     """The lightweight engine uses neither a project nor a space.
 
     LiteLLM 1.84 refuses the call locally and, past that, serialises the absent
     space as `"space_id": null`. Both are wrong for that install.
     """
+    for name in (
+        "WATSONX_PROJECT_ID",
+        "WX_PROJECT_ID",
+        "PROJECT_ID",
+        "WATSONX_DEPLOYMENT_SPACE_ID",
+        "WATSONX_SPACE_ID",
+        "WX_SPACE_ID",
+        "SPACE_ID",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
     watsonx_onprem.install_litellm_compatibility()
 
-    from litellm.llms.watsonx.chat.handler import _get_api_params
     from litellm.llms.watsonx.chat.transformation import IBMWatsonXChatConfig
 
-    api_params = _get_api_params(params={}, model="ibm/granite-3-3-8b-instruct")
-    payload = IBMWatsonXChatConfig()._prepare_payload(
+    api_params = _chat_api_params(params={}, model="ibm/granite-3-3-8b-instruct")
+    payload = IBMWatsonXChatConfig().prepare_payload(
         model="ibm/granite-3-3-8b-instruct", api_params=api_params
     )
 
@@ -268,13 +295,12 @@ def test_a_scopeless_cluster_call_carries_no_null_space_id() -> None:
 def test_a_scope_that_is_set_still_reaches_the_cluster() -> None:
     watsonx_onprem.install_litellm_compatibility()
 
-    from litellm.llms.watsonx.chat.handler import _get_api_params
     from litellm.llms.watsonx.chat.transformation import IBMWatsonXChatConfig
 
-    api_params = _get_api_params(
+    api_params = _chat_api_params(
         params={"space_id": "space-1"}, model="ibm/granite-3-3-8b-instruct"
     )
-    payload = IBMWatsonXChatConfig()._prepare_payload(
+    payload = IBMWatsonXChatConfig().prepare_payload(
         model="ibm/granite-3-3-8b-instruct", api_params=api_params
     )
 
@@ -286,13 +312,12 @@ def test_an_explicit_onprem_space_ignores_the_cloud_project_environment(monkeypa
     monkeypatch.setenv("WATSONX_PROJECT_ID", "cloud-project")
     watsonx_onprem.install_litellm_compatibility()
 
-    from litellm.llms.watsonx.chat.handler import _get_api_params
     from litellm.llms.watsonx.chat.transformation import IBMWatsonXChatConfig
 
-    api_params = _get_api_params(
+    api_params = _chat_api_params(
         params={"space_id": "onprem-space"}, model="ibm/granite-3-3-8b-instruct"
     )
-    payload = IBMWatsonXChatConfig()._prepare_payload(
+    payload = IBMWatsonXChatConfig().prepare_payload(
         model="ibm/granite-3-3-8b-instruct", api_params=api_params
     )
 
@@ -671,6 +696,38 @@ def test_auth_method_changes_preserve_the_tls_policy() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "stored, expected",
+    [
+        ({"zen_api_key": "cHJlOmVuY29kZWQ="}, "zen_api_key"),
+        ({"username": "cpduser", "api_key": "APIKEY"}, "username_api_key"),
+        # A blank Zen key is not a Zen key.
+        ({"zen_api_key": "  ", "username": "cpduser"}, "username_api_key"),
+        ({}, "username_api_key"),
+        (None, "username_api_key"),
+    ],
+)
+def test_the_default_auth_method_follows_the_saved_secret(stored, expected) -> None:
+    assert watsonx_onprem.default_auth_method(stored) == expected
+
+
+def test_the_registry_exposes_the_default_auth_method(monkeypatch) -> None:
+    from enhancements.providers import registry
+
+    assert (
+        registry.default_auth_method_for(PROVIDER, {"zen_api_key": "cHJlOmVuY29kZWQ="})
+        == "zen_api_key"
+    )
+    # No hook: nothing to assume.
+    assert registry.default_auth_method_for("openai", {}) is None
+
+    def broken(stored):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(watsonx_onprem, "default_auth_method", broken)
+    assert registry.default_auth_method_for(PROVIDER, {}) is None
+
+
 def test_cleared_optional_credential_is_removed() -> None:
     providers = _providers(
         api_base="https://cpd.example.com",
@@ -980,6 +1037,49 @@ async def test_an_empty_listing_is_treated_as_a_bad_filter_not_an_empty_cluster(
         is None
     )
     assert watsonx_onprem.cached_models() is None
+
+
+@pytest.mark.asyncio
+async def test_draft_discovery_lists_without_caching(monkeypatch, _forget_cluster_models) -> None:
+    """Onboarding lists a cluster before its credentials are saved; that answer
+    must not reach the catalogue through `cached_models()`."""
+
+    class _Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url, headers=None, params=None):
+            return _specs_response(CLUSTER_RESOURCES)
+
+    monkeypatch.setattr("httpx.AsyncClient", _Client)
+    credentials = {"api_base": "https://cpd.example.com", "username": "u", "api_key": "k"}
+
+    models = await watsonx_onprem.list_cluster_models(credentials)
+
+    assert models.chat == ("openai/gpt-oss-120b",)
+    assert models.embedding == ("ibm/slate-30m-english-rtrvr",)
+    assert watsonx_onprem.cached_models() is None
+
+    await watsonx_onprem.fetch_models(credentials)
+    assert watsonx_onprem.cached_models() == models
+
+
+@pytest.mark.asyncio
+async def test_draft_discovery_with_incomplete_credentials_makes_no_request(
+    monkeypatch,
+) -> None:
+    def _explode(**kwargs):
+        raise AssertionError("no HTTP call should be made")
+
+    monkeypatch.setattr("httpx.AsyncClient", _explode)
+
+    assert await watsonx_onprem.list_cluster_models({"api_base": "https://cpd.example.com"}) is None
 
 
 @pytest.mark.asyncio

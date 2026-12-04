@@ -12,6 +12,7 @@ from config.settings import get_openrag_config
 from dependencies import (
     get_current_user,
     get_document_service,
+    get_knowledge_filter_service,
     get_langflow_file_service,
     get_rbac_service,
     get_session_manager,
@@ -21,33 +22,88 @@ from dependencies import (
 from session_manager import User
 from utils.ingest_preview_flag import is_ingest_preview_enabled
 from utils.logging_config import get_logger
+from utils.upload_limits import UploadTooLarge, read_upload_within_limit
 
 logger = get_logger(__name__)
 
 
+def _form_str(value) -> str | None:
+    """A real form string. A direct call leaves FastAPI's Form default in place."""
+    return value if isinstance(value, str) else None
+
+
+def _rejected_uploads(raw: str | None) -> list[tuple[str, int]]:
+    """Files the client kept out of the body because they exceed the limit."""
+    if not isinstance(raw, str) or not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    rejections: list[tuple[str, int]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("filename")
+        size = item.get("size")
+        if isinstance(name, str) and name and isinstance(size, int) and size >= 0:
+            rejections.append((name, size))
+    return rejections
+
+
+def _rejection_only_response(task_service, user_id: str, rejections: list[tuple[str, int]]):
+    if not rejections:
+        return None
+    task_id = task_service.record_rejected_uploads(user_id, rejections)
+    return JSONResponse(
+        {
+            "task_id": task_id,
+            "message": f"{len(rejections)} file(s) were over the upload limit",
+            "file_count": 0,
+            "preview_mode": False,
+        },
+        status_code=202,
+    )
+
+
 async def upload_ingest_router(
     request: Request,
-    file: list[UploadFile] = File(...),
+    file: list[UploadFile] | None = File(None),
     session_id: str | None = Form(None),
+    existing_task_id: str | None = Form(None),
+    rejected_files: str | None = Form(None),
     settings_json: str | None = Form(None, alias="settings"),
     tweaks_json: str | None = Form(None, alias="tweaks"),
     replace_duplicates: str = Form("true"),
     create_filter: str = Form("false"),
     preview: str = Form("false"),
+    filter_ids: list[str] | None = Form(None),
     document_service=Depends(get_document_service),
     langflow_file_service=Depends(get_langflow_file_service),
     session_manager=Depends(get_session_manager),
     task_service=Depends(get_task_service),
     user: User = Depends(get_current_user),
     rbac=Depends(get_rbac_service),
+    knowledge_filter_service=Depends(get_knowledge_filter_service),
 ):
     """
     Router endpoint that automatically routes upload requests based on configuration.
 
     - If DISABLE_INGEST_WITH_LANGFLOW is True: uses traditional OpenRAG upload
     - If DISABLE_INGEST_WITH_LANGFLOW is False (default): uses Langflow upload-ingest via task service
+
+    ``filter_ids`` (a repeated form field) names saved knowledge filters the
+    uploaded files join once the task completes. Each must exist and be
+    editable by the caller; otherwise the request is rejected before a task
+    is created.
     """
-    disable_ingest_with_langflow = get_openrag_config().knowledge.disable_ingest_with_langflow
+    from config.settings import is_langflow_disabled
+
+    disable_ingest_with_langflow = (
+        get_openrag_config().knowledge.disable_ingest_with_langflow or is_langflow_disabled()
+    )
     requested_preview = preview.lower() == "true"
     preview_mode = requested_preview and is_ingest_preview_enabled()
     if requested_preview and not preview_mode:
@@ -65,11 +121,30 @@ async def upload_ingest_router(
     allow_anonymous_delete = await has_effective_permission(
         request, user, rbac, "knowledge:delete:anonymous"
     )
+    upload_files = file or []
+    existing_task_id = _form_str(existing_task_id)
+    rejections = _rejected_uploads(rejected_files)
+
+    from services.collection_membership import normalize_filter_ids, validate_ingest_filter_ids
+
+    requested_filter_ids = normalize_filter_ids(
+        filter_ids if isinstance(filter_ids, list | str) else None
+    )
+    if requested_filter_ids:
+        rejection = await validate_ingest_filter_ids(
+            requested_filter_ids,
+            request=request,
+            user=user,
+            rbac=rbac,
+            knowledge_filter_service=knowledge_filter_service,
+        )
+        if rejection is not None:
+            return rejection
 
     if disable_ingest_with_langflow:
         logger.debug("Routing to traditional OpenRAG upload via task service")
         return await _traditional_upload_ingest_task(
-            upload_files=file,
+            upload_files=upload_files,
             replace_duplicates=replace_duplicates.lower() == "true",
             create_filter=create_filter.lower() == "true",
             preview_mode=preview_mode,
@@ -78,11 +153,14 @@ async def upload_ingest_router(
             user=user,
             allow_anonymous_delete=allow_anonymous_delete,
             settings_json=settings_json,
+            existing_task_id=existing_task_id,
+            rejected_uploads=rejections,
+            filter_ids=requested_filter_ids,
         )
 
     logger.debug("Routing to Langflow upload-ingest pipeline via task service")
     return await _langflow_upload_ingest_task(
-        upload_files=file,
+        upload_files=upload_files,
         session_id=session_id,
         settings_json=settings_json,
         tweaks_json=tweaks_json,
@@ -94,6 +172,9 @@ async def upload_ingest_router(
         task_service=task_service,
         user=user,
         allow_anonymous_delete=allow_anonymous_delete,
+        existing_task_id=existing_task_id,
+        rejected_uploads=rejections,
+        filter_ids=requested_filter_ids,
     )
 
 
@@ -107,10 +188,17 @@ async def _traditional_upload_ingest_task(
     user: User,
     allow_anonymous_delete: bool,
     settings_json: str | None = None,
+    existing_task_id: str | None = None,
+    rejected_uploads: list[tuple[str, int]] | None = None,
+    filter_ids: list[str] | None = None,
 ):
     """Task-based traditional upload and ingest for single/multiple files"""
+    rejections = rejected_uploads or []
     try:
         if not upload_files:
+            only_rejections = _rejection_only_response(task_service, user.user_id, rejections)
+            if only_rejections is not None:
+                return only_rejections
             return JSONResponse({"error": "Missing files"}, status_code=400)
 
         settings = None
@@ -130,7 +218,7 @@ async def _traditional_upload_ingest_task(
 
         try:
             for upload_file in upload_files:
-                content = await upload_file.read()
+                content = await read_upload_within_limit(upload_file)
                 original_filenames.append(upload_file.filename)
                 # Generate unique temp file with the original extension to assist docling/format detection
                 suffix = os.path.splitext(upload_file.filename)[1] if upload_file.filename else ""
@@ -169,7 +257,11 @@ async def _traditional_upload_ingest_task(
                 settings=settings,
                 preview_mode=preview_mode,
                 allow_anonymous_delete=allow_anonymous_delete,
+                existing_task_id=existing_task_id,
+                filter_ids=filter_ids,
             )
+            if rejections and not existing_task_id:
+                task_service.record_rejected_uploads(user_id, rejections, task_id=task_id)
 
             return JSONResponse(
                 {
@@ -177,6 +269,7 @@ async def _traditional_upload_ingest_task(
                     "message": f"Upload task created for {len(upload_files)} file(s)",
                     "file_count": len(upload_files),
                     "create_filter": create_filter,
+                    "filter_ids": filter_ids or [],
                     "filename": original_filenames[0] if len(original_filenames) == 1 else None,
                     "preview_mode": preview_mode,
                 },
@@ -190,6 +283,8 @@ async def _traditional_upload_ingest_task(
                 safe_unlink(temp_path)
             raise
 
+    except UploadTooLarge as e:
+        return JSONResponse({"error": str(e)}, status_code=413)
     except Exception as e:
         logger.error("Task-based traditional upload_ingest failed", error=str(e))
         import traceback
@@ -214,10 +309,17 @@ async def _langflow_upload_ingest_task(
     task_service,
     user: User,
     allow_anonymous_delete: bool,
+    existing_task_id: str | None = None,
+    rejected_uploads: list[tuple[str, int]] | None = None,
+    filter_ids: list[str] | None = None,
 ):
     """Task-based langflow upload and ingest for single/multiple files"""
+    rejections = rejected_uploads or []
     try:
         if not upload_files:
+            only_rejections = _rejection_only_response(task_service, user.user_id, rejections)
+            if only_rejections is not None:
+                return only_rejections
             return JSONResponse({"error": "Missing files"}, status_code=400)
 
         settings = None
@@ -245,7 +347,7 @@ async def _langflow_upload_ingest_task(
 
         try:
             for upload_file in upload_files:
-                content = await upload_file.read()
+                content = await read_upload_within_limit(upload_file)
                 original_filenames.append(upload_file.filename)
                 # Generate unique temp file with the original extension to assist docling/format detection
                 suffix = os.path.splitext(upload_file.filename)[1] if upload_file.filename else ""
@@ -283,7 +385,11 @@ async def _langflow_upload_ingest_task(
                 replace_duplicates=replace_duplicates,
                 preview_mode=preview_mode,
                 allow_anonymous_delete=allow_anonymous_delete,
+                existing_task_id=existing_task_id,
+                filter_ids=filter_ids,
             )
+            if rejections and not existing_task_id:
+                task_service.record_rejected_uploads(user_id, rejections, task_id=task_id)
 
             return JSONResponse(
                 {
@@ -291,6 +397,7 @@ async def _langflow_upload_ingest_task(
                     "message": f"Langflow upload task created for {len(upload_files)} file(s)",
                     "file_count": len(upload_files),
                     "create_filter": create_filter,
+                    "filter_ids": filter_ids or [],
                     "filename": original_filenames[0] if len(original_filenames) == 1 else None,
                     "preview_mode": preview_mode,
                 },
@@ -304,6 +411,8 @@ async def _langflow_upload_ingest_task(
                 safe_unlink(temp_path)
             raise
 
+    except UploadTooLarge as e:
+        return JSONResponse({"error": str(e)}, status_code=413)
     except Exception as e:
         logger.error("Task-based langflow upload_ingest failed", error=str(e))
         import traceback

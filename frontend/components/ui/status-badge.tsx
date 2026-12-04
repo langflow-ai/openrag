@@ -8,10 +8,11 @@ export type Status =
   | "sync"
   | "failed"
   | "cancelled"
+  | "skipped"
   | "ready"
   | "fallback"
   | "not-configured"
-  | "skipped";
+  | "disabled";
 
 interface StatusBadgeProps {
   /**
@@ -23,7 +24,7 @@ interface StatusBadgeProps {
   className?: string;
 }
 
-const statusConfig = {
+const statusConfig: Record<Status, { label: string; className: string }> = {
   processing: {
     label: "Processing",
     className: "text-muted-foreground ",
@@ -42,6 +43,10 @@ const statusConfig = {
   },
   cancelled: {
     label: "Cancelled",
+    className: "text-muted-foreground ",
+  },
+  skipped: {
+    label: "Skipped",
     className: "text-muted-foreground ",
   },
   hidden: {
@@ -64,8 +69,8 @@ const statusConfig = {
     label: "Not configured",
     className: "text-muted-foreground ",
   },
-  skipped: {
-    label: "Skipped",
+  disabled: {
+    label: "Disabled",
     className: "text-muted-foreground ",
   },
 };

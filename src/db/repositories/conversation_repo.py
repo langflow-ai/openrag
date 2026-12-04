@@ -1,28 +1,36 @@
-"""Async CRUD over the ``conversations`` table — chat-history metadata."""
+"""Async CRUD over ``langflow_conversations`` — Langflow history metadata."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
-from db.models import Conversation
+from db.models import LangflowConversation
 
 
-class ConversationRepo:
+class LangflowConversationRepo:
     def __init__(self, session: AsyncSession):
         self.session = session
 
-    async def get(self, response_id: str) -> Conversation | None:
-        return await self.session.get(Conversation, response_id)
+    async def get(self, response_id: str) -> LangflowConversation | None:
+        return await self.session.get(LangflowConversation, response_id)
 
-    async def list_for_user(self, user_id: str, limit: int = 200) -> list[Conversation]:
+    async def list_for_user(self, user_id: str, limit: int = 200) -> list[LangflowConversation]:
         result = await self.session.execute(
-            select(Conversation)
-            .where(col(Conversation.user_id) == user_id)
-            .order_by(col(Conversation.last_activity).desc())
+            select(LangflowConversation)
+            .where(col(LangflowConversation.user_id) == user_id)
+            .order_by(col(LangflowConversation.last_activity).desc())
             .limit(limit)
+        )
+        return list(result.scalars().all())
+
+    async def list_all(self) -> list[LangflowConversation]:
+        """Return every legacy Langflow conversation for one-time history migration."""
+        result = await self.session.execute(
+            select(LangflowConversation).order_by(col(LangflowConversation.last_activity).desc())
         )
         return list(result.scalars().all())
 
@@ -38,11 +46,11 @@ class ConversationRepo:
         total_messages: int = 0,
         created_at: datetime | None = None,
         last_activity: datetime | None = None,
-    ) -> Conversation:
+    ) -> LangflowConversation:
         now = datetime.now(UTC)
         existing = await self.get(response_id)
         if existing is None:
-            row = Conversation(
+            row = LangflowConversation(
                 response_id=response_id,
                 user_id=user_id,
                 title=title,
@@ -88,7 +96,26 @@ class ConversationRepo:
         await self.session.flush()
         return len(rows)
 
-    async def to_metadata_dict(self, c: Conversation) -> dict[str, Any]:
+    async def delete_stale(self, ttl_days: int) -> int:
+        """Delete conversations whose ``last_activity`` is older than *ttl_days*.
+
+        Returns the number of rows deleted. Raises ``ValueError`` unless
+        *ttl_days* >= 1: zero would delete nearly everything and a negative
+        value would push the cutoff into the future, so neither is accepted.
+        """
+        if ttl_days < 1:
+            raise ValueError(f"ttl_days must be at least 1, got {ttl_days}")
+
+        # Must stay timezone-aware: SQLModel binds datetime fields through
+        # UTCDateTime, which rejects naive values and normalises aware ones to UTC.
+        cutoff = datetime.now(UTC) - timedelta(days=ttl_days)
+        result: CursorResult = await self.session.execute(  # type: ignore[assignment]
+            delete(LangflowConversation).where(col(LangflowConversation.last_activity) < cutoff)
+        )
+        await self.session.flush()
+        return result.rowcount or 0
+
+    async def to_metadata_dict(self, c: LangflowConversation) -> dict[str, Any]:
         """JSON-shaped dict matching the legacy conversations.json
         per-conversation payload. Used by the service to keep API
         compatibility with existing call sites."""
@@ -102,3 +129,7 @@ class ConversationRepo:
             "created_at": c.created_at.isoformat() if c.created_at else None,
             "last_activity": c.last_activity.isoformat() if c.last_activity else None,
         }
+
+
+# Backwards-compatible import while callers move to the explicit Langflow name.
+ConversationRepo = LangflowConversationRepo

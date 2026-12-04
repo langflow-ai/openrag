@@ -9,7 +9,14 @@ import {
   type FacetBucket,
   useGetSearchAggregations,
 } from "@/app/api/queries/useGetSearchAggregations";
+import {
+  ChatScopeDialog,
+  type ChatScopeOption,
+  type ChatScopePatch,
+} from "@/components/chat-scope-dialog";
 import { FilterIconPopover } from "@/components/filter-icon-popover";
+import { useDateRangeFilterEnabled } from "@/components/knowledge-date-range-filter";
+import { KnowledgeFilterDateField } from "@/components/knowledge-filter-date-field";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -27,6 +34,23 @@ import { useKnowledgeFilter } from "@/contexts/knowledge-filter-context";
 import { usePermissions } from "@/hooks/use-permissions";
 import { trackButton } from "@/lib/analytics";
 import type { FilterColor, IconKey } from "@/lib/filter-constants";
+import {
+  extensionMimetypes,
+  filterRestrictsChat,
+} from "@/lib/filter-normalization";
+import {
+  applySelection,
+  displayRangeFromSaved,
+  foreignTimeZone,
+  hasDateBounds,
+  NO_DATE_RANGE,
+  type SavedDateRange,
+  savedDateRangeOf,
+} from "@/lib/saved-date-range";
+import { getSupportedFileTypes } from "@/lib/supported-file-types";
+
+/** Includes OCR types: images indexed earlier stay indexed after OCR is turned off. */
+const ALL_FILE_TYPES = getSupportedFileTypes(true);
 
 interface AvailableFacets {
   data_sources: FacetBucket[];
@@ -86,6 +110,7 @@ export function KnowledgeFilterPanel() {
   const [color, setColor] = useState<FilterColor>("zinc");
   const [iconKey, setIconKey] = useState<IconKey>("filter");
   const [nameError, setNameError] = useState<string | null>(null);
+  const [isScopeDialogOpen, setIsScopeDialogOpen] = useState(false);
   const nameInputRef = useRef<HTMLInputElement>(null);
 
   // Filter configuration states (mirror search page exactly)
@@ -96,6 +121,9 @@ export function KnowledgeFilterPanel() {
     owners: ["*"] as string[], // Default to wildcard
     connector_types: ["*"] as string[], // Default to wildcard
   });
+  // Unsaved draft of the filter's date range; the toolbar's temporary range is separate.
+  const [dateDraft, setDateDraft] = useState<SavedDateRange>(NO_DATE_RANGE);
+  const dateRangeEnabled = useDateRangeFilterEnabled();
   const [resultLimit, setResultLimit] = useState(10);
   const [scoreThreshold, setScoreThreshold] = useState(0);
 
@@ -127,6 +155,7 @@ export function KnowledgeFilterPanel() {
       };
 
       setSelectedFilters(processedFilters);
+      setDateDraft(savedDateRangeOf(parsedFilterData));
       setResultLimit(parsedFilterData.limit || 10);
       setScoreThreshold(parsedFilterData.scoreThreshold || 0);
       setName(selectedFilter.name);
@@ -149,6 +178,7 @@ export function KnowledgeFilterPanel() {
         owners: filters.owners ?? ["*"],
         connector_types: filters.connector_types ?? ["*"],
       });
+      setDateDraft(savedDateRangeOf(parsedFilterData));
       setResultLimit(parsedFilterData.limit || 10);
       setScoreThreshold(parsedFilterData.scoreThreshold || 0);
       setName("");
@@ -192,15 +222,62 @@ export function KnowledgeFilterPanel() {
   // Don't render if panel is closed or we don't have any data
   if (!isPanelOpen || !parsedFilterData) return null;
 
+  const draftFilters = {
+    ...selectedFilters,
+    ...(dateDraft.createdAfter && {
+      created_after: dateDraft.createdAfter,
+    }),
+    ...(dateDraft.createdBefore && {
+      created_before: dateDraft.createdBefore,
+    }),
+  };
+  const draftRestrictsChat = filterRestrictsChat(draftFilters);
+
+  const indexedTypeLabels = new Map(
+    (availableFacets.document_types || []).map((bucket) => [
+      bucket.key,
+      bucket.label ?? bucket.key,
+    ]),
+  );
+  const typeSuggestions: ChatScopeOption[] = [];
+  for (const mimetype of extensionMimetypes(query, ALL_FILE_TYPES)) {
+    if (!indexedTypeLabels.has(mimetype)) continue;
+    typeSuggestions.push({
+      value: mimetype,
+      label: indexedTypeLabels.get(mimetype) ?? mimetype,
+    });
+  }
+
   const handleSaveConfiguration = async () => {
     if (!name.trim()) {
       setNameError("Name is required");
       nameInputRef.current?.focus();
       return;
     }
+    if (!draftRestrictsChat) {
+      setIsScopeDialogOpen(true);
+      return;
+    }
+    await saveFilter();
+  };
+
+  const handleApplyScope = async (patch: ChatScopePatch) => {
+    setSelectedFilters((prev) => ({ ...prev, ...patch }));
+    await saveFilter(patch);
+    setIsScopeDialogOpen(false);
+  };
+
+  const handleSaveTableOnly = async () => {
+    await saveFilter();
+    setIsScopeDialogOpen(false);
+  };
+
+  const saveFilter = async (patch?: ChatScopePatch) => {
     const filterData = {
       query,
-      filters: selectedFilters,
+      filters: { ...draftFilters, ...patch },
+      ...(hasDateBounds(dateDraft) &&
+        dateDraft.context && { date_range_context: dateDraft.context }),
       limit: resultLimit,
       scoreThreshold,
       color,
@@ -323,7 +400,7 @@ export function KnowledgeFilterPanel() {
                 />
               </div>
             </div>
-            <div className="text-xs min-h-[1.25rem]">
+            <div className="text-xs min-h-5">
               {nameError ? (
                 <span className="text-destructive">{nameError}</span>
               ) : (
@@ -431,6 +508,26 @@ export function KnowledgeFilterPanel() {
               />
             </div>
 
+            {!draftRestrictsChat && (
+              <p className="text-xs text-muted-foreground">
+                Not applied in chat: pick a source, type, owner, connector or
+                date range. The search query only filters the Knowledge table.
+              </p>
+            )}
+
+            {dateRangeEnabled && (
+              <div className="space-y-2">
+                <Label className="text-sm font-medium">Date ingested</Label>
+                <KnowledgeFilterDateField
+                  value={displayRangeFromSaved(dateDraft)}
+                  onChange={(next) =>
+                    setDateDraft((prev) => applySelection(prev, next))
+                  }
+                  savedTimeZone={foreignTimeZone(dateDraft)}
+                />
+              </div>
+            )}
+
             {/* Result Limit Control - exactly like search page */}
             <div className="space-y-4">
               <div className="space-y-2">
@@ -450,7 +547,7 @@ export function KnowledgeFilterPanel() {
                       );
                       setResultLimit(newLimit);
                     }}
-                    className="h-6 text-xs text-right px-2 bg-muted/30 !border-0 rounded ml-auto focus:ring-0 focus:outline-none"
+                    className="h-6 text-xs text-right px-2 bg-muted/30 border-0! rounded ml-auto focus:ring-0 focus:outline-hidden"
                     style={{ width: "70px" }}
                   />
                 </div>
@@ -479,7 +576,7 @@ export function KnowledgeFilterPanel() {
                     onChange={(e) =>
                       setScoreThreshold(parseFloat(e.target.value) || 0)
                     }
-                    className="h-6 text-xs text-right px-2 bg-muted/30 !border-0 rounded ml-auto focus:ring-0 focus:outline-none"
+                    className="h-6 text-xs text-right px-2 bg-muted/30 border-0! rounded ml-auto focus:ring-0 focus:outline-hidden"
                     style={{ width: "70px" }}
                   />
                 </div>
@@ -539,6 +636,16 @@ export function KnowledgeFilterPanel() {
           </Button>
         </CardFooter>
       </Card>
+      <ChatScopeDialog
+        open={isScopeDialogOpen}
+        onOpenChange={setIsScopeDialogOpen}
+        query={query}
+        sourceOptions={sourceOptions}
+        typeSuggestions={typeSuggestions}
+        saving={isSaving}
+        onApply={handleApplyScope}
+        onSaveTableOnly={handleSaveTableOnly}
+      />
     </div>
   );
 }

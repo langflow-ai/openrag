@@ -5,12 +5,11 @@ import {
 } from "@tanstack/react-query";
 import type { EndpointType } from "@/contexts/chat-context";
 import { useChat } from "@/contexts/chat-context";
-import { apiClient } from "@/lib/api-client";
+import { apiClient, isRequestCancelled } from "@/lib/api-client";
 
 export interface RawConversation {
   response_id: string;
   title: string;
-  endpoint: string;
   messages: Array<{
     role: string;
     content: string;
@@ -57,6 +56,7 @@ export const useGetConversationsQuery = (
   const queryClient = useQueryClient();
   const { isOnboardingComplete } = useChat();
 
+  /** Fetches conversation history for the endpoint; silently returns [] on cancellation or error. */
   async function getConversations(context: {
     signal?: AbortSignal;
   }): Promise<ChatConversation[]> {
@@ -78,11 +78,12 @@ export const useGetConversationsQuery = (
       const history = response.data;
       const rawConversations = history.conversations || [];
 
-      // Cast conversations to proper type and ensure endpoint is correct
+      // History is shared; label each result with the endpoint that fetched it
+      // so selecting a conversation retains the current chat route.
       const conversations: ChatConversation[] = rawConversations.map(
         (conv: RawConversation) => ({
           ...conv,
-          endpoint: conv.endpoint as EndpointType,
+          endpoint,
         }),
       );
 
@@ -96,7 +97,7 @@ export const useGetConversationsQuery = (
       return conversations;
     } catch (error) {
       // Ignore abort errors - these are expected when requests are cancelled
-      if (error instanceof Error && error.name === "AbortError") {
+      if (isRequestCancelled(error)) {
         return [];
       }
       console.error(`Failed to fetch ${endpoint} conversations:`, error);

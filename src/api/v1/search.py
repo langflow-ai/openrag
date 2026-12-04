@@ -5,12 +5,13 @@ Provides semantic search functionality.
 Uses API key authentication.
 """
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from api.files import validate_date_filter_bounds
 from api.v1._filter_resolution import merge_filter_overrides, resolve_filter_id
 from auth_context import set_auth_context
 from dependencies import (
@@ -18,6 +19,7 @@ from dependencies import (
     get_search_service,
     require_api_key_permission,
 )
+from observability.tracing import trace_context
 from session_manager import User
 from utils.logging_config import get_logger
 from utils.opensearch_utils import DISK_SPACE_ERROR_MESSAGE, OpenSearchDiskSpaceError
@@ -31,6 +33,9 @@ class SearchV1Body(BaseModel):
     limit: int = 10
     score_threshold: float = 0
     filter_id: str | None = None
+    # Diagnostic: run only the vector or keyword half of hybrid search, to see
+    # which half finds or loses a document. Hybrid is what chat and the UI use.
+    search_mode: Literal["hybrid", "vector", "keyword"] = "hybrid"
 
 
 async def search_endpoint(
@@ -43,6 +48,12 @@ async def search_endpoint(
     query = body.query.strip()
     if not query:
         return JSONResponse({"error": "Query is required"}, status_code=400)
+    # A wildcard lists chunks without running either half of hybrid search.
+    if query == "*" and body.search_mode != "hybrid":
+        return JSONResponse(
+            {"error": "Wildcard queries are only supported in hybrid search mode"},
+            status_code=400,
+        )
 
     # API-key requests can arrive without a JWT. Set the auth context before
     # resolving filters so search_tool() can still identify the caller.
@@ -62,6 +73,8 @@ async def search_endpoint(
             resolved, body
         )
 
+    validate_date_filter_bounds(resolved_filters)
+
     logger.debug(
         "Public API search request",
         user_id=user.user_id,
@@ -70,17 +83,23 @@ async def search_endpoint(
         limit=resolved_limit,
         score_threshold=resolved_score_threshold,
         filter_id=body.filter_id,
+        search_mode=body.search_mode,
     )
 
     try:
-        result = await search_service.search(
-            query,
-            user_id=user.user_id,
-            jwt_token=user.jwt_token,
-            filters=resolved_filters or {},
-            limit=resolved_limit,
-            score_threshold=resolved_score_threshold,
-        )
+        # The search trace records which saved filter was applied.
+        with trace_context(
+            attributes={"openrag.search.filter_id": body.filter_id} if body.filter_id else None
+        ):
+            result = await search_service.search(
+                query,
+                user_id=user.user_id,
+                jwt_token=user.jwt_token,
+                filters=resolved_filters or {},
+                limit=resolved_limit,
+                score_threshold=resolved_score_threshold,
+                search_mode=body.search_mode,
+            )
 
         results = [
             {
@@ -93,7 +112,11 @@ async def search_endpoint(
             for item in result.get("results", [])
         ]
 
-        return JSONResponse({"results": results})
+        payload: dict[str, Any] = {"results": results}
+        # Without the warning, a failed embedding looks like a search with no matches.
+        if result.get("warnings"):
+            payload["warnings"] = result["warnings"]
+        return JSONResponse(payload)
 
     except OpenSearchDiskSpaceError as e:
         logger.error("Search blocked by disk space constraint", error=str(e), user_id=user.user_id)
