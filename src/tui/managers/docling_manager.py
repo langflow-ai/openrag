@@ -1,6 +1,7 @@
 """Docling serve manager for local document processing service."""
 
 import asyncio
+import contextlib
 import json
 import os
 import subprocess
@@ -74,6 +75,18 @@ class DoclingManager:
         self._add_log_entry("TUI exiting - docling-serve will continue running")
         # Note: We keep the PID file so we can reconnect in future sessions
 
+    @contextlib.contextmanager
+    def _state_lock(self):
+        """Cross-process lock serialising writes to this state dir's PID record."""
+        import fcntl  # POSIX only; isolated (CI) mode never runs on Windows
+
+        with open(self._tui_dir / ".docling.lock", "a") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+
     def _save_pid(self, pid: int) -> None:
         """Save the process PID to a file for persistence across sessions."""
         if self._isolated_state:
@@ -86,7 +99,8 @@ class DoclingManager:
                 with tempfile.NamedTemporaryFile(mode="w", dir=self._tui_dir, delete=False) as f:
                     temporary_path = Path(f.name)
                     json.dump(identity, f)
-                temporary_path.replace(self._pid_file)
+                with self._state_lock():
+                    temporary_path.replace(self._pid_file)
             except Exception:
                 # A child without a persisted identity cannot be recovered by
                 # cleanup. Reap our direct child before start() drops its handle.
@@ -153,8 +167,9 @@ class DoclingManager:
 
         # Do not delete replacement state if it changed during shutdown.
         try:
-            if self._pid_file.read_text() == record:
-                self._pid_file.unlink()
+            with self._state_lock():
+                if self._pid_file.read_text() == record:
+                    self._pid_file.unlink()
         except FileNotFoundError:
             pass
         self._running = False
