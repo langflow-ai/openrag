@@ -271,6 +271,74 @@ describe("ChunksPage — access-control sections", () => {
     expect(screen.queryByText("u:spserver:farm:alice")).toBeNull();
   });
 
+  it("groups members under the group that granted them when labels say how", async () => {
+    setMockLocation({
+      pathname: "/knowledge/chunks",
+      searchParams: { filename: "access-test.pdf" },
+    });
+    const members = "g:sp:farm:members";
+    const finance = "g:sp:farm:finance";
+    serveFile({
+      filename: "access-test.pdf",
+      allowed_users: ["alice@corp.example", "bob@corp.example"],
+      allowed_groups: [members, finance],
+      allowed_principals: [
+        "u:sp:farm:alice",
+        "u:sp:farm:bob",
+        members,
+        finance,
+      ],
+      allowed_principal_labels: [
+        {
+          principal: members,
+          kind: "group",
+          display_name: "Alpha Members",
+          direct: true,
+        },
+        {
+          principal: finance,
+          kind: "group",
+          display_name: "CORP\\finance",
+          direct: true,
+        },
+        {
+          principal: "u:sp:farm:alice",
+          kind: "user",
+          display_name: "Alice",
+          email: "alice@corp.example",
+          direct: true,
+          via: [members],
+        },
+        {
+          principal: "u:sp:farm:bob",
+          kind: "user",
+          display_name: "Bob",
+          email: "bob@corp.example",
+          direct: false,
+          via: [members],
+        },
+      ],
+    });
+
+    renderWithProviders(<ProtectedChunksPage />, {
+      providers: ["tooltip", "auth", "knowledgeFilter"],
+      auth: authPresets.admin,
+    });
+
+    await screen.findByText("Direct access", {}, { timeout: 5000 });
+    expect(screen.queryByText("Allowed principals")).toBeNull();
+    // Only Alice is granted directly; Bob appears once the group is expanded.
+    expect(screen.getByText("Alice")).toBeTruthy();
+    expect(screen.queryByText("Bob")).toBeNull();
+    expect(screen.getByText("not listed")).toBeTruthy(); // AD group, no members
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /Alpha Members/ }),
+    );
+    expect(await screen.findByText("Bob")).toBeTruthy();
+    expect(screen.getByText("also direct")).toBeTruthy();
+  });
+
   it("opens an entry's identifier tooltip from the keyboard", async () => {
     const user = userEvent.setup();
     setMockLocation({

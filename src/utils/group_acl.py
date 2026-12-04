@@ -103,8 +103,14 @@ def acl_principal_label(
     display_name: object = None,
     email: object = None,
     external_id: object = None,
+    direct: bool | None = None,
+    via: Iterable[object] | None = None,
 ) -> dict[str, Any] | None:
-    """Build non-authoritative display metadata for an ACL principal."""
+    """Build non-authoritative display metadata for an ACL principal.
+
+    ``direct`` and ``via`` (group principals the access came through) only
+    explain access in the UI; DLS never reads labels.
+    """
     principal_value = str(principal or "").strip()
     if not principal_value:
         return None
@@ -124,6 +130,11 @@ def acl_principal_label(
         value_text = str(value).strip()
         if value_text:
             label[key] = value_text
+    if direct is not None:
+        label["direct"] = bool(direct)
+    via_values = unique_acl_principals(via or ())
+    if via_values:
+        label["via"] = via_values
     return label
 
 
@@ -147,6 +158,12 @@ def unique_acl_principal_labels(labels: Iterable[object]) -> list[dict[str, Any]
             value_text = str(value).strip()
             if value_text:
                 label[key] = value_text
+        if isinstance(raw_label.get("direct"), bool):
+            label["direct"] = raw_label["direct"]
+        via = raw_label.get("via")
+        via_values = unique_acl_principals(via if isinstance(via, list) else ())
+        if via_values:
+            label["via"] = via_values
 
         existing = by_principal.get(principal)
         if existing is None:
@@ -154,6 +171,12 @@ def unique_acl_principal_labels(labels: Iterable[object]) -> list[dict[str, Any]
             unique.append(label)
             continue
 
+        # The same principal can arrive directly and through groups: a direct
+        # grant anywhere wins, and the groups it came through accumulate.
+        if "direct" in label:
+            existing["direct"] = existing.get("direct", False) or label["direct"]
+        if via_values:
+            existing["via"] = unique_acl_principals([*existing.get("via", []), *via_values])
         for key, value in label.items():
             if key not in existing and value:
                 existing[key] = value

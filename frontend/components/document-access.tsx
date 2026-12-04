@@ -1,0 +1,288 @@
+"use client";
+
+import { ChevronDown, Search } from "lucide-react";
+import { useState } from "react";
+import type {
+  File as KnowledgeFile,
+  PrincipalLabel,
+} from "@/app/api/queries/useGetSearchQuery";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import { Input } from "@/components/ui/input";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import { cn } from "@/lib/utils";
+
+/** Groups longer than this get a search box. */
+const SEARCH_THRESHOLD = 8;
+
+interface Entry {
+  key: string;
+  name: string;
+  /** Tooltip text: the identifiers behind the display name. */
+  detail: string;
+  tone: "user" | "group";
+  note?: string;
+}
+
+type Access = Pick<
+  KnowledgeFile,
+  | "allowed_users"
+  | "allowed_groups"
+  | "allowed_principals"
+  | "allowed_principal_labels"
+>;
+
+/**
+ * Who can read a document, for the Document Details list.
+ *
+ * Connectors that record how access was granted (label `direct` / `via`) get
+ * "Direct access" plus expandable groups listing their members. Everything
+ * else keeps the flat Allowed users / principals / groups lists. Display only:
+ * access is enforced from allowed_users / allowed_principals, not labels.
+ */
+export function DocumentAccess({ file }: { file: Access | undefined }) {
+  const labels = file?.allowed_principal_labels ?? [];
+  const byPrincipal = new Map(labels.map((label) => [label.principal, label]));
+  // allowed_users holds e-mails or connector logins; labels carry both.
+  const byIdentifier = new Map(
+    labels.flatMap((label) =>
+      [label.email, label.external_id]
+        .filter((id): id is string => Boolean(id))
+        .map((id) => [id.toLowerCase(), label] as const),
+    ),
+  );
+  const groupIds = new Set(file?.allowed_groups ?? []);
+  const named = (principal: string, tone: Entry["tone"]): Entry => {
+    const label = byPrincipal.get(principal);
+    return {
+      key: principal,
+      name: label?.display_name || label?.external_id || principal,
+      detail: [label?.external_id, principal].filter(Boolean).join(" · "),
+      tone,
+    };
+  };
+  // One row per person: an e-mail stored as sent and lower-cased resolves to
+  // the same label, so rows are keyed by label (else by the raw value).
+  const users = new Map<string, Entry>();
+  const unlabelledUsers: Entry[] = [];
+  for (const user of file?.allowed_users ?? []) {
+    const label = byIdentifier.get(user.toLowerCase());
+    const key = label?.principal ?? user;
+    if (users.has(key)) continue;
+    const entry: Entry = {
+      key,
+      name: label?.display_name || user,
+      detail: user,
+      tone: "user",
+    };
+    users.set(key, entry);
+    if (!label) unlabelledUsers.push(entry);
+  }
+  const userPrincipals = (file?.allowed_principals ?? []).filter(
+    (principal) => !groupIds.has(principal),
+  );
+
+  const recordsGrants = labels.some(
+    (label) => label.direct !== undefined || (label.via?.length ?? 0) > 0,
+  );
+  if (!recordsGrants) {
+    return (
+      <>
+        <EntryList title="Allowed users" entries={[...users.values()]} />
+        <EntryList
+          title="Allowed principals"
+          entries={userPrincipals.map((p) => named(p, "user"))}
+        />
+        <EntryList
+          title="Allowed groups"
+          entries={[...groupIds].map((g) => named(g, "group"))}
+        />
+      </>
+    );
+  }
+
+  const asEntry = (label: PrincipalLabel, note?: string): Entry => ({
+    ...named(label.principal, label.kind === "group" ? "group" : "user"),
+    note,
+  });
+  const direct = [
+    ...labels
+      .filter((label) => label.kind !== "group" && label.direct)
+      .map((label) => asEntry(label)),
+    // Values no label explains are still access: show them as they are.
+    ...unlabelledUsers,
+    ...userPrincipals
+      .filter((principal) => !byPrincipal.has(principal))
+      .map((principal) => named(principal, "user")),
+  ];
+  const membersOf = (group: string) =>
+    labels
+      .filter((label) => label.via?.includes(group))
+      .map((label) =>
+        asEntry(
+          label,
+          label.kind === "group"
+            ? "AD group"
+            : label.direct
+              ? "also direct"
+              : undefined,
+        ),
+      );
+  // Top-level groups: granted on the file, not only nested inside another group.
+  const groups = [...groupIds]
+    .filter((group) => byPrincipal.get(group)?.direct !== false)
+    .map((group) => ({
+      group: named(group, "group"),
+      members: membersOf(group),
+    }));
+
+  return (
+    <>
+      <EntryList title="Direct access" entries={direct} />
+      {groups.length > 0 && (
+        <Row title="Groups">
+          <div className="space-y-1">
+            {groups.map(({ group, members }) => (
+              <GroupRow key={group.key} group={group} members={members} />
+            ))}
+          </div>
+        </Row>
+      )}
+    </>
+  );
+}
+
+function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
+  const [query, setQuery] = useState("");
+  if (members.length === 0) {
+    return (
+      <div className="flex items-center gap-2 py-1 pl-5">
+        <EntryLine entry={group} />
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="ml-auto shrink-0 rounded-full border px-2 text-xs text-muted-foreground">
+              not listed
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>
+            The source does not list this group's members (for example an AD
+            group in SharePoint Server).
+          </TooltipContent>
+        </Tooltip>
+      </div>
+    );
+  }
+  const needle = query.trim().toLowerCase();
+  const shown = needle
+    ? members.filter((m) =>
+        `${m.name} ${m.detail}`.toLowerCase().includes(needle),
+      )
+    : members;
+  return (
+    <Collapsible>
+      <CollapsibleTrigger className="group flex w-full items-center gap-1 rounded py-1 text-left hover:bg-muted/50">
+        <ChevronDown
+          aria-hidden
+          className="h-4 w-4 shrink-0 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]:rotate-0"
+        />
+        <EntryLine entry={group} />
+        <span
+          className="ml-auto shrink-0 rounded-full border px-2 text-xs text-muted-foreground"
+          aria-label={`${members.length} members`}
+        >
+          {members.length}
+        </span>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="pl-5 pt-1">
+        {members.length > SEARCH_THRESHOLD && (
+          <Input
+            icon={<Search className="h-4 w-4" />}
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder={`Search ${members.length} members`}
+            aria-label={`Search members of ${group.name}`}
+            className="mb-1"
+            inputClassName="h-8 text-xs"
+          />
+        )}
+        <ul className="max-h-56 space-y-1 overflow-y-auto pr-1">
+          {shown.map((member) => (
+            <li key={member.key} className="flex items-center gap-2">
+              <EntryLine entry={member} />
+              {member.note && (
+                <span className="ml-auto shrink-0 text-xs text-muted-foreground">
+                  {member.note}
+                </span>
+              )}
+            </li>
+          ))}
+          {shown.length === 0 && (
+            <li className="py-1 text-xs text-muted-foreground">No match</li>
+          )}
+        </ul>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+function Row({
+  title,
+  children,
+}: {
+  title: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="pb-2.5 lg:grid lg:grid-cols-3 lg:gap-4 lg:pb-0 lg:mb-2.5">
+      <dt className="text-sm/6 text-muted-foreground">{title}</dt>
+      <dd className="min-w-0 text-sm/6 text-foreground lg:col-span-2">
+        {children}
+      </dd>
+    </div>
+  );
+}
+
+function EntryList({ title, entries }: { title: string; entries: Entry[] }) {
+  if (entries.length === 0) return null;
+  return (
+    <Row title={title}>
+      <div className="space-y-2">
+        {entries.map((entry) => (
+          <div key={entry.key} className="flex w-full items-center gap-2">
+            <EntryLine entry={entry} />
+          </div>
+        ))}
+      </div>
+    </Row>
+  );
+}
+
+function EntryLine({ entry }: { entry: Entry }) {
+  return (
+    <>
+      <span
+        className={cn(
+          "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-medium",
+          entry.tone === "user"
+            ? "bg-blue-100 dark:bg-blue-900 text-blue-800 dark:text-blue-200"
+            : "bg-green-100 dark:bg-green-900 text-green-800 dark:text-green-200",
+        )}
+      >
+        {entry.name.charAt(0).toUpperCase()}
+      </span>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span className="min-w-0 truncate text-sm">{entry.name}</span>
+        </TooltipTrigger>
+        <TooltipContent>{entry.detail}</TooltipContent>
+      </Tooltip>
+    </>
+  );
+}
