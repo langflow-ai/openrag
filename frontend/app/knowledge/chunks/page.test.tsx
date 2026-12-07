@@ -9,6 +9,7 @@
  */
 
 import { screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
 import type { ChunkResult } from "@/app/api/queries/useGetSearchQuery";

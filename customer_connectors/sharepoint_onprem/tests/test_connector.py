@@ -747,10 +747,6 @@ def unknown_draft_visibility(server):
     server.draft_visibility = 7
 
 
-def checked_out(server):
-    server.file_metadata = {"Level": 255}
-
-
 def denied(endpoint):
     return lambda server: server.status.update({endpoint: 403})
 
@@ -771,7 +767,6 @@ def missing(endpoint):
         missing_level,
         unknown_level,
         unknown_draft_visibility,
-        checked_out,
     ],
 )
 def test_unusable_permissions_leave_the_file_to_the_connection_owner(
@@ -796,6 +791,26 @@ def test_transient_permission_failure_fails_the_download(connector, endpoint):
     file_id = first_file(adapter)
     server.status[endpoint] = "timeout"
     with pytest.raises(TimeoutError):
+        run(adapter.get_file_content(file_id))
+
+
+def test_checked_out_file_fails_without_downloading_or_deleting(connector):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    server.file_metadata = {"Level": 255}
+    # A RuntimeError (not FileNotFoundError) keeps the indexed version and its
+    # grants: the file is neither re-indexed owner-only nor deleted.
+    with pytest.raises(RuntimeError, match="checked out"):
+        run(adapter.get_file_content(file_id))
+    assert not any("/$value" in unquote(call) for call in server.calls)
+    assert not any("/RoleAssignments" in unquote(call) for call in server.calls)
+
+
+def test_file_checked_out_during_download_fails_without_deleting(connector):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    server.after_download = lambda server: server.file_metadata.update({"Level": 255})
+    with pytest.raises(RuntimeError, match="changed during download"):
         run(adapter.get_file_content(file_id))
 
 
