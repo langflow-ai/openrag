@@ -6,6 +6,8 @@ on:
       - 'src/**/*.py'
       - 'tests/**/*.py'
       - 'scripts/ci/**/*.py'
+      - 'scripts/docling/**/*.py'
+      - 'scripts/docling_ctl.py'
       - 'scripts/eval/**/*.py'
       - 'pyproject.toml'
       - 'uv.lock'
