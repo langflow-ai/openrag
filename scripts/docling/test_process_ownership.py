@@ -199,11 +199,13 @@ class RunnerCleanupTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.calls = self.root / "calls.jsonl"
+        self.events = self.root / "events.log"  # started / probe / checker / validator
         self.env = {
             **os.environ,
             "PATH": f"{self.bin}:{os.environ['PATH']}",
             "LANGFLOW_IMAGE": "test-image",
             "CALL_LOG": str(self.calls),
+            "EVENT_LOG": str(self.events),
         }
         self.write_executable(
             self.bin / "uv",
@@ -217,6 +219,9 @@ with open(os.environ['CALL_LOG'], 'a') as f:
     f.write(json.dumps(args) + '\\n')
 if 'start' in args:
     Path(state, 'docling-serve.log').write_text('owned log')
+    if os.environ.get('START_RC', '0') == '0':
+        with open(os.environ['EVENT_LOG'], 'a') as f:
+            f.write('started\\n')
     sys.exit(int(os.environ.get('START_RC', '0')))
 """,
         )
@@ -227,16 +232,38 @@ import os, sys
 if '-c' in sys.argv:
     print('2.105.0 1.10.0')
     sys.exit(int(os.environ.get('DISCOVERY_RC', '0')))
+with open(os.environ['EVENT_LOG'], 'a') as f:
+    f.write('validator\\n')
 sys.exit(int(os.environ.get('VALIDATION_RC', '0')))
 """,
         )
-        self.write_executable(self.bin / "curl", "import sys; sys.exit(1)")
+        # Port is unused until the fake launcher "starts"; afterwards HEALTH_MODE
+        # selects ok | delayed (first 2 probes fail) | fail | non200.
+        self.write_executable(
+            self.bin / "curl",
+            """
+import os, sys
+from pathlib import Path
+events = Path(os.environ['EVENT_LOG'])
+if not events.exists() or 'started' not in events.read_text().split():
+    sys.exit(7)
+mode = os.environ.get('HEALTH_MODE', 'ok')
+with events.open('a') as f:
+    f.write('probe\\n')
+probes = events.read_text().split().count('probe')
+if mode == 'fail' or (mode == 'delayed' and probes <= 2):
+    sys.exit(7)
+print('503' if mode == 'non200' else '200', end='')
+""",
+        )
         self.write_executable(self.bin / "jq", "")
         self.write_executable(
             scripts / "check_docling_api.sh",
             """
 import os, socket, sys
 from pathlib import Path
+with open(os.environ['EVENT_LOG'], 'a') as f:
+    f.write('checker\\n')
 if 'BARRIER_FD' in os.environ:
     with socket.socket(fileno=int(os.environ['BARRIER_FD'])) as barrier:
         barrier.sendall(b'ready')
@@ -274,6 +301,7 @@ sys.exit(int(os.environ.get('CHECKER_RC', '0')))
         ]:
             with self.subTest(overrides=overrides):
                 self.calls.unlink(missing_ok=True)
+                self.events.unlink(missing_ok=True)
                 result = subprocess.run(
                     ["bash", str(self.runner), str(self.root / "out")],
                     env={**self.env, **overrides},
@@ -284,10 +312,74 @@ sys.exit(int(os.environ.get('CHECKER_RC', '0')))
                 self.assertEqual(result.returncode, code, result.stdout + result.stderr)
                 self.assert_private_cleanup(expected_start="DISCOVERY_RC" not in overrides)
 
+    def run_runner(self, **overrides):
+        self.calls.unlink(missing_ok=True)
+        self.events.unlink(missing_ok=True)
+        return subprocess.run(
+            ["bash", str(self.runner), str(self.root / "out")],
+            env={**self.env, **overrides},
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    def event_names(self):
+        return self.events.read_text().split() if self.events.exists() else []
+
+    def test_immediate_readiness_runs_checker_and_validation(self):
+        result = self.run_runner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        events = self.event_names()
+        self.assertEqual(events.count("probe"), 1)
+        self.assertIn("checker", events)
+        self.assertIn("validator", events)
+        self.assert_private_cleanup()
+
+    def test_delayed_readiness_waits_then_proceeds(self):
+        result = self.run_runner(HEALTH_MODE="delayed", DOCLING_READY_TIMEOUT="10")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        events = self.event_names()
+        self.assertEqual(events.count("probe"), 3)
+        self.assertLess(events.index("probe"), events.index("checker"))
+        self.assertIn("validator", events)
+        self.assert_private_cleanup()
+
+    def test_readiness_timeout_is_a_startup_failure(self):
+        for mode in ("fail", "non200"):
+            with self.subTest(mode=mode):
+                result = self.run_runner(HEALTH_MODE=mode, DOCLING_READY_TIMEOUT="2")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("did not become ready within 2s", result.stderr)
+                self.assertIn("start.log", result.stderr)
+                self.assertIn("docling-serve.log", result.stderr)
+                self.assertNotIn("NOT COMPATIBLE", result.stdout + result.stderr)
+                events = self.event_names()
+                self.assertNotIn("checker", events)
+                self.assertNotIn("validator", events)
+                self.assertGreaterEqual(events.count("probe"), 2)
+                self.assert_private_cleanup()
+                self.assertEqual((self.root / "out" / "docling-serve.log").read_text(), "owned log")
+
+    def test_launcher_failure_is_reported_before_readiness(self):
+        result = self.run_runner(START_RC="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("failed to start", result.stderr)
+        self.assertEqual(self.event_names(), [])
+        self.assert_private_cleanup()
+
+    def test_invalid_ready_timeout_fails_clearly(self):
+        for value in ("0", "-1", "abc", "1.5"):
+            with self.subTest(value=value):
+                result = self.run_runner(DOCLING_READY_TIMEOUT=value)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("invalid DOCLING_READY_TIMEOUT", result.stderr)
+                self.assertFalse(self.calls.exists())
+
     def test_signals_preserve_status_and_use_private_cleanup(self):
         for sig, expected in [(signal.SIGTERM, 143), (signal.SIGINT, 130)]:
             with self.subTest(signal=sig):
                 self.calls.unlink(missing_ok=True)
+                self.events.unlink(missing_ok=True)
                 parent, child = socket.socketpair()
                 with parent, child:
                     parent.settimeout(10)

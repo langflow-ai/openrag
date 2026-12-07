@@ -88,7 +88,12 @@ An existing Docling service can keep running on a different port.
 # use a locally built or pulled Langflow image
 docker build -f Dockerfile.langflow -t langflowai/openrag-langflow:local .
 LANGFLOW_IMAGE=langflowai/openrag-langflow:local scripts/docling/run_compat_check.sh
-# optional: DOCLING_PORT, DOCLING_START_TIMEOUT (600), DOCLING_CONVERT_TIMEOUT (300), output dir as $1
+# optional: DOCLING_PORT, DOCLING_START_TIMEOUT (600), DOCLING_READY_TIMEOUT (30),
+#           DOCLING_CONVERT_TIMEOUT (300), output dir as $1
+# DOCLING_READY_TIMEOUT is an extra grace period after the launcher's own startup wait.
+# The launcher exits 0 while the child process is alive even if its port wait expired,
+# so the runner then polls GET /health (HTTP 200 only) for up to that many seconds.
+# In CI the worst case is 900 + 30 + 300 s, inside the 25-minute step.
 
 # offline tests
 uv run python -m unittest discover -s scripts/docling -p test_process_ownership.py -v
@@ -123,6 +128,8 @@ Common failures:
 | `producer schema 1.12.0 ... consumer ... schema 1.10.0` | docling/docling-core pins in `docling_manager.py` emit a newer schema than the Langflow image's docling-core. Fix the pins or the image in a separate change |
 | `could not read docling-core from IMAGE` | wrong image name/tag or no docling-core in the image |
 | start timeout or `docling-serve failed to start` | package resolution or download failure; read `start.log` and `docling-serve.log` |
+| `docling-serve did not become ready within Ns after launcher startup` | startup/readiness failure, not an incompatibility: the process is alive but `/health` never returned HTTP 200. The checker and validation are skipped and `NOT COMPATIBLE` is not printed. Read `start.log` and `docling-serve.log`; raise `DOCLING_START_TIMEOUT` or `DOCLING_READY_TIMEOUT` on slow first runs |
+| `invalid DOCLING_READY_TIMEOUT` (exit 2) | the value must be a whole number of seconds, 1-9999 |
 | `expected text ... not found` | conversion succeeded but extraction is broken |
 | port already in use | choose an available `DOCLING_PORT`; the check never reuses someone else's instance |
 | `Cannot verify owned Docling process` | process identity is missing, malformed or changed; cleanup refuses to signal an unverified process |

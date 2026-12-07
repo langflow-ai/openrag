@@ -4,7 +4,7 @@
 # result with DoclingDocument.model_validate inside the OpenRAG Langflow image.
 #
 # Usage: LANGFLOW_IMAGE=<image> scripts/docling/run_compat_check.sh [OUT_DIR]
-# Exit: 0 compatible, nonzero on any startup, request, conversion, validation,
+# Exit: 0 compatible, 2 bad DOCLING_READY_TIMEOUT, other nonzero on any startup/readiness, request, conversion, validation,
 #       timeout, expected-text or consumer-discovery failure.
 # Diagnostics land in OUT_DIR (default: docling-compat-out).
 set -uo pipefail
@@ -15,6 +15,11 @@ OUT_DIR="${1:-$ROOT/docling-compat-out}"
 PORT="${DOCLING_PORT:-5001}"
 START_TIMEOUT="${DOCLING_START_TIMEOUT:-600}"   # first run downloads packages
 CONVERT_TIMEOUT="${DOCLING_CONVERT_TIMEOUT:-300}"
+# Extra grace after the launcher returns: it reports success while the child is
+# alive even if its own port wait expired. Additional to START_TIMEOUT.
+READY_TIMEOUT="${DOCLING_READY_TIMEOUT:-30}"
+[[ "$READY_TIMEOUT" =~ ^[1-9][0-9]{0,3}$ ]] || {
+  echo "ERROR: invalid DOCLING_READY_TIMEOUT '$READY_TIMEOUT' (whole seconds, 1-9999)" >&2; exit 2; }
 MARKER="DOCLING-CHECK-001"                      # text inside the bundled sample.pdf
 
 mkdir -p "$OUT_DIR"; chmod a+rx "$OUT_DIR"
@@ -61,6 +66,20 @@ echo "Langflow image docling-core $CORE_VERSION, DoclingDocument schema $SCHEMA_
 echo "== starting docling-serve"
 (cd "$ROOT" && uv run python scripts/docling_ctl.py start --state-dir "$STATE_DIR" --port "$PORT" --timeout "$START_TIMEOUT") 2>&1 | tee "$OUT_DIR/start.log"
 [ "${PIPESTATUS[0]}" = 0 ] || fail "docling-serve failed to start (see $OUT_DIR/start.log)"
+
+# 2b. Readiness gate: the launcher exits 0 while the child is alive, even if the
+# port never opened. Not-ready is a startup failure, not an incompatibility.
+echo "== waiting for docling-serve health (up to ${READY_TIMEOUT}s)"
+ready=0
+SECONDS=0
+while :; do
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 \
+    "http://localhost:$PORT/health" 2>/dev/null)" || code=""
+  if [ "$code" = "200" ]; then ready=1; break; fi
+  [ "$SECONDS" -ge "$READY_TIMEOUT" ] && break
+  sleep 1
+done
+[ "$ready" = 1 ] || fail "docling-serve did not become ready within ${READY_TIMEOUT}s after launcher startup (see $OUT_DIR/start.log and $OUT_DIR/docling-serve.log)"
 
 # 3. Existing checker against the real service; pipefail-safe through tee.
 echo "== API check"
