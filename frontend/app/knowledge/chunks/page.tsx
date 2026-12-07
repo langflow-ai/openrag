@@ -307,7 +307,11 @@ function AclSection({
               </span>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <span className="text-sm break-all truncate">
+                  {/* Focusable, so keyboard users can open the identifiers. */}
+                  <span
+                    tabIndex={0}
+                    className="text-sm break-all truncate rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+                  >
                     {entry.name}
                   </span>
                 </TooltipTrigger>
