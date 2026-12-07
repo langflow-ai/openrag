@@ -53,5 +53,4 @@ Follow [scripts/migration/full-restore-runbook.md](full-restore-runbook.md) in o
 ## After both rotations
 
 - Confirm both new keys are in the secrets manager and match what the pods use.
-- Re-authorize any connection whose OAuth cache was missing (see the runbook counts).
 - Record the rotation date, operator, and keys' secrets-manager versions in your change record. Schedule the next rotation.
