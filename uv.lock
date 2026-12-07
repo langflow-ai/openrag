@@ -2951,7 +2951,7 @@ requires-dist = [
     { name = "mcp", specifier = ">=2.2.0,<3.0.0" },
     { name = "msal", specifier = ">=1.29.0" },
     { name = "multidict", specifier = ">=6.9.1" },
-    { name = "oauthlib", specifier = ">=4.0.0" },
+    { name = "oauthlib", specifier = ">=4.0.1" },
     { name = "openai", specifier = ">=3.31,<4" },
     { name = "opensearch-py", extras = ["async"], specifier = ">=3.0.0" },
     { name = "opentelemetry-api", specifier = ">=1.45.1" },
