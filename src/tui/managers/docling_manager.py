@@ -100,6 +100,16 @@ class DoclingManager:
                     temporary_path = Path(f.name)
                     json.dump(identity, f)
                 with self._state_lock():
+                    # Two starts can both pass is_running() before either saves.
+                    # Never replace the record of a different live owner.
+                    try:
+                        existing, _ = self._load_owned_process()
+                    except (OSError, ValueError, KeyError, TypeError, psutil.Error):
+                        existing = None  # no record, or a stale/unverifiable one
+                    if existing is not None and existing.pid != pid and existing.is_running():
+                        raise RuntimeError(
+                            f"State directory already owns a live Docling process (PID {existing.pid})"
+                        )
                     temporary_path.replace(self._pid_file)
             except Exception:
                 # A child without a persisted identity cannot be recovered by

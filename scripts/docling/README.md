@@ -103,7 +103,8 @@ docker run --rm --entrypoint python -v "$PWD/scripts/docling:/check:ro" -w /chec
 ```
 
 Exit codes: `0` compatible; `1` any failure (consumer discovery, startup,
-request, conversion, timeout, expected text, validation). SIGINT and SIGTERM
+readiness, request, conversion, timeout, expected text, validation); `2` invalid
+configuration (`DOCLING_READY_TIMEOUT`), reported before anything starts. SIGINT and SIGTERM
 exit with 130 and 143, respectively, and use the same cleanup path.
 
 Each invocation creates a fresh `.docling-state.*` directory inside its output

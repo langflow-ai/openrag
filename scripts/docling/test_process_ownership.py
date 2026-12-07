@@ -167,6 +167,22 @@ class ProcessOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager._pid_file.read_text(), record)
         self.assertIsNone(replacement.poll())
 
+    async def test_competing_start_does_not_replace_live_owner_record(self):
+        first = DoclingManager(state_dir=self.root / "run")
+        self.assertTrue((await self.start(first))[0])
+        record = first._pid_file.read_text()
+        second = DoclingManager(state_dir=first._tui_dir)
+        # Simulate both starts having passed is_running() before either saved.
+        with patch.object(second, "is_running", return_value=False):
+            started, message = await self.start(second)
+        self.assertFalse(started)
+        self.assertIn("already owns", message)
+        self.assertIsNotNone(self.children[1].poll())  # the competing child was reaped
+        self.assertIsNone(self.children[0].poll())  # the owner is untouched
+        self.assertEqual(first._pid_file.read_text(), record)
+        self.assertTrue((await DoclingManager(state_dir=first._tui_dir).stop())[0])
+        self.assertIsNotNone(self.children[0].poll())
+
     async def test_unpersisted_child_is_reaped(self):
         manager = DoclingManager(state_dir=self.root / "run")
         with patch("tui.managers.docling_manager.json.dump", side_effect=OSError("disk full")):
