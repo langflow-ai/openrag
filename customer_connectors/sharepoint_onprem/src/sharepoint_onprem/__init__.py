@@ -271,9 +271,10 @@ class _AclBuilder:
         self._principals.append(role)
         self._label(role, "group", member, external_id=str(group_id))
 
-    def acl(self, owner):
+    def acl(self):
+        # No owner: the host indexes the syncing OpenRAG user as owner and never
+        # reads DocumentACL.owner, and a SharePoint login must not become one.
         return DocumentACL(
-            owner=owner,
             allowed_users=unique_acl_principals(self._users),
             allowed_groups=unique_acl_principals(self._groups),
             allowed_principals=unique_acl_principals(self._principals),
@@ -1184,9 +1185,8 @@ class SharePointOnPremConnector(BaseConnector):
         """
         author = metadata.get("Author")
         author = author if isinstance(author, dict) else {}
-        owner = _text(author, "Email") or _text(author, "LoginName")
         try:
-            return self._item_acl(session, site, path, metadata.get("Level"), author).acl(owner)
+            return self._item_acl(session, site, path, metadata.get("Level"), author).acl()
         except PermissionError:
             logger.error(
                 "Failed to read SharePoint permissions for a file. Error: access denied. "
@@ -1199,7 +1199,7 @@ class SharePointOnPremConnector(BaseConnector):
                 "Only the connection owner can search the file.",
                 error,
             )
-        return DocumentACL(owner=owner)
+        return DocumentACL()
 
     def _get_file_content(self, file_id):
         self._settings()
@@ -1332,7 +1332,7 @@ class SharePointOnPremConnector(BaseConnector):
         for site, groups in site_groups:
             for group in groups:
                 identity.add_sharepoint_group(site, group)
-        acl = identity.acl(None)
+        acl = identity.acl()
         with self._lock:
             self._identity_cache = (time.monotonic() + _LIBRARY_CACHE_SECONDS, acl)
         return acl
