@@ -873,6 +873,43 @@ def test_connected_user_matches_the_principals_recorded_at_ingest(connector):
     assert len(server.calls) == before  # one lookup serves every hook
 
 
+@pytest.mark.parametrize(
+    ("blocked", "readable"),
+    [("/sites/beta", SITE), (SITE, "/sites/beta")],
+)
+def test_site_refusing_the_connected_user_drops_only_that_sites_groups(
+    connector, caplog, blocked, readable
+):
+    adapter, server = connector
+    server.blocked_site = blocked
+    with caplog.at_level("WARNING", logger="sharepoint_onprem"):
+        principals = run(adapter.get_current_user_principals())
+        roles = run(adapter.get_current_user_group_roles())
+    # The user principal still comes from the site that answers.
+    assert principals == [user_principal(ALICE["LoginName"])]
+    assert roles == [sharepoint_group_role(7, readable)]
+    assert "cannot read its groups on nominated site path" in caplog.text
+
+
+def test_connected_user_refused_by_every_site_has_no_identity(connector):
+    adapter, server = connector
+    server.status.update({"currentuser": 403})
+    with pytest.raises(PermissionError):
+        run(adapter.get_current_user_principals())
+
+
+def test_transient_identity_failure_is_raised_not_cached(connector):
+    adapter, server = connector
+    server.status["currentuser/groups"] = "timeout"
+    with pytest.raises(TimeoutError):
+        run(adapter.get_current_user_group_roles())
+    server.status.clear()
+    assert run(adapter.get_current_user_group_roles()) == [
+        sharepoint_group_role(7),
+        sharepoint_group_role(7, "/sites/beta"),
+    ]
+
+
 def test_authentication_checks_every_nominated_site(connector):
     adapter, server = connector
     server.blocked_site = "/sites/beta"

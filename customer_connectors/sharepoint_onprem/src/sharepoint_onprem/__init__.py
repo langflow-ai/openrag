@@ -1257,30 +1257,52 @@ class SharePointOnPremConnector(BaseConnector):
         principals recorded at ingest: their user principal and the SharePoint
         groups they belong to on each nominated site. Membership of directory
         groups is not visible through SharePoint REST.
+
+        A site that refuses the account (denied or missing) contributes no
+        groups instead of failing the whole identity, which would cost the user
+        their grants on every other site too; that still fails closed. The user
+        principal comes from the first site that answers. Timeouts, connection
+        errors and malformed responses propagate, so a transient fault is never
+        cached as "no groups".
         """
         self._settings()
         with self._lock:
             cached = self._identity_cache
         if cached is not None and time.monotonic() < cached[0]:
             return cached[1]
-        identity = _AclBuilder(self._approved_origin)
+        user = None
+        site_groups = []
         with self._borrow_session() as session:
-            identity.add(
-                self._json(
-                    session,
-                    self._url(self._sites[0], "currentuser"),
-                    params={"$select": "Id,LoginName,Title,Email,PrincipalType"},
-                )
-            )
-            for site in self._sites:
-                groups = self._collection(
-                    session,
-                    site,
-                    "currentuser/groups",
-                    {"$select": "Id,LoginName,Title", "$top": str(_PAGE_SIZE)},
-                )
-                for group in groups:
-                    identity.add_sharepoint_group(site, group)
+            for index, site in enumerate(self._sites):
+                try:
+                    if user is None:
+                        user = self._json(
+                            session,
+                            self._url(site, "currentuser"),
+                            params={"$select": "Id,LoginName,Title,Email,PrincipalType"},
+                        )
+                    groups = self._collection(
+                        session,
+                        site,
+                        "currentuser/groups",
+                        {"$select": "Id,LoginName,Title", "$top": str(_PAGE_SIZE)},
+                    )
+                except (PermissionError, FileNotFoundError):
+                    logger.warning(
+                        "The connected SharePoint account cannot read its groups on "
+                        "nominated site path %d; it matches no grants from that site's "
+                        "SharePoint groups.",
+                        index,
+                    )
+                    continue
+                site_groups.append((site, groups))
+        if user is None:
+            raise PermissionError("The SharePoint account cannot open any nominated site")
+        identity = _AclBuilder(self._approved_origin)
+        identity.add(user)
+        for site, groups in site_groups:
+            for group in groups:
+                identity.add_sharepoint_group(site, group)
         acl = identity.acl(None)
         with self._lock:
             self._identity_cache = (time.monotonic() + _LIBRARY_CACHE_SECONDS, acl)
