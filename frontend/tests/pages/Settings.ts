@@ -93,14 +93,10 @@ export class Settings {
     return this.page.getByRole("heading", { name: providerName });
   }
 
-  /**
-   * Get locator for watsonx option by value
-   * Uses data-testid for precise, strict-mode-safe matching
-   * @param value - The option value (URL string)
-   * @returns Locator for the option
-   */
-  private getWatsonxOption(value: string) {
-    return this.page.getByTestId(`model-option-${value}`);
+  private async selectWatsonxEndpoint(value: string) {
+    await this.watsonxEndPointCombobox().click();
+    await this.page.getByPlaceholder("Search endpoint...").fill(value);
+    await this.page.getByRole("option", { name: value, exact: true }).click();
   }
 
   /**
@@ -397,15 +393,7 @@ export class Settings {
       await configureBtn.click();
       await expect(this.getSetupHeading("IBM watsonx.ai")).toBeVisible();
       const { url, projectId, apiKey } = config.watsonx;
-      await this.watsonxEndPointCombobox().click();
-      // Wait for the dropdown to open by polling until any option appears
-      await this.page.waitForSelector('[role="option"]', {
-        state: "visible",
-        timeout: 15000,
-      });
-      const option = this.getWatsonxOption(url);
-      await expect(option).toBeVisible({ timeout: 10000 });
-      await option.click();
+      await this.selectWatsonxEndpoint(url);
       await this.watsonxProjectIDInput().fill(projectId);
       await this.apiKeyInput().fill(apiKey);
       await this.saveModelProviderButton().click();
@@ -424,14 +412,7 @@ export class Settings {
         await editBtn.click();
         await expect(this.getSetupHeading("IBM watsonx.ai")).toBeVisible();
         const { url, projectId, apiKey } = config.watsonx;
-        await this.watsonxEndPointCombobox().click();
-        await this.page.waitForSelector('[role="option"]', {
-          state: "visible",
-          timeout: 15000,
-        });
-        const option = this.getWatsonxOption(url);
-        await expect(option).toBeVisible({ timeout: 10000 });
-        await option.click();
+        await this.selectWatsonxEndpoint(url);
         await this.watsonxProjectIDInput().fill(projectId);
         await this.apiKeyInput().fill(apiKey);
         await this.saveModelProviderButton().click();
@@ -715,15 +696,7 @@ export class Settings {
     }
 
     await expect(this.getSetupHeading("IBM watsonx.ai")).toBeVisible();
-    await this.watsonxEndPointCombobox().click();
-    // Wait for the dropdown to open by polling until any option appears
-    await this.page.waitForSelector('[role="option"]', {
-      state: "visible",
-      timeout: 15000,
-    });
-    const option = this.getWatsonxOption(url);
-    await expect(option).toBeVisible({ timeout: 10000 });
-    await option.click();
+    await this.selectWatsonxEndpoint(url);
     await this.watsonxProjectIDInput().fill(projectId);
     await this.apiKeyInput().fill(apiKey);
     await this.saveModelProviderButton().click();
