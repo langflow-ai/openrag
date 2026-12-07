@@ -404,7 +404,7 @@ def test_navigation_inventory_and_download(connector):
     selected = next(entry for entry in inventory if entry["name"] == "doc-536.txt")
     document = run(adapter.get_file_content(selected["id"]))
     assert document.content == b"document 536"
-    assert document.acl.owner == "Alice@Corp.example"
+    assert document.acl.owner is None  # the host indexes the syncing user
     assert document.acl.allowed_users == [
         "bob@corp.example",
         "Alice@Corp.example",
@@ -661,7 +661,7 @@ def test_download_records_who_sharepoint_lets_read_the_file(connector):
         group_role(FINANCE["LoginName"]),
     ]
     assert reader_names(acl) == EVERY_READER
-    assert acl.owner == "Alice@Corp.example"
+    assert acl.owner is None
 
 
 @pytest.mark.parametrize("login", ["i:0#.w|corp\\bob", "i:05.t|adfs|bob@corp.example"])
