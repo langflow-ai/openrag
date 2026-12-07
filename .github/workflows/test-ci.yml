@@ -343,6 +343,84 @@ jobs:
             sleep 5
           done || true
 
+  docling-api-compat:
+    # Real docling-serve (launcher pins) -> bundled PDF -> DoclingDocument.model_validate
+    # inside this PR's Langflow image. No OpenRAG stack is started.
+    name: Docling API compatibility
+    needs: [changes, build-images]
+    if: ${{ github.event_name != 'push' && (needs.changes.outputs.integration == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on:
+      labels: "ubuntu-latest"
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up UV
+        uses: astral-sh/setup-uv@v10.0.1
+        with:
+          version: latest
+          enable-cache: true
+
+      - name: Python version
+        run: uv python install 3.13
+
+      - name: Process ownership regression tests (no Docling or Docker service)
+        run: uv run python -m unittest discover -s scripts/docling -p test_process_ownership.py -v
+
+      - name: Download Langflow image artifact (Fork fallback)
+        if: env.IS_FORK == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: openrag-ci-image-langflow-${{ github.sha }}
+          path: .ci-artifacts
+
+      - name: Load Langflow image (Fork fallback)
+        if: env.IS_FORK == 'true'
+        run: |
+          docker load -i .ci-artifacts/langflow.tar
+          rm -rf .ci-artifacts
+
+      - name: Log in to GHCR
+        if: env.IS_FORK != 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull and tag Langflow image
+        if: env.IS_FORK != 'true'
+        run: |
+          REPO="$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          docker pull "ghcr.io/${REPO}/openrag-langflow:${{ github.sha }}"
+          docker tag "ghcr.io/${REPO}/openrag-langflow:${{ github.sha }}" "langflowai/openrag-langflow:${CI_IMAGE_TAG}"
+
+      - name: Validator unit tests (real docling-core from the Langflow image)
+        run: |
+          docker run --rm --entrypoint python -v "$PWD/scripts/docling:/check:ro" -w /check \
+            "langflowai/openrag-langflow:${CI_IMAGE_TAG}" -B -m unittest test_validate_docling_result -v
+
+      - name: Run Docling API compatibility check
+        timeout-minutes: 25
+        env:
+          LANGFLOW_IMAGE: langflowai/openrag-langflow:${{ env.CI_IMAGE_TAG }}
+          DOCLING_START_TIMEOUT: "900"
+          DOCLING_CONVERT_TIMEOUT: "300"
+        run: scripts/docling/run_compat_check.sh docling-compat-out
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: docling-compat-diagnostics
+          path: docling-compat-out/
+          if-no-files-found: ignore
+          retention-days: 7
+
   e2e-run:
     needs: [changes, build-images]
     if: ${{ github.event_name != 'push' && (needs.changes.outputs.e2e == 'true' || github.event_name == 'workflow_dispatch') }}
@@ -570,7 +648,7 @@ jobs:
           retention-days: 14
 
   tests:
-    needs: [changes, build-images, test-suite]
+    needs: [changes, build-images, test-suite, docling-api-compat]
     if: always() && github.event_name != 'push'
     runs-on:
       labels: "ubuntu-latest"
@@ -586,6 +664,10 @@ jobs:
             fi
             if [ "${{ needs.test-suite.result }}" != "success" ]; then
               echo "one or more integration suites failed"
+              exit 1
+            fi
+            if [ "${{ needs.docling-api-compat.result }}" != "success" ]; then
+              echo "Docling API compatibility check failed"
               exit 1
             fi
           fi

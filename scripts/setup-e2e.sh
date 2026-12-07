@@ -245,6 +245,17 @@ until [ "$(curl -s http://localhost:${OPENRAG_BACKEND_PORT}/search/health -o /de
     echo "Waiting for Backend... (${ELAPSED}s/${TIMEOUT}s)"
 done
 
+echo "Waiting for Docling through the backend..."
+DOCLING_DEADLINE=$((SECONDS + TIMEOUT))
+until curl -fsS --max-time 8 "http://localhost:${OPENRAG_BACKEND_PORT}/docling/health" 2>/dev/null | grep -Eq '"status"[[:space:]]*:[[:space:]]*"healthy"'; do
+    if [ "$SECONDS" -ge "$DOCLING_DEADLINE" ]; then
+        echo "ERROR: Docling did not become healthy through the backend within ${TIMEOUT}s"
+        exit 1
+    fi
+    echo "Waiting for Docling..."
+    sleep 5
+done
+
 echo "Waiting for OpenSearch security configuration to be applied..."
 ELAPSED=0
 until ${CONTAINER_RUNTIME} logs ${OPENSEARCH_CONTAINER} 2>&1 | grep -q "Security configuration applied successfully" || [ $ELAPSED -ge 60 ]; do

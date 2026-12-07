@@ -38,6 +38,9 @@ Usage: $(basename "$0") [options]
                        command prefix that runs python in the Langflow pod; the script
                        reads its docling-core schema and uses it instead. Example:
                        "oc -n cpd-instance exec deploy/openrag-lf -c langflow --"
+      --expect-text STR
+                       fail unless STR appears in the extracted text items (smoke tests on a
+                       known fixture; leave unset for arbitrary documents)
       --self-test      run the schema compatibility tests offline and exit
   -h, --help           show this help
 
@@ -58,6 +61,7 @@ MAX_SCHEMA="${DOCLING_MAX_SCHEMA:-}"
 MAX_SCHEMA_SOURCE="--max-schema / \$DOCLING_MAX_SCHEMA"
 CONSUMER_EXEC=""
 SELF_TEST=false
+EXPECT_TEXT=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -72,6 +76,7 @@ while [ $# -gt 0 ]; do
     -k|--insecure) INSECURE=(-k); shift ;;
     --max-schema) MAX_SCHEMA="$2"; shift 2 ;;
     --consumer-exec) CONSUMER_EXEC="$2"; shift 2 ;;
+    --expect-text) EXPECT_TEXT="$2"; shift 2 ;;
     --self-test) SELF_TEST=true; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -123,6 +128,13 @@ be_problems() {
        need(($d.pages // {} | type) == "object"; "json_content.pages is not an object")
      end)
   ' "$1" 2>/dev/null || echo "result is not valid JSON"
+}
+
+# Smoke-test content check: does any extracted text item contain the marker?
+# text_missing RESULT_JSON_FILE MARKER -> 0 if found, 1 if absent or unreadable
+text_missing() {
+  jq -e --arg m "$2" '[(.document.json_content.texts // [])[] | (.text // "") | select(contains($m))] | length > 0' "$1" >/dev/null 2>&1 && return 1
+  return 0
 }
 
 # Langflow contract: the DoclingRemoteComponent in flows/ingestion_flow.json
@@ -211,6 +223,16 @@ if [ "$SELF_TEST" = true ]; then
   expect fail "body null"                            lf_ok '{"document":{"json_content":{"name":"sample","body":null}}}'
   expect fail "json_content true"                    lf_ok '{"document":{"json_content":true}}'
   expect fail "not JSON"                             lf_ok 'not json'
+
+  echo "text_missing (--expect-text)"
+  # shellcheck disable=SC2329  # invoked indirectly through expect
+  has_text() { printf '%s' "$1" > "$F"; ! text_missing "$F" "$2"; }
+  T='{"document":{"json_content":{"texts":[{"text":"UNIQUE TOKEN: DOCLING-CHECK-001"}]}}}'
+  expect ok   "marker present"                       has_text "$T" DOCLING-CHECK-001
+  expect fail "marker absent"                        has_text "$T" DOCLING-CHECK-002
+  expect fail "no texts"                             has_text '{"document":{"json_content":{"texts":[]}}}' DOCLING-CHECK-001
+  expect fail "json_content null"                    has_text '{"document":{"json_content":null}}' DOCLING-CHECK-001
+  expect fail "not JSON"                             has_text 'not json' DOCLING-CHECK-001
   rm -f "$F"
 
   echo; echo "$pass passed, $fail failed"
@@ -420,6 +442,15 @@ if [ "${STATUS:-}" = success ]; then
 else
   step 5 "Fetch result" "skipped: conversion did not succeed"
   record FAIL "result" "skipped"
+fi
+
+# 5b. Expected text (smoke fixtures only) ---------------------------------
+if [ -n "$EXPECT_TEXT" ]; then
+  if [ "$HTTP_CODE" = 200 ] && [ "${STATUS:-}" = success ] && ! text_missing "$BODY" "$EXPECT_TEXT"; then
+    record OK "expected text" "found '$EXPECT_TEXT'"
+  else
+    record FAIL "expected text" "'$EXPECT_TEXT' not found in extracted text"
+  fi
 fi
 
 # 6. OpenRAG backend schema -----------------------------------------------
