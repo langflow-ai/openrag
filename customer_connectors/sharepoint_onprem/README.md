@@ -61,6 +61,11 @@ A SharePoint group whose membership the account cannot view (its owner set "Who 
 
 "Make documents available to all users" removes the owner and ignores SharePoint permissions entirely; do not use it for content with restricted permissions.
 
+Trust assumptions, to review before rollout:
+
+- **E-mail grants trust OpenRAG's sign-in provider.** OpenSearch matches `allowed_users` against the e-mail in OpenRAG's session token, which is copied from the sign-in provider (with Google sign-in, from Google's user info) and marked verified without a further check. A user who can sign in with someone else's e-mail address, for example through an IdP that lets users edit their e-mail or issues unverified addresses, receives that person's SharePoint grants. Use a sign-in provider that issues only verified, administrator-controlled addresses. The SharePoint Online connector relies on the same match.
+- **The service-account connection sees what the service account sees.** The OpenRAG user who saves a connection with the service identity receives that identity's principals, and the identity is usually in each site's Owners group or has Full Control. That user therefore finds every document from those sites that any OpenRAG user ingested and that grants the service identity or its groups: effectively administrator visibility. Let only an administrator own that connection. Users who should see only their own access connect their own SharePoint account.
+
 ## Known limits and safety
 
 - Configured site paths are explicit because SharePoint farm-wide Search/site discovery is not universally enabled. Hidden/system libraries should not appear; an inaccessible site or a failed page is an error, **not** an empty successful inventory. A user cannot browse or download a file outside the persisted selected sites/libraries.
