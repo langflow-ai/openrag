@@ -1103,13 +1103,11 @@ class SharePointOnPremConnector(BaseConnector):
         covered. Only assignments whose permission levels include the read right
         count ("Limited Access" does not). A draft is visible only to whom the
         library's draft visibility allows: editors, or approvers plus the item's
-        author. A checked-out file may be the account's own private copy, so it
-        gets no readers. Site collection administrators and web-application
-        policies are not role assignments and are not read.
+        author. Checked-out files never reach here (see _get_file_content). Site
+        collection administrators and web-application policies are not role
+        assignments and are not read.
         """
         level = _int(level)
-        if level == _CHECKED_OUT:
-            raise ValueError("file is checked out, so the downloaded copy may be private")
         if level not in (_PUBLISHED, _DRAFT):
             raise ValueError("Unknown SharePoint file level")
         item = self._file_endpoint(path) + "/ListItemAllFields"
@@ -1148,7 +1146,7 @@ class SharePointOnPremConnector(BaseConnector):
 
     def _read_acl(self, session, site, path, metadata):
         """The file's ACL, or an empty one when SharePoint's answer is definitive
-        but unusable (denied, missing, malformed, checked out).
+        but unusable (denied, missing, malformed).
 
         An empty ACL leaves the file visible to the connection owner only, and
         on re-sync it replaces grants an earlier sync recorded. Timeouts and
@@ -1198,6 +1196,16 @@ class SharePointOnPremConnector(BaseConnector):
                 length = metadata.get("Length")
                 if length is not None and _size(length) > _MAX_FILE_BYTES:
                     raise ValueError("SharePoint file exceeds size limit")
+                # Level 255 means checked out by anyone, and does not say whether
+                # the last checked-in version is published or a draft, so its
+                # readers are unknown. Fail without deleting: the indexed version
+                # and its grants stay until the file is checked in. A malformed
+                # Level is left to _read_acl, which indexes it owner-only.
+                if metadata.get("Level") in (_CHECKED_OUT, str(_CHECKED_OUT)):
+                    raise RuntimeError(
+                        "SharePoint file is checked out; keeping the indexed version "
+                        "until it is checked in"
+                    )
                 content = self._request(
                     session, self._url(site, endpoint + "/$value"), limit=_MAX_FILE_BYTES
                 )
