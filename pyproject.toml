@@ -76,7 +76,7 @@ dependencies = [
     "filelock>=4.2.1",
     "mako>=1.4.2",
     "multidict>=6.9.1",
-    "oauthlib>=4.0.0",
+    "oauthlib>=4.0.1",
     "opentelemetry-api>=1.45.1",
 ]
 
