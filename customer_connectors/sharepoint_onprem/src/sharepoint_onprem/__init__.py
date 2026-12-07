@@ -330,6 +330,8 @@ class SharePointOnPremConnector(BaseConnector):
         self._idle_sessions: list[tuple[requests.Session, float]] = []
         self._library_cache: dict[str, tuple[float, dict[str, str]]] = {}
         self._identity_cache: tuple[float, DocumentACL] | None = None
+        # SharePoint groups whose hidden membership was already logged.
+        self._hidden_groups_logged: set[tuple[str, int]] = set()
         self._authenticated_until = 0.0
 
     @staticmethod
@@ -1077,6 +1079,33 @@ class SharePointOnPremConnector(BaseConnector):
             {"$select": "Id,LoginName,Title,Email,PrincipalType", "$top": str(_PAGE_SIZE)},
         )
 
+    def _readable_group_members(self, session, site, group_id):
+        """Members of a SharePoint group, or none when its membership is hidden.
+
+        A group owner can restrict "Who can view the membership of the group?"
+        to its members, and SharePoint then denies the listing. Only that
+        group's members are dropped (fail closed): its principal is still
+        recorded, so a member who connects their own account matches it, and
+        the file's other grants are kept. Logged once per group and connector.
+        """
+        try:
+            return self._group_members(session, site, group_id)
+        except PermissionError:
+            key = (site, group_id)
+            with self._lock:
+                first = key not in self._hidden_groups_logged
+                self._hidden_groups_logged.add(key)
+            if first:
+                logger.error(
+                    "Cannot read the members of SharePoint group %d on nominated site "
+                    "path %d: access denied. Its members find the file only by "
+                    "connecting their own SharePoint account. Set the group's "
+                    "membership to be visible to everyone to include them.",
+                    group_id,
+                    self._sites.index(site),
+                )
+            return []
+
     def _can_view(self, session, site, item, user):
         """Whether SharePoint lets ``user`` view the item, group memberships included.
 
@@ -1138,7 +1167,7 @@ class SharePointOnPremConnector(BaseConnector):
                 raise ValueError("Invalid SharePoint REST response")
             if member.get("PrincipalType") == _SHAREPOINT_GROUP:
                 readers.add_sharepoint_group(site, member)
-                for user in self._group_members(session, site, _principal_id(member)):
+                for user in self._readable_group_members(session, site, _principal_id(member)):
                     readers.add(user)
             else:
                 readers.add(member)

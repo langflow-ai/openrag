@@ -760,7 +760,6 @@ def missing(endpoint):
     [
         denied(ASSIGNMENTS),
         missing(ASSIGNMENTS),
-        denied(MEMBERS_USERS),
         missing(MEMBERS_USERS),
         missing_bindings,
         missing_login,
@@ -783,6 +782,23 @@ def test_unusable_permissions_leave_the_file_to_the_connection_owner(
     assert (document.acl.allowed_users, document.acl.allowed_principals) == ([], [])
     assert document.acl.allowed_groups == []
     assert "Failed to read SharePoint permissions for a file" in caplog.text
+
+
+def test_hidden_group_membership_drops_only_that_groups_members(connector, caplog):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    server.status[MEMBERS_USERS] = 403  # "Who can view membership": Group Members
+    with caplog.at_level("ERROR", logger="sharepoint_onprem"):
+        acl = run(adapter.get_file_content(file_id)).acl
+        run(adapter.get_file_content(file_id))
+    # Direct grants survive; the group is still recorded, so a member who
+    # connects their own account matches it. Its members are not expanded.
+    assert "alice@corp.example" in acl.allowed_users
+    assert "bob@corp.example" not in acl.allowed_users
+    assert sharepoint_group_role(7) in acl.allowed_groups
+    assert sharepoint_group_role(7) in acl.allowed_principals
+    assert "Failed to read SharePoint permissions for a file" not in caplog.text
+    assert caplog.text.count("Cannot read the members of SharePoint group 7") == 1
 
 
 @pytest.mark.parametrize("endpoint", [ASSIGNMENTS, MEMBERS_USERS])
