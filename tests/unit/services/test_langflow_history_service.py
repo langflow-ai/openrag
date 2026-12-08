@@ -45,3 +45,15 @@ def test_user_message_with_sdk_text_is_not_classified():
     assert out[0]["role"] == "user"
     assert out[0]["error"] is False
     assert out[0]["content"] == SDK_ERROR
+
+
+def test_sdk_error_after_short_unterminated_candidates_is_flagged_as_error():
+    text = (
+        'Error code: 400 - {"message": "unfinished\n'
+        "Error code: 400 - {'message': 'unfinished\n"
+        "Error code: 500 - {'error': {'message': 'Bad request'}}"
+    )
+    out = _convert([_msg(text)])
+
+    assert len(out) == 1
+    assert out[0]["error"] is True

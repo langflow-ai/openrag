@@ -777,3 +777,29 @@ def test_looks_like_provider_error_content_unterminated_candidates_stay_linear()
     start = time.perf_counter()
     looks_like_provider_error_content(text)
     assert time.perf_counter() - start < 0.5
+
+
+_TWO_UNFINISHED_THEN_SDK_ERROR = (
+    'Error code: 400 - {"message": "unfinished\n'
+    "Error code: 400 - {'message': 'unfinished\n"
+    "Error code: 500 - {'error': {'message': 'Bad request'}}"
+)
+
+
+def test_looks_like_provider_error_content_short_unterminated_candidates_keep_budget():
+    # Each incomplete object is charged for what was scanned, not the whole window,
+    # so two short ones cannot exhaust the budget before the real error is reached.
+    assert looks_like_provider_error_content(_TWO_UNFINISHED_THEN_SDK_ERROR)
+
+
+def test_has_sdk_error_body_charges_actual_scan_work():
+    from api.provider_validation import _sdk_object_has_error_key
+
+    text = "error code: 400 - {'a"
+    start = text.index("{")
+    found, resume, scanned = _sdk_object_has_error_key(text, start)
+    assert (found, resume, scanned) == (False, start + 1, len(text) - start)
+
+
+def test_looks_like_provider_error_content_deeply_nested_json_does_not_raise():
+    assert not looks_like_provider_error_content("{" + '"a":{' * 100000)

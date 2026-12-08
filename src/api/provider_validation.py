@@ -341,12 +341,15 @@ _PROVIDER_ERROR_ENVELOPE_CODES = frozenset(
 )
 
 
-def _sdk_object_has_error_key(lowered: str, start: int) -> tuple[bool, int]:
-    """Scan the object opening at ``start`` once; return (has error key, resume index).
+def _sdk_object_has_error_key(lowered: str, start: int) -> tuple[bool, int, int]:
+    """Scan the object opening at ``start`` once.
+
+    Returns ``(has error key, resume index, characters scanned)``.
 
     Keys are whole quoted strings followed by ``:``, so ``'error':`` inside a quoted
     value does not count. An unterminated object resumes just after its opening brace
-    (within a bounded window) so a later SDK error is still found.
+    (within a bounded window) so a later SDK error is still found. The scanned count is
+    the real work done, so the caller's budget is spent on it and not on the window size.
     """
     depth = 0
     quote = ""
@@ -369,7 +372,7 @@ def _sdk_object_has_error_key(lowered: str, start: int) -> tuple[bool, int]:
                     while j < n and lowered[j].isspace():
                         j += 1
                     if j < n and lowered[j] == ":":
-                        return True, n
+                        return True, n, i + 1 - start
         elif ch in "\"'":
             quote = ch
             token_start = i + 1
@@ -378,9 +381,9 @@ def _sdk_object_has_error_key(lowered: str, start: int) -> tuple[bool, int]:
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                return False, i + 1
+                return False, i + 1, i + 1 - start
         i += 1
-    return False, start + 1
+    return False, start + 1, limit - start
 
 
 def _has_sdk_error_body(lowered: str) -> bool:
@@ -390,10 +393,10 @@ def _has_sdk_error_body(lowered: str) -> bool:
     budget = 4 * len(lowered) + _SDK_OBJECT_SCAN_WINDOW
     while budget > 0 and (prefix := _SDK_ERROR_PREFIX_RE.search(lowered, pos)) is not None:
         start = prefix.end() - 1
-        found, pos = _sdk_object_has_error_key(lowered, start)
+        found, pos, scanned = _sdk_object_has_error_key(lowered, start)
         if found:
             return True
-        budget -= max(pos - start, 1) if pos > start + 1 else _SDK_OBJECT_SCAN_WINDOW
+        budget -= scanned
     return False
 
 
@@ -403,7 +406,8 @@ def _is_provider_error_envelope(content: str) -> bool:
         return False
     try:
         data = json.loads(content)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # Deeply nested content is ordinary text to this check, not an envelope.
         return False
     if not isinstance(data, dict):
         return False

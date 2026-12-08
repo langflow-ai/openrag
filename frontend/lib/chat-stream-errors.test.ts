@@ -173,6 +173,8 @@ const BENIGN_ERROR_KEY_TEXTS: string[] = [
   "Error code: 400 - {\"error': 'x'}",
 ];
 const SDK_ERROR_TEXTS: string[] = [
+  // Two short unterminated candidates must not exhaust the scan budget before the real error.
+  "Error code: 400 - {\"message\": \"unfinished\nError code: 400 - {'message': 'unfinished\nError code: 500 - {'error': {'message': 'Bad request'}}",
   'Error code: 400 - {\'message\': \'unfinished\nError code: 500 - {"error":{"message":"Bad request"}}',
   'Error code: 400-{"error": {"message": "x"}}',
   '{"error": {"code": "context_length_exceeded"}}',

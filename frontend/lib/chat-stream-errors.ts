@@ -140,12 +140,13 @@ const PROVIDER_ERROR_ENVELOPE_CODES = new Set([
  * Scan the object opening at `start` once. A key is a whole quoted string followed
  * by `:`, so `'error':` inside a quoted value does not count. Returns whether an
  * error key was found and where to resume: after the object, or just after its
- * opening brace when it is unterminated within the window.
+ * opening brace when it is unterminated within the window, and how many characters
+ * were scanned so the caller can charge its budget for the real work done.
  */
 function scanSdkObjectForErrorKey(
   lowered: string,
   start: number,
-): { found: boolean; resume: number } {
+): { found: boolean; resume: number; scanned: number } {
   let depth = 0;
   let quote = "";
   let escaped = false;
@@ -167,7 +168,7 @@ function scanSdkObjectForErrorKey(
             j += 1;
           }
           if (lowered[j] === ":") {
-            return { found: true, resume: n };
+            return { found: true, resume: n, scanned: i + 1 - start };
           }
         }
       }
@@ -179,11 +180,11 @@ function scanSdkObjectForErrorKey(
     } else if (ch === "}") {
       depth -= 1;
       if (depth === 0) {
-        return { found: false, resume: i + 1 };
+        return { found: false, resume: i + 1, scanned: i + 1 - start };
       }
     }
   }
-  return { found: false, resume: start + 1 };
+  return { found: false, resume: start + 1, scanned: limit - start };
 }
 
 function hasSdkErrorBody(lowered: string): boolean {
@@ -197,11 +198,11 @@ function hasSdkErrorBody(lowered: string): boolean {
       return false;
     }
     const start = prefix.index + prefix[0].length - 1;
-    const { found, resume } = scanSdkObjectForErrorKey(lowered, start);
+    const { found, resume, scanned } = scanSdkObjectForErrorKey(lowered, start);
     if (found) {
       return true;
     }
-    budget -= resume > start + 1 ? resume - start : SDK_OBJECT_SCAN_WINDOW;
+    budget -= scanned;
     pos = resume;
   }
   return false;
