@@ -2,7 +2,7 @@
 
 Same procedure as [langflow-key-rotation.md](langflow-key-rotation.md), changed so that neither the old nor the new Fernet key is ever printed, typed into a command, or left in shell history. Keys travel only through files with mode 600, pipes, and command substitution. Fingerprints (the first 12 hex characters of a SHA-256) replace visual comparison.
 
-The Langflow 'Fernet' key is used to store Langflow global variables of type 'Credential' in the Langflow sqlite database. After Fernet key-rotation, any Langflow Flows that use encrypted credentials should continue to work.
+The Langflow 'Fernet' key encrypts secrets in the Langflow sqlite database: global variables of type 'Credential', Langflow API keys (`apikey`), MCP server headers and environment values (`mcp_server`), MCP project auth settings (`folder`), deployment provider keys, Store API keys and SSO client secrets. `migrate_secret_key.py` re-encrypts all of them. After Fernet key-rotation, any Langflow Flows that use encrypted credentials should continue to work.
 
 **Rules**
 
@@ -65,7 +65,7 @@ https://github.com/langflow-ai/openrag
 
 then set your current working directory to
 ```
-cd scripts/migration
+cd scripts/migration/langflow
 ```
 
 then:
@@ -164,6 +164,22 @@ IBM Secret Manager / Secret Name:
 ```
 
 The current version must be the new key (stored in step 3). Compare its fingerprint with the fingerprint from step 7, without displaying the value.
+
+## Recovery: rotation done with the earlier script
+
+Before this fix, `migrate_secret_key.py` only re-encrypted Credential variables, folder auth settings, Store API keys and SSO secrets. It left `apikey.api_key` and the secrets in `mcp_server.config` under the old key and still reported `0 failures`. Langflow then logs, for example whenever OpenRAG reads its MCP servers:
+
+```
+Decryption using UTF-8 encoded API key failed. Error: InvalidToken(). Retrying decryption using the raw string input.
+API key decryption failed after retry. This may indicate a corrupted key or SECRET_KEY mismatch. Primary error: InvalidToken(), Secondary error: InvalidToken()
+```
+
+To finish such a rotation, run steps 2 to 6 again with these changes, and skip step 7 (the Secret already holds the new key):
+
+- Step 2: write the **old** key (the previous version in Secrets Manager, or the `secret_key.backup.*` file the earlier run wrote) to `$K/old`.
+- Step 3: write the **current** key (the one in `openrag-lf-env`) to `$K/new` instead of generating one.
+
+Values already under the new key are left as they are, so the run re-encrypts only the values the earlier run skipped. The dry run must report `Failed: 0` for every step. A value Langflow rewrote after the earlier rotation holds whatever was written then; restore it from the database backup if it is wrong.
 
 ## Rollback
 
