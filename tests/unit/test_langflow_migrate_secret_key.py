@@ -1,4 +1,4 @@
-"""Operator-facing tests for --repair and --repair-all in the Langflow secret key migration script."""
+"""Operator-facing tests for --repair and --repair-and-reset in the Langflow secret key migration script."""
 
 import hashlib
 import json
@@ -247,34 +247,36 @@ def lost_key_db(damaged_db):
     return damaged_db
 
 
-def test_repair_all_refills_the_key_clears_global_var_headers_and_drops_openrags_key(lost_key_db):
-    result = run_script(lost_key_db, "--repair-all")
+def test_repair_and_reset_refills_the_key_clears_global_var_headers_and_drops_openrags_key(
+    lost_key_db,
+):
+    result = run_script(lost_key_db, "--repair-and-reset")
 
     assert result.returncode == 0, result.stdout + result.stderr
     config = mcp_config(lost_key_db)
     assert config["headers"]["X-Langflow-Global-Var-OPENSEARCH_URL"] == ""
     assert {decrypt(value, NEW_KEY) for value in stored_api_key_slots(lost_key_db)} == {STARTER_KEY}
     assert api_key_names(lost_key_db) == ["MCP Project Starter Project - default"]
-    copies = list(lost_key_db.parent.glob("langflow.db.before-repair-all.*"))
+    copies = list(lost_key_db.parent.glob("langflow.db.before-repair-and-reset.*"))
     assert len(copies) == 1
     assert "openrag-auto-generated" in api_key_names(copies[0])
 
 
-def test_repair_all_deletes_the_starter_server_when_its_key_is_lost_too(lost_key_db):
+def test_repair_and_reset_deletes_the_starter_server_when_its_key_is_lost_too(lost_key_db):
     with sqlite3.connect(lost_key_db) as conn:
         conn.execute(
             "UPDATE apikey SET api_key = ? WHERE name LIKE 'MCP Project%'",
             (encrypt("sk-other", LOST_KEY),),
         )
 
-    result = run_script(lost_key_db, "--repair-all")
+    result = run_script(lost_key_db, "--repair-and-reset")
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert mcp_config(lost_key_db) is None
     assert api_key_names(lost_key_db) == []
 
 
-def test_repair_all_restores_an_api_key_row_that_an_mcp_server_still_holds(lost_key_db):
+def test_repair_and_reset_restores_an_api_key_row_that_an_mcp_server_still_holds(lost_key_db):
     with sqlite3.connect(lost_key_db) as conn:
         conn.execute(
             "UPDATE apikey SET api_key = ? WHERE name LIKE 'MCP Project%'",
@@ -284,7 +286,7 @@ def test_repair_all_restores_an_api_key_row_that_an_mcp_server_still_holds(lost_
     config["headers"]["x-api-key"] = encrypt(STARTER_KEY, OLD_KEY)
     set_mcp_config(lost_key_db, config)
 
-    result = run_script(lost_key_db, "--repair-all")
+    result = run_script(lost_key_db, "--repair-and-reset")
 
     assert result.returncode == 0, result.stdout + result.stderr
     with sqlite3.connect(lost_key_db) as conn:
@@ -294,26 +296,26 @@ def test_repair_all_restores_an_api_key_row_that_an_mcp_server_still_holds(lost_
     assert decrypt(stored, NEW_KEY) == STARTER_KEY
 
 
-def test_repair_all_leaves_everything_when_a_key_of_unknown_use_is_lost(lost_key_db):
+def test_repair_and_reset_leaves_everything_when_a_key_of_unknown_use_is_lost(lost_key_db):
     add_api_key(
         lost_key_db, "sk-ci", name="ci-pipeline", created_at="2026-12-03 10:00:00", key=LOST_KEY
     )
     before = (api_key_names(lost_key_db), mcp_config(lost_key_db))
 
-    result = run_script(lost_key_db, "--repair-all")
+    result = run_script(lost_key_db, "--repair-and-reset")
 
     assert result.returncode == 1
     assert "'ci-pipeline': no key decrypts it" in result.stdout
     assert (api_key_names(lost_key_db), mcp_config(lost_key_db)) == before
 
 
-def test_repair_all_dry_run_reports_without_writing_or_copying(lost_key_db):
+def test_repair_and_reset_dry_run_reports_without_writing_or_copying(lost_key_db):
     before = (api_key_names(lost_key_db), mcp_config(lost_key_db))
 
-    result = run_script(lost_key_db, "--repair-all", "--dry-run")
+    result = run_script(lost_key_db, "--repair-and-reset", "--dry-run")
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Planned: delete API key" in result.stdout
     assert ", 0 failures" in result.stdout
     assert (api_key_names(lost_key_db), mcp_config(lost_key_db)) == before
-    assert not list(lost_key_db.parent.glob("langflow.db.before-repair-all.*"))
+    assert not list(lost_key_db.parent.glob("langflow.db.before-repair-and-reset.*"))

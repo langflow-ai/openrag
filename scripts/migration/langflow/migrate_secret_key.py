@@ -35,7 +35,7 @@ takes that key when exactly one active key of the server's owner matches by name
 and by api_key_hash, and writes it into every empty x-api-key slot. Anything else
 is listed for a manual fix.
 
---repair-all does --repair and also handles values that neither key decrypts,
+--repair-and-reset does --repair and also handles values that neither key decrypts,
 for instances that ran on yet another key for a while. It copies the SQLite
 database first, then clears such x-api-key values (refilled as above) and
 X-Langflow-Global-Var-* MCP headers (OpenRAG's MCP patch rewrites them), and
@@ -675,7 +675,7 @@ def backup_sqlite_database(database_url: str) -> Path:
     """Copy a SQLite database with the backup API, which includes the WAL."""
     source = Path(make_url(database_url).database)
     target = source.with_name(
-        f"{source.name}.before-repair-all.{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
+        f"{source.name}.before-repair-and-reset.{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
     )
     with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(target)) as dst:
         src.backup(dst)
@@ -834,7 +834,7 @@ def migrate(
     dry_run: bool = False,
     repair: bool = False,
     repair_use_newest: bool = False,
-    repair_all: bool = False,
+    repair_and_reset: bool = False,
 ):
     """Run the secret key migration.
 
@@ -846,7 +846,7 @@ def migrate(
         dry_run: If True, simulates migration without making changes.
         repair: If True, restores empty MCP server x-api-key values (see module docstring).
         repair_use_newest: With repair, use the newest key when several match.
-        repair_all: Also clear or delete values neither key decrypts where Langflow
+        repair_and_reset: Also clear or delete values neither key decrypts where Langflow
             or OpenRAG recreates them (see forget_undecryptable). SQLite only; the
             database is copied first.
 
@@ -896,12 +896,12 @@ def migrate(
     if dry_run:
         print("\n[DRY RUN] No changes will be made.\n")
 
-    if repair_all and not make_url(database_url).drivername.startswith("sqlite"):
+    if repair_and_reset and not make_url(database_url).drivername.startswith("sqlite"):
         print(
-            "Error: --repair-all deletes rows and copies the database first; it supports SQLite only."
+            "Error: --repair-and-reset deletes rows and copies the database first; it supports SQLite only."
         )
         sys.exit(1)
-    if repair_all and not dry_run:
+    if repair_and_reset and not dry_run:
         print(f"  Database copy: {backup_sqlite_database(database_url)}")
 
     engine = create_engine(database_url)
@@ -913,8 +913,8 @@ def migrate(
         ensure_no_pending_encrypted_work(conn)
 
         forgotten, forget_fixes = [], []
-        if repair_all:
-            print("\n0. Clearing values neither key decrypts (--repair-all)...")
+        if repair_and_reset:
+            print("\n0. Clearing values neither key decrypts (--repair-and-reset)...")
             forgotten, forget_fixes = forget_undecryptable(conn, old_key, new_key)
             for action in forgotten:
                 print(f"   {'Planned' if dry_run else 'Done'}: {action}")
@@ -1126,7 +1126,7 @@ def migrate(
                 new_key,
                 dry_run=dry_run,
                 use_newest=repair_use_newest,
-                recreate_starter=repair_all,
+                recreate_starter=repair_and_reset,
             )
             for fix in manual_fixes:
                 print(f"   Needs a manual fix: {fix}")
@@ -1270,7 +1270,7 @@ Examples:
         help="With --repair, use the newest key when several API keys match a server",
     )
     parser.add_argument(
-        "--repair-all",
+        "--repair-and-reset",
         action="store_true",
         help=(
             "--repair, plus clear or delete values neither key decrypts where Langflow or OpenRAG "
@@ -1294,9 +1294,9 @@ Examples:
         old_key=args.old_key,
         new_key=args.new_key,
         dry_run=args.dry_run,
-        repair=args.repair or args.repair_use_newest or args.repair_all,
+        repair=args.repair or args.repair_use_newest or args.repair_and_reset,
         repair_use_newest=args.repair_use_newest,
-        repair_all=args.repair_all,
+        repair_and_reset=args.repair_and_reset,
     )
 
 

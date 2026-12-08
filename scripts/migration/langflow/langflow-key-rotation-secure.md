@@ -195,7 +195,7 @@ The repair writes a key only when exactly one active API key of the server's own
 
 ### Values neither key decrypts
 
-If Langflow ran on a third key for a while (for example because the operator kept supplying a different `LANGFLOW_SECRET_KEY`), the dry run reports `Could not decrypt apikey.api_key` and `Could not migrate MCP server ... X-Langflow-Global-Var-...` even with the right old and current keys. Use `--repair-all` instead of `--repair`, in the dry run and in the real run. Make sure first that `$K/new` is the key Langflow will keep running on; Langflow encrypts everything it recreates with that key. `--repair-all` works on SQLite only and copies the database to `langflow.db.before-repair-all.<time>` before it writes. For values that neither key decrypts, it:
+If Langflow ran on a third key for a while (for example because the operator kept supplying a different `LANGFLOW_SECRET_KEY`), the dry run reports `Could not decrypt apikey.api_key` and `Could not migrate MCP server ... X-Langflow-Global-Var-...` even with the right old and current keys. Use `--repair-and-reset` instead of `--repair`, in the dry run and in the real run. Make sure first that `$K/new` is the key Langflow will keep running on; Langflow encrypts everything it recreates with that key. `--repair-and-reset` works on SQLite only and copies the database to `langflow.db.before-repair-and-reset.<time>` before it writes. For values that neither key decrypts, it:
 
 - clears `X-Langflow-Global-Var-*` MCP headers, which OpenRAG's MCP patch rewrites (their values are variable names, not secrets);
 - clears `x-api-key` values, then refills them as `--repair` does;
