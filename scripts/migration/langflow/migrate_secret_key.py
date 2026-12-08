@@ -35,6 +35,15 @@ takes that key when exactly one active key of the server's owner matches by name
 and by api_key_hash, and writes it into every empty x-api-key slot. Anything else
 is listed for a manual fix.
 
+--repair-all does --repair and also handles values that neither key decrypts,
+for instances that ran on yet another key for a while. It copies the SQLite
+database first, then clears such x-api-key values (refilled as above) and
+X-Langflow-Global-Var-* MCP headers (OpenRAG's MCP patch rewrites them), and
+deletes such API keys named openrag-auto-generated or "MCP Project <starter
+project> - ..." (OpenRAG and Langflow create new ones). A starter project MCP
+server left without a key is deleted; Langflow recreates it on start. Any other
+undecryptable value is listed and fails the run, which then changes nothing.
+
 Usage:
     uv run python scripts/migrate_secret_key.py --help
     uv run python scripts/migrate_secret_key.py --dry-run
@@ -51,7 +60,9 @@ import platform
 import random
 import re
 import secrets
+import sqlite3
 import sys
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -62,7 +73,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from platformdirs import user_cache_dir
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect, make_url, text
 
 MINIMUM_KEY_LENGTH = 32
 # Columns that hold a single Fernet token: (table, primary key, column, description).
@@ -81,6 +92,12 @@ FERNET_MIN_TOKEN_BYTES = 73  # version + timestamp + IV + one AES block + HMAC
 MCP_API_KEY_HEADER = "x-api-key"
 # Matches the project URLs Langflow writes into a project's MCP server config.
 MCP_PROJECT_URL = re.compile(r"/api/v1/mcp/project/([0-9a-fA-F-]{32,36})/")
+# Langflow's DEFAULT_FOLDER_NAME: Langflow recreates this project's MCP server and key on start.
+STARTER_PROJECT_NAME = os.environ.get("DEFAULT_FOLDER_NAME", "Starter Project")
+# Name of the key the OpenRAG backend creates for itself when LANGFLOW_KEY is unset.
+OPENRAG_API_KEY_NAME = "openrag-auto-generated"
+# OpenRAG's MCP server patch rewrites these headers; their values are variable names.
+GLOBAL_VAR_HEADER_PREFIX = "x-langflow-global-var-"
 # Must match langflow.services.variable.constants.CREDENTIAL_TYPE
 CREDENTIAL_TYPE = "Credential"
 SSO_ENVELOPE_HEADER = "lf-sso:v1:hkdf-sha256-v1:aes-256-gcm"
@@ -465,9 +482,18 @@ def mcp_server_api_keys(
 
 
 def repair_mcp_api_keys(
-    conn, old_key: str, new_key: str, *, dry_run: bool, use_newest: bool
+    conn,
+    old_key: str,
+    new_key: str,
+    *,
+    dry_run: bool,
+    use_newest: bool,
+    recreate_starter: bool = False,
 ) -> tuple[int, list[str]]:
     """Restore empty x-api-key values in mcp_server.config from the matching API key.
+
+    With recreate_starter, a starter project server that no key can fill is deleted
+    instead, so Langflow recreates it with a new key on its next start.
 
     Returns:
         Tuple of (repaired_server_count, manual_fixes) where manual_fixes describes
@@ -524,6 +550,15 @@ def repair_mcp_api_keys(
         }
         candidates = mcp_server_api_keys(api_keys, owner, names, old_key, new_key)
         if not candidates:
+            if recreate_starter and folder_name == STARTER_PROJECT_NAME:
+                if not dry_run:
+                    conn.execute(text("DELETE FROM mcp_server WHERE id = :id"), {"id": server_id})
+                print(
+                    f"   {'Would delete' if dry_run else 'Deleted'} '{server_name}': "
+                    "Langflow recreates it with a new key on its next start"
+                )
+                repaired += 1
+                continue
             manual.append(f"'{server_name}': no active API key named {' or '.join(sorted(names))}")
             continue
         if len(candidates) > 1 and not use_newest:
@@ -543,6 +578,109 @@ def repair_mcp_api_keys(
         print(f"   {'Would repair' if dry_run else 'Repaired'} '{server_name}': {slots}")
         repaired += 1
     return repaired, manual
+
+
+def decrypted_with_any(value: str, *keys: str) -> str | None:
+    """The plaintext of a Fernet token under the first key that opens it, else None."""
+    for key in keys:
+        try:
+            return decrypt_with_key(value, key)
+        except InvalidToken:
+            continue
+    return None
+
+
+def forget_undecryptable(conn, old_key: str, new_key: str) -> tuple[list[str], list[str]]:
+    """Clear or delete values neither key decrypts, where something recreates them.
+
+    - x-api-key in an MCP server config: cleared; --repair or Langflow refills it.
+    - X-Langflow-Global-Var-* MCP headers: cleared; OpenRAG's MCP patch rewrites them.
+    - apikey rows: restored when an MCP x-api-key holds the same key (matched by
+      api_key_hash); otherwise deleted if named openrag-auto-generated (OpenRAG
+      creates a new one) or "MCP Project <starter project> - ..." (Langflow does).
+    Anything else is returned as a manual fix and still fails the migration.
+
+    Writes inside the caller's transaction, also on a dry run, which rolls it back.
+
+    Returns:
+        Tuple of (actions, manual_fixes).
+    """
+    actions, manual = [], []
+    known_keys: dict[str, str] = {}  # sha256 of an x-api-key -> its plaintext
+    if inspect(conn).has_table("mcp_server"):
+        servers = conn.execute(
+            text("SELECT id, name, config FROM mcp_server WHERE config IS NOT NULL")
+        ).fetchall()
+        for server_id, server_name, raw_config in servers:
+            try:
+                config = raw_config if isinstance(raw_config, dict) else json.loads(raw_config)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(config, dict):
+                continue
+            cleared = []
+            for place, where in mcp_api_key_slots(config):
+                value = config[place][where]
+                if not looks_like_fernet_token(value):
+                    continue
+                plaintext = decrypted_with_any(value, new_key, old_key)
+                if plaintext is not None:
+                    known_keys[hashlib.sha256(plaintext.encode()).hexdigest()] = plaintext
+                else:
+                    config[place][where] = ""
+                    cleared.append(f"{place}[{where}]")
+            headers = config.get("headers")
+            if isinstance(headers, dict):
+                for name, value in headers.items():
+                    if (
+                        isinstance(name, str)
+                        and name.casefold().startswith(GLOBAL_VAR_HEADER_PREFIX)
+                        and looks_like_fernet_token(value)
+                        and decrypted_with_any(value, new_key, old_key) is None
+                    ):
+                        headers[name] = ""
+                        cleared.append(f"headers[{name}]")
+            if cleared:
+                conn.execute(
+                    text("UPDATE mcp_server SET config = :val WHERE id = :id"),
+                    {"val": json.dumps(config), "id": server_id},
+                )
+                actions.append(f"clear on MCP server '{server_name}': {', '.join(cleared)}")
+
+    starter_key_prefix = f"MCP Project {STARTER_PROJECT_NAME} - "
+    rows = conn.execute(text("SELECT id, name, api_key, api_key_hash FROM apikey")).fetchall()
+    for key_id, name, stored, stored_hash in rows:
+        if (
+            not looks_like_fernet_token(stored)
+            or decrypted_with_any(stored, new_key, old_key) is not None
+        ):
+            continue
+        if stored_hash and stored_hash in known_keys:
+            conn.execute(
+                text("UPDATE apikey SET api_key = :val WHERE id = :id"),
+                {"val": encrypt_with_key(known_keys[stored_hash], new_key), "id": key_id},
+            )
+            actions.append(f"restore API key {key_id} '{name}' from an MCP server config")
+        elif name == OPENRAG_API_KEY_NAME or (name or "").startswith(starter_key_prefix):
+            conn.execute(text("DELETE FROM apikey WHERE id = :id"), {"id": key_id})
+            actions.append(f"delete API key {key_id} '{name}'")
+        else:
+            manual.append(
+                f"API key {key_id} '{name}': no key decrypts it; give its users a new key in Langflow, then delete it"
+            )
+    return actions, manual
+
+
+def backup_sqlite_database(database_url: str) -> Path:
+    """Copy a SQLite database with the backup API, which includes the WAL."""
+    source = Path(make_url(database_url).database)
+    target = source.with_name(
+        f"{source.name}.before-repair-all.{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
+    )
+    with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(target)) as dst:
+        src.backup(dst)
+    set_secure_permissions(target)
+    return target
 
 
 def verify_migration(conn, new_key: str) -> tuple[int, int]:
@@ -696,6 +834,7 @@ def migrate(
     dry_run: bool = False,
     repair: bool = False,
     repair_use_newest: bool = False,
+    repair_all: bool = False,
 ):
     """Run the secret key migration.
 
@@ -707,6 +846,9 @@ def migrate(
         dry_run: If True, simulates migration without making changes.
         repair: If True, restores empty MCP server x-api-key values (see module docstring).
         repair_use_newest: With repair, use the newest key when several match.
+        repair_all: Also clear or delete values neither key decrypts where Langflow
+            or OpenRAG recreates them (see forget_undecryptable). SQLite only; the
+            database is copied first.
 
     The migration runs as an atomic transaction - either all database changes
     succeed or none are applied. Key files are only modified after successful
@@ -754,6 +896,14 @@ def migrate(
     if dry_run:
         print("\n[DRY RUN] No changes will be made.\n")
 
+    if repair_all and not make_url(database_url).drivername.startswith("sqlite"):
+        print(
+            "Error: --repair-all deletes rows and copies the database first; it supports SQLite only."
+        )
+        sys.exit(1)
+    if repair_all and not dry_run:
+        print(f"  Database copy: {backup_sqlite_database(database_url)}")
+
     engine = create_engine(database_url)
     total_migrated = 0
     total_failed = 0
@@ -761,6 +911,16 @@ def migrate(
     # Use begin() for atomic transaction - all changes commit together or rollback on failure
     with engine.begin() as conn:
         ensure_no_pending_encrypted_work(conn)
+
+        forgotten, forget_fixes = [], []
+        if repair_all:
+            print("\n0. Clearing values neither key decrypts (--repair-all)...")
+            forgotten, forget_fixes = forget_undecryptable(conn, old_key, new_key)
+            for action in forgotten:
+                print(f"   {'Planned' if dry_run else 'Done'}: {action}")
+            for fix in forget_fixes:
+                print(f"   Needs a manual fix: {fix}")
+            print(f"   Actions: {len(forgotten)}, Needs a manual fix: {len(forget_fixes)}")
 
         # Migrate user.store_api_key (empty strings mean "unset" and are not encrypted)
         print("\n1. Migrating user.store_api_key...")
@@ -961,7 +1121,12 @@ def migrate(
             print(f"\n{step}. Repairing empty MCP server API keys...")
             step += 1
             repaired, manual_fixes = repair_mcp_api_keys(
-                conn, old_key, new_key, dry_run=dry_run, use_newest=repair_use_newest
+                conn,
+                old_key,
+                new_key,
+                dry_run=dry_run,
+                use_newest=repair_use_newest,
+                recreate_starter=repair_all,
             )
             for fix in manual_fixes:
                 print(f"   Needs a manual fix: {fix}")
@@ -971,7 +1136,7 @@ def migrate(
 
         # Verify migrated data can be decrypted with new key.
         # Skipped on dry run: nothing was written, so the DB still holds old-key ciphertext.
-        if total_migrated + repaired > 0 and not dry_run:
+        if total_migrated + repaired + len(forgotten) > 0 and not dry_run:
             print(f"\n{step}. Verifying migration...")
             verified, verify_failed = verify_migration(conn, new_key)
             if verify_failed > 0:
@@ -1023,6 +1188,14 @@ def migrate(
         print("Give each one a working API key in Langflow. For a project's own server, delete the")
         print(
             "server and restart Langflow, which recreates it with a new key; then revoke the old key."
+        )
+
+    if forgotten and not dry_run:
+        print(
+            "\nStart Langflow, then the OpenRAG backend. Langflow recreates deleted starter project keys"
+        )
+        print(
+            "and servers; OpenRAG creates its own key and rewrites the cleared Global-Var headers."
         )
 
     if total_failed > 0:
@@ -1096,6 +1269,14 @@ Examples:
         action="store_true",
         help="With --repair, use the newest key when several API keys match a server",
     )
+    parser.add_argument(
+        "--repair-all",
+        action="store_true",
+        help=(
+            "--repair, plus clear or delete values neither key decrypts where Langflow or OpenRAG "
+            "recreates them (SQLite only; copies the database first)"
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -1113,8 +1294,9 @@ Examples:
         old_key=args.old_key,
         new_key=args.new_key,
         dry_run=args.dry_run,
-        repair=args.repair or args.repair_use_newest,
+        repair=args.repair or args.repair_use_newest or args.repair_all,
         repair_use_newest=args.repair_use_newest,
+        repair_all=args.repair_all,
     )
 
 
