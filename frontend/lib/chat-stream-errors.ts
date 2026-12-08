@@ -134,14 +134,21 @@ const PROVIDER_ERROR_ENVELOPE_CODES = new Set([
   "rate_limit_exceeded",
   "model_not_found",
   "authentication_error",
+  "invalid_request_error",
+  "rate_limit_error",
 ]);
 
 /**
  * Scan the object opening at `start` once. A key is a whole quoted string followed
  * by `:`, so `'error':` inside a quoted value does not count. Returns whether an
  * error key was found and where to resume: after the object, or just after its
- * opening brace when it is unterminated within the window, and how many characters
- * were scanned so the caller can charge its budget for the real work done.
+ * opening brace when it is unterminated within the window, and how far it advanced so
+ * the caller can charge its budget for the real work done.
+ *
+ * The scan stops at the next SDK prefix (or the window end), so each candidate reads
+ * only the text up to the next one and total work stays linear even when hundreds of
+ * unfinished candidates precede a real error. An object still open there resumes at
+ * that next prefix; with no later prefix there is nothing left to find.
  */
 function scanSdkObjectForErrorKey(
   lowered: string,
@@ -152,7 +159,13 @@ function scanSdkObjectForErrorKey(
   let escaped = false;
   let tokenStart = 0;
   const n = lowered.length;
-  const limit = Math.min(n, start + SDK_OBJECT_SCAN_WINDOW);
+  SDK_ERROR_PREFIX.lastIndex = start + 1;
+  const following = SDK_ERROR_PREFIX.exec(lowered);
+  const limit = Math.min(
+    n,
+    start + SDK_OBJECT_SCAN_WINDOW,
+    following ? following.index : n,
+  );
   for (let i = start; i < limit; i++) {
     const ch = lowered[i];
     if (quote) {
@@ -184,7 +197,8 @@ function scanSdkObjectForErrorKey(
       }
     }
   }
-  return { found: false, resume: start + 1, scanned: limit - start };
+  const resume = following ? limit : n;
+  return { found: false, resume, scanned: resume - start };
 }
 
 function hasSdkErrorBody(lowered: string): boolean {

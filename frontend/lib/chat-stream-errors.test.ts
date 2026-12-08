@@ -155,6 +155,9 @@ describe("looksLikeProviderErrorContent", () => {
 });
 
 const BENIGN_ERROR_KEY_TEXTS: string[] = [
+  "Error code: 400 - {'a ".repeat(378),
+  '{"error": {"code": "not_found_example"}}',
+  '{"error": "not found"}',
   '{"error": {"code": "not_found_example"}}',
   '{"error": "not found"}',
   "Example: {'error': 'not found'}",
@@ -173,6 +176,10 @@ const BENIGN_ERROR_KEY_TEXTS: string[] = [
   "Error code: 400 - {\"error': 'x'}",
 ];
 const SDK_ERROR_TEXTS: string[] = [
+  // Hundreds of unfinished candidates must not hide the real error that follows.
+  `${"Error code: 400 - {'a ".repeat(378)}Error code: 500 - {'error': {'message': 'Bad request'}}`,
+  '{"error": {"message": "We could not parse the JSON body of your request", "type": "invalid_request_error", "code": null}}',
+  '{"error": {"message": "Too many requests", "type": "rate_limit_error", "code": null}}',
   // Two short unterminated candidates must not exhaust the scan budget before the real error.
   "Error code: 400 - {\"message\": \"unfinished\nError code: 400 - {'message': 'unfinished\nError code: 500 - {'error': {'message': 'Bad request'}}",
   'Error code: 400 - {\'message\': \'unfinished\nError code: 500 - {"error":{"message":"Bad request"}}',

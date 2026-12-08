@@ -798,8 +798,47 @@ def test_has_sdk_error_body_charges_actual_scan_work():
     text = "error code: 400 - {'a"
     start = text.index("{")
     found, resume, scanned = _sdk_object_has_error_key(text, start)
-    assert (found, resume, scanned) == (False, start + 1, len(text) - start)
+    # No later prefix, so nothing more to find: resume at the end, charged for the distance.
+    assert (found, resume, scanned) == (False, len(text), len(text) - start)
 
 
 def test_looks_like_provider_error_content_deeply_nested_json_does_not_raise():
     assert not looks_like_provider_error_content("{" + '"a":{' * 100000)
+
+
+def test_looks_like_provider_error_content_hundreds_of_unfinished_candidates_keep_real_error():
+    import time
+
+    real = "Error code: 500 - {'error': {'message': 'Bad request'}}"
+    text = ("Error code: 400 - {'a " * 378) + real
+    start = time.perf_counter()
+    assert looks_like_provider_error_content(text)
+    assert time.perf_counter() - start < 0.5
+
+
+def test_looks_like_provider_error_content_many_unfinished_candidates_alone_are_not_errors():
+    assert not looks_like_provider_error_content("Error code: 400 - {'a " * 378)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"error": {"message": "We could not parse the JSON body of your request", '
+        '"type": "invalid_request_error", "code": null}}',
+        '{"error": {"message": "Too many requests", "type": "rate_limit_error", "code": null}}',
+    ],
+)
+def test_looks_like_provider_error_content_flags_typed_raw_envelopes(text):
+    assert looks_like_provider_error_content(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"error": {"code": "not_found_example"}}',
+        '{"error": "not found"}',
+        "Example: {'error': 'not found'}",
+    ],
+)
+def test_looks_like_provider_error_content_keeps_unknown_envelopes_as_replies(text):
+    assert not looks_like_provider_error_content(text)

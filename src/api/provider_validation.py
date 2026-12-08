@@ -337,6 +337,8 @@ _PROVIDER_ERROR_ENVELOPE_CODES = frozenset(
         "rate_limit_exceeded",
         "model_not_found",
         "authentication_error",
+        "invalid_request_error",
+        "rate_limit_error",
     }
 )
 
@@ -344,19 +346,25 @@ _PROVIDER_ERROR_ENVELOPE_CODES = frozenset(
 def _sdk_object_has_error_key(lowered: str, start: int) -> tuple[bool, int, int]:
     """Scan the object opening at ``start`` once.
 
-    Returns ``(has error key, resume index, characters scanned)``.
+    Returns ``(has error key, resume index, distance advanced)``.
 
     Keys are whole quoted strings followed by ``:``, so ``'error':`` inside a quoted
-    value does not count. An unterminated object resumes just after its opening brace
-    (within a bounded window) so a later SDK error is still found. The scanned count is
-    the real work done, so the caller's budget is spent on it and not on the window size.
+    value does not count. A finished object resumes just after its closing brace.
+
+    The scan stops at the next SDK prefix (or the end of the bounded window), so each
+    candidate reads only the text up to the next one and total work stays linear even
+    when hundreds of unfinished candidates precede a real error. An object still open
+    there resumes at that next prefix, so a later SDK error is still found; with no
+    later prefix there is nothing left to find and it resumes at the end of the text.
+    The caller charges only the distance advanced, so its budget tracks progress.
     """
     depth = 0
     quote = ""
     escaped = False
     token_start = 0
     n = len(lowered)
-    limit = min(n, start + _SDK_OBJECT_SCAN_WINDOW)
+    following = _SDK_ERROR_PREFIX_RE.search(lowered, start + 1)
+    limit = min(n, start + _SDK_OBJECT_SCAN_WINDOW, following.start() if following else n)
     i = start
     while i < limit:
         ch = lowered[i]
@@ -383,7 +391,8 @@ def _sdk_object_has_error_key(lowered: str, start: int) -> tuple[bool, int, int]
             if depth == 0:
                 return False, i + 1, i + 1 - start
         i += 1
-    return False, start + 1, limit - start
+    resume = limit if following else n
+    return False, resume, resume - start
 
 
 def _has_sdk_error_body(lowered: str) -> bool:
