@@ -85,7 +85,11 @@ def _service(listed):
     connector.CONNECTOR_TYPE = CONNECTOR
     connector.is_authenticated = True
     connector.cfg = None
-    connector.list_files = AsyncMock(return_value={"files": listed, "next_page_token": None})
+
+    def list_files(page_token=None, max_files=None):
+        return {"files": listed[:max_files], "next_page_token": None}
+
+    connector.list_files = AsyncMock(side_effect=list_files)
 
     service = ConnectorService.__new__(ConnectorService)
     service.session_manager = MagicMock()
@@ -163,7 +167,8 @@ async def test_another_users_failure_does_not_block(registry):
 
 
 @pytest.mark.asyncio
-async def test_skipped_documents_do_not_use_up_max_files(registry):
+@pytest.mark.parametrize("cap", [1, 2])
+async def test_skipped_documents_do_not_use_up_max_files(registry, cap):
     await _exhaust_budget(registry)
     service = _service(
         [
@@ -173,9 +178,33 @@ async def test_skipped_documents_do_not_use_up_max_files(registry):
         ]
     )
 
-    ids, _ = await _full_ingest(service, max_files=2)
+    ids, _ = await _full_ingest(service, max_files=cap)
 
-    assert ids == ["bucket::a.pdf", "bucket::b.pdf"]
+    assert ids == ["bucket::a.pdf", "bucket::b.pdf"][:cap]
+
+
+@pytest.mark.asyncio
+async def test_a_fully_blocked_first_page_continues_to_the_next(registry):
+    """Every file on page one is blocked, so a capped sync must follow the
+    continuation token instead of stopping with nothing queued."""
+    blocked_a, blocked_b = "bucket::bad-a.pdf", "bucket::bad-b.pdf"
+    await _exhaust_budget(registry, file_id=blocked_a)
+    await _exhaust_budget(registry, file_id=blocked_b)
+    pages = {
+        None: ([_listed(blocked_a, "bad-a.pdf"), _listed(blocked_b, "bad-b.pdf")], "p2"),
+        "p2": ([_listed("bucket::a.pdf", "a.pdf"), _listed("bucket::b.pdf", "b.pdf")], None),
+    }
+    service = _service([])
+    connector = service.get_connector.return_value
+    connector.list_files.side_effect = lambda page_token=None, max_files=None: {
+        "files": pages[page_token][0],
+        "next_page_token": pages[page_token][1],
+    }
+
+    ids, _ = await _full_ingest(service, max_files=1)
+
+    assert ids == ["bucket::a.pdf"]
+    assert [c.args[0] for c in connector.list_files.await_args_list] == [None, "p2"]
 
 
 @pytest.mark.asyncio
