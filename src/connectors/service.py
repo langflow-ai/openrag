@@ -319,14 +319,10 @@ class ConnectorService:
         # so 0 would fall through as "no cap" and enumerate the whole source.
         # None (no cap) and positive caps take the loop as before.
         while max_files != 0:
-            # Pass max_files straight through — None means "no cap". Asking for a
-            # synthetic page size instead silently truncated every sync: the
-            # connectors that paginate internally (all three bucket ones, and
-            # Google Drive) honour the cap and then report next_page_token=None,
-            # so there was no token to continue with and everything past the
-            # first page was simply dropped.
-            logger.debug("Calling list_files", max_files=max_files, page_token=page_token)
-            file_list = await connector.list_files(page_token, max_files=max_files)
+            # Some connectors stop at the requested limit without a continuation
+            # token. Apply the task limit below, after checking eligibility.
+            logger.debug("Calling list_files", page_token=page_token)
+            file_list = await connector.list_files(page_token, max_files=None)
             logger.debug("Got files from connector", file_count=len(file_list.get("files", [])))
             files = file_list["files"]
             page_token = _next_page_token(file_list)

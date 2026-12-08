@@ -119,7 +119,7 @@ async def test_explicit_max_files_still_caps():
     await service.sync_connector_files("conn-1", "alice", max_files=20, allow_anonymous_delete=True)
 
     assert len(_processed_ids(service)) == 20
-    assert requested_max_files == [20]
+    assert requested_max_files == [None]
 
 
 @pytest.mark.asyncio
