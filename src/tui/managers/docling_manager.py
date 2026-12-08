@@ -402,17 +402,17 @@ class DoclingManager:
                 "--python",
                 "3.13",
                 "--from",
-                "docling-serve[ui]==1.26.0",
+                "docling-serve[ui]==1.41.0",
                 "--with",
                 "onnxruntime",
                 "--with",
                 "easyocr",
                 "--with",
-                f"docling[{docling_extras}]==2.108.0",
+                f"docling[{docling_extras}]==2.155.0",
                 "--with",
-                "docling-core==2.85.0",
+                "docling-core==2.109.0",
                 "--with",
-                "transformers>=5.8.1,<5.9.0",
+                "transformers>=5.14.0,<6.0.0",
             ]
             if override_path:
                 cmd += ["--override", override_path, "--with", "opencv-python-headless"]
