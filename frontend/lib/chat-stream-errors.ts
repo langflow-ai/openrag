@@ -126,7 +126,11 @@ const ERROR_OBJECT_KEYS = new Set([
 ]);
 /** Longest object scanned per SDK prefix, so an unterminated one cannot hide a later error. */
 const SDK_OBJECT_SCAN_WINDOW = 8192;
-/** Codes marking a raw `{"error": {"code": ...}}` envelope as a failure; a bare key is not enough. */
+/**
+ * Codes and types marking a raw `{"error": {"code": ...}}` envelope as a failure: the
+ * providers' own and the OpenRAG gateway's (`api_error` plus the `upstream_*` codes of
+ * `_classify_upstream_failure`). A bare key is not enough.
+ */
 const PROVIDER_ERROR_ENVELOPE_CODES = new Set([
   "context_length_exceeded",
   "invalid_api_key",
@@ -136,19 +140,28 @@ const PROVIDER_ERROR_ENVELOPE_CODES = new Set([
   "authentication_error",
   "invalid_request_error",
   "rate_limit_error",
+  "api_error",
+  "upstream_error",
+  "upstream_unreachable",
+  "upstream_auth_error",
+  "upstream_timeout",
+  "upstream_unavailable",
+  "upstream_invalid_request",
 ]);
 
 /**
  * Scan the object opening at `start` once. A key is a whole quoted string followed
  * by `:`, so `'error':` inside a quoted value does not count. Returns whether an
- * error key was found and where to resume: after the object, or just after its
- * opening brace when it is unterminated within the window, and how far it advanced so
- * the caller can charge its budget for the real work done.
+ * error key was found, where to resume, and the work done (charged to the caller's
+ * budget, which keeps total work linear).
  *
- * The scan stops at the next SDK prefix (or the window end), so each candidate reads
- * only the text up to the next one and total work stays linear even when hundreds of
- * unfinished candidates precede a real error. An object still open there resumes at
- * that next prefix; with no later prefix there is nothing left to find.
+ * A finished object resumes just after its closing brace, and an SDK prefix inside it
+ * (in a quoted value, say) is part of the object, not a candidate of its own. Quote and
+ * escape state is tracked through the whole object. A prefix met on the way is
+ * remembered and used only if the object turns out to be incomplete: at a prefix
+ * outside any quote (the object cannot continue past it), or at the end of the bounded
+ * window or text. The scan then resumes at the first remembered prefix, so a later SDK
+ * error is still found; with none it resumes at the window end.
  */
 function scanSdkObjectForErrorKey(
   lowered: string,
@@ -159,14 +172,26 @@ function scanSdkObjectForErrorKey(
   let escaped = false;
   let tokenStart = 0;
   const n = lowered.length;
-  SDK_ERROR_PREFIX.lastIndex = start + 1;
-  const following = SDK_ERROR_PREFIX.exec(lowered);
-  const limit = Math.min(
-    n,
-    start + SDK_OBJECT_SCAN_WINDOW,
-    following ? following.index : n,
-  );
+  const limit = Math.min(n, start + SDK_OBJECT_SCAN_WINDOW);
+  // Prefix lookups see only the window, so one scan never searches past it.
+  const view = lowered.slice(0, limit);
+  const prefixAfter = (from: number): number => {
+    SDK_ERROR_PREFIX.lastIndex = from;
+    const match = SDK_ERROR_PREFIX.exec(view);
+    return match ? match.index : n;
+  };
+  let nextPrefix = prefixAfter(start + 1);
+  let firstPrefix = -1;
   for (let i = start; i < limit; i++) {
+    if (i === nextPrefix) {
+      if (firstPrefix < 0) {
+        firstPrefix = i;
+      }
+      if (!quote) {
+        return { found: false, resume: firstPrefix, scanned: i - start };
+      }
+      nextPrefix = prefixAfter(i + 1);
+    }
     const ch = lowered[i];
     if (quote) {
       if (escaped) {
@@ -197,8 +222,11 @@ function scanSdkObjectForErrorKey(
       }
     }
   }
-  const resume = following ? limit : n;
-  return { found: false, resume, scanned: resume - start };
+  return {
+    found: false,
+    resume: firstPrefix >= 0 ? firstPrefix : limit,
+    scanned: limit - start,
+  };
 }
 
 function hasSdkErrorBody(lowered: string): boolean {
@@ -222,14 +250,32 @@ function hasSdkErrorBody(lowered: string): boolean {
   return false;
 }
 
-/** True when the whole reply is a JSON error envelope carrying a known provider code. */
+/** True when `entry` is an error object whose `code` or `type` is a known failure code. */
+function isKnownProviderErrorEntry(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") {
+    return false;
+  }
+  return ["code", "type"].some((field) => {
+    const value = (entry as Record<string, unknown>)[field];
+    return (
+      typeof value === "string" &&
+      PROVIDER_ERROR_ENVELOPE_CODES.has(value.toLowerCase())
+    );
+  });
+}
+
+/**
+ * True when the whole reply is a JSON error envelope carrying a known provider code.
+ * The gateway's SSE error frame (`data: {...}`) counts too: Langflow can relay it as text.
+ */
 function isProviderErrorEnvelope(content: string): boolean {
-  if (!content.startsWith("{")) {
+  const body = content.replace(/^data:\s*/, "");
+  if (!body.startsWith("{")) {
     return false;
   }
   let data: unknown;
   try {
-    data = JSON.parse(content);
+    data = JSON.parse(body);
   } catch {
     return false;
   }
@@ -237,25 +283,12 @@ function isProviderErrorEnvelope(content: string): boolean {
     return false;
   }
   const { error, errors } = data as { error?: unknown; errors?: unknown };
-  const entries: unknown[] = [];
-  if (error && typeof error === "object") {
-    entries.push(error);
-  }
-  if (Array.isArray(errors)) {
-    entries.push(...errors);
-  }
-  return entries.some((entry) => {
-    if (!entry || typeof entry !== "object") {
-      return false;
-    }
-    return ["code", "type"].some((field) => {
-      const value = (entry as Record<string, unknown>)[field];
-      return (
-        typeof value === "string" &&
-        PROVIDER_ERROR_ENVELOPE_CODES.has(value.toLowerCase())
-      );
-    });
-  });
+  // Inspect `errors` in place: spreading a huge array into a call overflows the
+  // engine's argument limit and would throw during classification.
+  return (
+    isKnownProviderErrorEntry(error) ||
+    (Array.isArray(errors) && errors.some(isKnownProviderErrorEntry))
+  );
 }
 
 /**

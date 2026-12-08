@@ -327,8 +327,10 @@ _ERROR_OBJECT_KEYS = frozenset({"error", "errormessage", "errorcode", "errors"})
 # Longest object scanned for one SDK prefix, so an unterminated candidate cannot
 # swallow a genuine SDK error that follows it.
 _SDK_OBJECT_SCAN_WINDOW = 8192
-# Provider error codes that identify a raw `{"error": {"code": ...}}` envelope as a
-# failure. A bare `error` key is ordinary content, so only these count.
+# Codes and types that identify a raw `{"error": {"code": ...}}` envelope as a failure:
+# the providers' own, and the OpenRAG gateway's (`api_error` plus the `upstream_*` codes
+# of `_classify_upstream_failure`). A bare `error` key is ordinary content, so only
+# these count.
 _PROVIDER_ERROR_ENVELOPE_CODES = frozenset(
     {
         "context_length_exceeded",
@@ -339,6 +341,13 @@ _PROVIDER_ERROR_ENVELOPE_CODES = frozenset(
         "authentication_error",
         "invalid_request_error",
         "rate_limit_error",
+        "api_error",
+        "upstream_error",
+        "upstream_unreachable",
+        "upstream_auth_error",
+        "upstream_timeout",
+        "upstream_unavailable",
+        "upstream_invalid_request",
     }
 )
 
@@ -346,27 +355,39 @@ _PROVIDER_ERROR_ENVELOPE_CODES = frozenset(
 def _sdk_object_has_error_key(lowered: str, start: int) -> tuple[bool, int, int]:
     """Scan the object opening at ``start`` once.
 
-    Returns ``(has error key, resume index, distance advanced)``.
+    Returns ``(has error key, resume index, work done)``.
 
     Keys are whole quoted strings followed by ``:``, so ``'error':`` inside a quoted
-    value does not count. A finished object resumes just after its closing brace.
+    value does not count. A finished object resumes just after its closing brace, and
+    an SDK prefix inside it (in a quoted value, say) is part of the object, not a
+    candidate of its own.
 
-    The scan stops at the next SDK prefix (or the end of the bounded window), so each
-    candidate reads only the text up to the next one and total work stays linear even
-    when hundreds of unfinished candidates precede a real error. An object still open
-    there resumes at that next prefix, so a later SDK error is still found; with no
-    later prefix there is nothing left to find and it resumes at the end of the text.
-    The caller charges only the distance advanced, so its budget tracks progress.
+    Quote and escape state is tracked through the whole object. A prefix met on the way
+    is remembered and used only if the object turns out to be incomplete: at a prefix
+    outside any quote (the object cannot continue past it), or at the end of the bounded
+    window or text. The scan then resumes at the first remembered prefix, so a later SDK
+    error is still found; with none it resumes at the window end. The caller charges the
+    work done, which keeps total work linear.
     """
     depth = 0
     quote = ""
     escaped = False
     token_start = 0
     n = len(lowered)
-    following = _SDK_ERROR_PREFIX_RE.search(lowered, start + 1)
-    limit = min(n, start + _SDK_OBJECT_SCAN_WINDOW, following.start() if following else n)
+    limit = min(n, start + _SDK_OBJECT_SCAN_WINDOW)
+    # Prefix lookups stop at the window, so one scan never searches past it.
+    following = _SDK_ERROR_PREFIX_RE.search(lowered, start + 1, limit)
+    next_prefix = following.start() if following else n
+    first_prefix = -1
     i = start
     while i < limit:
+        if i == next_prefix:
+            if first_prefix < 0:
+                first_prefix = i
+            if not quote:
+                return False, first_prefix, i - start
+            following = _SDK_ERROR_PREFIX_RE.search(lowered, i + 1, limit)
+            next_prefix = following.start() if following else n
         ch = lowered[i]
         if quote:
             if escaped:
@@ -391,8 +412,7 @@ def _sdk_object_has_error_key(lowered: str, start: int) -> tuple[bool, int, int]
             if depth == 0:
                 return False, i + 1, i + 1 - start
         i += 1
-    resume = limit if following else n
-    return False, resume, resume - start
+    return False, first_prefix if first_prefix >= 0 else limit, limit - start
 
 
 def _has_sdk_error_body(lowered: str) -> bool:
@@ -410,11 +430,15 @@ def _has_sdk_error_body(lowered: str) -> bool:
 
 
 def _is_provider_error_envelope(content: str) -> bool:
-    """True when the whole reply is a JSON error envelope with a known provider code."""
-    if not content.startswith("{"):
+    """True when the whole reply is a JSON error envelope with a known provider code.
+
+    The gateway's SSE error frame (``data: {...}``) counts too: Langflow can relay it as text.
+    """
+    body = content.removeprefix("data:").lstrip()
+    if not body.startswith("{"):
         return False
     try:
-        data = json.loads(content)
+        data = json.loads(body)
     except (ValueError, RecursionError):
         # Deeply nested content is ordinary text to this check, not an envelope.
         return False

@@ -842,3 +842,61 @@ def test_looks_like_provider_error_content_flags_typed_raw_envelopes(text):
 )
 def test_looks_like_provider_error_content_keeps_unknown_envelopes_as_replies(text):
     assert not looks_like_provider_error_content(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Error code: 400 - {'message': \"see Error code: 500 - {'error': 'x'}\"}",
+        'Error code: 400 - {"message": "see Error code: 500 - {\\"error\\": \\"x\\"}"}',
+        "Error code: 400 - {'message': 'quoted Error code: 500 - {', 'note': 'x'}",
+    ],
+)
+def test_looks_like_provider_error_content_ignores_sdk_prefix_inside_quoted_value(text):
+    assert not looks_like_provider_error_content(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Outer object is complete and carries the error key after the quoted prefix.
+        "Error code: 400 - {'message': \"see Error code: 500 - {\", 'error': 'x'}",
+        # Outer object is unterminated: recover at the quoted prefix, which is a real error.
+        "Error code: 400 - {'message': 'unfinished Error code: 500 - {'error': {'message': 'x'}}",
+        # Unquoted prefix ends an unfinished outer object and is then scanned itself.
+        "Error code: 400 - {'a Error code: 500 - {'error': 'x'}",
+    ],
+)
+def test_looks_like_provider_error_content_recovers_after_quoted_or_unfinished_prefix(text):
+    assert looks_like_provider_error_content(text)
+
+
+def test_looks_like_provider_error_content_gateway_error_frame_relayed_as_text():
+    import json
+
+    envelope = {
+        "error": {
+            "message": "The model server closed the connection",
+            "type": "api_error",
+            "code": "upstream_error",
+            "provider": "openai",
+            "model": "gpt-4o",
+        }
+    }
+    assert looks_like_provider_error_content(json.dumps(envelope))
+    assert looks_like_provider_error_content("data: " + json.dumps(envelope) + "\n\n")
+    assert looks_like_provider_error_content(
+        json.dumps({"error": {**envelope["error"], "type": "x", "code": "upstream_auth_error"}})
+    )
+
+
+def test_gateway_error_frame_is_recognized_as_emitted():
+    from services.llm_gateway import _error_frame
+
+    assert looks_like_provider_error_content(_error_frame("boom", "openai", "gpt-4o"))
+
+
+def test_looks_like_provider_error_content_bare_error_key_is_still_not_enough():
+    assert not looks_like_provider_error_content(
+        '{"error": {"message": "x", "provider": "openai"}}'
+    )

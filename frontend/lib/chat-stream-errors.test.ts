@@ -155,6 +155,13 @@ describe("looksLikeProviderErrorContent", () => {
 });
 
 const BENIGN_ERROR_KEY_TEXTS: string[] = [
+  "Error code: 400 - {'message': \"see Error code: 500 - {'error': 'x'}\"}",
+  'Error code: 400 - {"message": "see Error code: 500 - {\\"error\\": \\"x\\"}"}',
+  "Error code: 400 - {'message': 'quoted Error code: 500 - {', 'note': 'x'}",
+  '{"error": {"message": "x", "provider": "openai"}}',
+  JSON.stringify({
+    errors: Array.from({ length: 200_000 }, () => ({ code: "x" })),
+  }),
   "Error code: 400 - {'a ".repeat(378),
   '{"error": {"code": "not_found_example"}}',
   '{"error": "not found"}',
@@ -176,6 +183,20 @@ const BENIGN_ERROR_KEY_TEXTS: string[] = [
   "Error code: 400 - {\"error': 'x'}",
 ];
 const SDK_ERROR_TEXTS: string[] = [
+  "Error code: 400 - {'message': \"see Error code: 500 - {\", 'error': 'x'}",
+  "Error code: 400 - {'message': 'unfinished Error code: 500 - {'error': {'message': 'x'}}",
+  "Error code: 400 - {'a Error code: 500 - {'error': 'x'}",
+  // The gateway's `_error_frame`, relayed as plain text or as the raw SSE line.
+  '{"error": {"message": "boom", "type": "api_error", "code": "upstream_error", "provider": "openai", "model": "gpt-4o"}}',
+  'data: {"error": {"message": "boom", "type": "api_error", "code": "upstream_error", "provider": "openai", "model": "gpt-4o"}}\n\n',
+  '{"error": {"message": "x", "type": "other", "code": "upstream_auth_error"}}',
+  // A large errors array with a recognized entry at the end must not overflow the call stack.
+  JSON.stringify({
+    errors: [
+      ...Array.from({ length: 200_000 }, () => ({ code: "x" })),
+      { code: "model_not_found" },
+    ],
+  }),
   // Hundreds of unfinished candidates must not hide the real error that follows.
   `${"Error code: 400 - {'a ".repeat(378)}Error code: 500 - {'error': {'message': 'Bad request'}}`,
   '{"error": {"message": "We could not parse the JSON body of your request", "type": "invalid_request_error", "code": null}}',
