@@ -216,6 +216,41 @@ async def test_langflow_stream_keeps_policy_text_with_unauthorized(
 
 
 @pytest.mark.asyncio
+async def test_langflow_stream_keeps_benign_error_key_example(monkeypatch, store_in_memory):
+    """A reply quoting an error key must stream, persist, and finish as a normal turn."""
+    example = "Example: {'error': 'not found'}"
+    deltas = [
+        {"id": "resp-example", "delta": {"content": "Example: {'err"}},
+        {"id": "resp-example", "delta": {"content": "or': 'not "}},
+        {"id": "resp-example", "delta": {"content": "found'}"}},
+    ]
+
+    async def stream_example(*_args, **_kwargs) -> AsyncIterator[bytes]:
+        for delta in deltas:
+            yield (json.dumps(delta) + "\n").encode("utf-8")
+
+    monkeypatch.setattr(agent_module, "async_stream", stream_example)
+
+    user_id = "test-error-key-example-user"
+    agent_module.active_conversations.pop(user_id, None)
+    chunks = await _collect_error_chunks(
+        agent_module.async_langflow_chat_stream(
+            langflow_client=object(),
+            flow_id="flow-id",
+            prompt="Show an example response",
+            user_id=user_id,
+        )
+    )
+
+    assert chunks == deltas
+    assert not any(chunk.get("status") == "failed" for chunk in chunks)
+    assert any(sid == "resp-example" for _, sid in store_in_memory["stored"])
+    last = agent_module.active_conversations[user_id]["resp-example"]["messages"][-1]
+    assert last["content"] == example
+    assert last["error"] is False
+
+
+@pytest.mark.asyncio
 async def test_langflow_stream_marks_explanatory_unauthorized_as_error(
     monkeypatch, store_in_memory
 ):

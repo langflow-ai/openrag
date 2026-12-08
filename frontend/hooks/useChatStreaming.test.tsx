@@ -196,6 +196,25 @@ describe("useChatStreaming", () => {
       expect(onComplete.mock.calls[0][0].content).toBe("Hello there");
     });
 
+    it("keeps a benign reply that contains an error key as a normal message", async () => {
+      const example = "Example: {'error': 'not found'}";
+      serveStream([
+        textChunk("Example: {'err"),
+        textChunk("or': 'not "),
+        textChunk("found'}"),
+      ]);
+      const { result, onComplete, onError } = setup();
+
+      const returned = await send(result, { prompt: "p" });
+
+      expect(returned?.content).toBe(example);
+      expect(returned?.error).toBeFalsy();
+      expect(onComplete).toHaveBeenCalledOnce();
+      expect(onComplete.mock.calls[0][0].content).toBe(example);
+      expect(onComplete.mock.calls[0][0].error).toBeFalsy();
+      expect(onError).not.toHaveBeenCalled();
+    });
+
     it("preserves a burst of deltas delivered in one network chunk", async () => {
       const deltas = Array.from({ length: 150 }, (_, index) =>
         textChunk(`${index},`),
