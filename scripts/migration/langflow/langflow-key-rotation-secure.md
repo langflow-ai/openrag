@@ -58,6 +58,17 @@ Store it as a new version of the secret in step 1, or as a pending version if yo
 
 On your workstation:
 
+First clone the git repository:
+```
+https://github.com/langflow-ai/openrag
+```
+
+then set your current working directory to
+```
+cd scripts/migration
+```
+
+then:
 ```
 kubectl cp migrate_secret_key.py <REPLACE_WITH_OPENRAG_LF_POD_NAME>:/app/langflow-data/migrate_secret_key.py
 ```
