@@ -54,8 +54,10 @@ test.describe("Restore Flow", () => {
       await restoreButton.click();
       await expect(dialog).not.toBeVisible({ timeout: 30000 });
 
-      await settings.saveIngestSettings();
-      await page.waitForTimeout(1500);
+      // Restore persists the defaults itself; nothing is left to save.
+      await expect(page.getByTestId("ingest-save")).toBeDisabled({
+        timeout: 10000,
+      });
     }
   });
 
@@ -155,10 +157,11 @@ test.describe("Restore Flow", () => {
     await expect(dialog).not.toBeVisible({ timeout: 30000 });
     await page.waitForTimeout(1000);
 
-    // Save the restored default settings
-    await page.waitForTimeout(500);
-    await settings.saveIngestSettings();
-    await page.waitForTimeout(1500);
+    // Restore persists the defaults itself, so the form is clean afterwards
+    // and Save stays disabled; there is nothing left to save.
+    await expect(page.getByTestId("ingest-save")).toBeDisabled({
+      timeout: 10000,
+    });
     logger.info("  ✓ Settings restored and saved");
 
     // Wait for UI to update with restored values
