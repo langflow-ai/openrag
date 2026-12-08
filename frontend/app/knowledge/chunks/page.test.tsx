@@ -281,4 +281,82 @@ describe("ChunksPage — access-control sections", () => {
     expect(screen.getByText("editors")).toBeTruthy();
     expect(screen.getByText("Allowed groups")).toBeTruthy();
   });
+
+  it("shows principal and group display names instead of canonical ids", async () => {
+    setMockLocation({
+      pathname: "/knowledge/chunks",
+      searchParams: { filename: "access-test.pdf" },
+    });
+    serveFile({
+      filename: "access-test.pdf",
+      allowed_users: ["i:0#.w|corp\\alice"],
+      allowed_groups: ["g:spserver:farm:members"],
+      allowed_principals: ["u:spserver:farm:alice", "g:spserver:farm:members"],
+      allowed_principal_labels: [
+        {
+          principal: "u:spserver:farm:alice",
+          kind: "user",
+          display_name: "Alice",
+          external_id: "i:0#.w|corp\\alice",
+        },
+        {
+          principal: "g:spserver:farm:members",
+          kind: "group",
+          display_name: "Alpha Members",
+          external_id: "7",
+        },
+      ],
+    });
+
+    renderWithProviders(<ProtectedChunksPage />, {
+      providers: ["tooltip", "auth", "knowledgeFilter"],
+      auth: authPresets.admin,
+    });
+
+    await screen.findByText("Allowed principals", {}, { timeout: 5000 });
+    // Allowed users and Allowed principals both resolve to the label's name.
+    expect(screen.getAllByText("Alice")).toHaveLength(2);
+    expect(screen.getByText("Alpha Members")).toBeTruthy();
+    expect(screen.queryByText("i:0#.w|corp\\alice")).toBeNull();
+    expect(screen.queryByText("g:spserver:farm:members")).toBeNull();
+    expect(screen.queryByText("u:spserver:farm:alice")).toBeNull();
+  });
+
+  it("opens an entry's identifier tooltip from the keyboard", async () => {
+    const user = userEvent.setup();
+    setMockLocation({
+      pathname: "/knowledge/chunks",
+      searchParams: { filename: "access-test.pdf" },
+    });
+    serveFile({
+      filename: "access-test.pdf",
+      allowed_groups: ["g:spserver:farm:members"],
+      allowed_principals: ["g:spserver:farm:members"],
+      allowed_principal_labels: [
+        {
+          principal: "g:spserver:farm:members",
+          kind: "group",
+          display_name: "Alpha Members",
+          external_id: "7",
+        },
+      ],
+    });
+
+    renderWithProviders(<ProtectedChunksPage />, {
+      providers: ["tooltip", "auth", "knowledgeFilter"],
+      auth: authPresets.admin,
+    });
+
+    const name = await screen.findByText(
+      "Alpha Members",
+      {},
+      { timeout: 5000 },
+    );
+    for (let i = 0; i < 50 && document.activeElement !== name; i++) {
+      await user.tab();
+    }
+    expect(document.activeElement).toBe(name);
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip.textContent).toBe("7 · g:spserver:farm:members");
+  });
 });

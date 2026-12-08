@@ -21,6 +21,16 @@ export interface SearchPayload {
   resultMode?: "chunks" | "knowledge_sources" | "website_pages";
 }
 
+/** Display metadata for an ACL principal; `principal` is the stored canonical id. */
+export interface PrincipalLabel {
+  principal: string;
+  kind?: string;
+  provider?: string;
+  display_name?: string;
+  email?: string;
+  external_id?: string;
+}
+
 export interface ChunkResult {
   filename: string;
   mimetype: string;
@@ -47,6 +57,8 @@ export interface ChunkResult {
   index?: number;
   allowed_users?: string[];
   allowed_groups?: string[];
+  allowed_principals?: string[];
+  allowed_principal_labels?: PrincipalLabel[];
   indexed_time?: string;
   document_id?: string;
   web_source_id?: string;
@@ -94,6 +106,8 @@ export interface File {
   chunks?: ChunkResult[];
   allowed_users?: string[];
   allowed_groups?: string[];
+  allowed_principals?: string[];
+  allowed_principal_labels?: PrincipalLabel[];
   indexed_time?: string;
   document_id?: string;
   web_source_id?: string;
@@ -247,6 +261,8 @@ export const useGetSearchQuery = (
           embedding_dimensions?: number;
           allowed_users?: string[];
           allowed_groups?: string[];
+          allowed_principals?: string[];
+          allowed_principal_labels?: PrincipalLabel[];
           indexed_time?: string;
           document_id?: string;
           web_source_id?: string;
@@ -306,6 +322,8 @@ export const useGetSearchQuery = (
             embedding_dimensions: chunk.embedding_dimensions,
             allowed_users: chunk.allowed_users || [],
             allowed_groups: chunk.allowed_groups || [],
+            allowed_principals: chunk.allowed_principals || [],
+            allowed_principal_labels: chunk.allowed_principal_labels || [],
             indexed_time: chunk.indexed_time,
             document_id: chunk.document_id,
             web_source_id: chunk.web_source_id,
@@ -336,6 +354,8 @@ export const useGetSearchQuery = (
         chunks: file.chunks,
         allowed_users: file.allowed_users || [],
         allowed_groups: file.allowed_groups || [],
+        allowed_principals: file.allowed_principals || [],
+        allowed_principal_labels: file.allowed_principal_labels || [],
         indexed_time: file.indexed_time,
         document_id: file.document_id,
         web_source_id: file.web_source_id,

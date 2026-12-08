@@ -13,6 +13,8 @@ import sharepoint_onprem
 from requests_ntlm import HttpNtlmAuth
 from sharepoint_onprem import SharePointOnPremConnector
 
+from utils.group_acl import canonical_group_role, canonical_user_principal
+
 ORIGIN = "https://sharepoint.example.test"
 SITE = "/sites/alpha"
 LIBRARY = SITE + "/Docs"
@@ -36,6 +38,64 @@ def altered_file_id(file_id, *, library, path):
         .decode()
         .rstrip("=")
     )
+
+
+def role(name, low):
+    # odata=verbose: an expanded collection and Edm.Int64 halves as strings.
+    return {"results": [{"Name": name, "BasePermissions": {"High": "176", "Low": str(low)}}]}
+
+
+READ = role("Read", 138612833)  # ViewListItems
+EDIT = role("Edit", 1011030767)  # ViewListItems + EditListItems
+FULL = role("Full Control", 4294967295)  # every right, ApproveItems included
+LIMITED = role("Limited Access", 134418432)  # no ViewListItems
+ALICE = {
+    "Id": 12,
+    "LoginName": "i:0#.w|corp\\alice",
+    "Title": "Alice",
+    "Email": "Alice@Corp.example",
+    "PrincipalType": 1,
+}
+BOB = {
+    "Id": 30,
+    "LoginName": "i:0#.w|corp\\bob",
+    "Title": "Bob",
+    "Email": "bob@corp.example",
+    "PrincipalType": 1,
+}
+FINANCE = {
+    "Id": 15,
+    "LoginName": "c:0+.w|s-1-5-21-1-2-3-1104",
+    "Title": "CORP\\finance",
+    "PrincipalType": 4,
+}
+ENGINEERING = {
+    "Id": 31,
+    "LoginName": "c:0+.w|s-1-5-21-1-2-3-1105",
+    "Title": "CORP\\engineering",
+    "PrincipalType": 4,
+}
+MEMBERS = {"Id": 7, "LoginName": "Alpha Members", "Title": "Alpha Members", "PrincipalType": 8}
+OWNERS = {"Id": 3, "LoginName": "Alpha Owners", "Title": "Alpha Owners", "PrincipalType": 8}
+LIMITED_USER = {
+    "Id": 20,
+    "LoginName": "i:0#.w|corp\\lim",
+    "Title": "Limited",
+    "Email": "lim@corp.example",
+    "PrincipalType": 1,
+}
+
+
+def user_principal(login):
+    return canonical_user_principal("spserver", ORIGIN, login.lower())
+
+
+def group_role(login):
+    return canonical_group_role("spserver", ORIGIN, login.lower())
+
+
+def sharepoint_group_role(group_id, site=SITE):
+    return canonical_group_role("spserver", ORIGIN, f"spgroup|{site}|{group_id}")
 
 
 class SharePointServer:
@@ -64,6 +124,22 @@ class SharePointServer:
         # "next": pages of 73 with __next; "none": honours $top, never sends
         # __next; "all": ignores $top and returns the whole collection.
         self.paging = "next"
+        # Every file's effective role assignments (RoleAssignments on its item).
+        self.role_assignments = [
+            {"Member": MEMBERS, "RoleDefinitionBindings": EDIT},
+            {"Member": OWNERS, "RoleDefinitionBindings": FULL},
+            {"Member": ALICE, "RoleDefinitionBindings": READ},
+            {"Member": FINANCE, "RoleDefinitionBindings": READ},
+            {"Member": LIMITED_USER, "RoleDefinitionBindings": LIMITED},
+        ]
+        self.group_members = {7: [BOB, ENGINEERING], 3: []}
+        self.draft_visibility = 0
+        self.current_user = ALICE
+        self.current_user_groups = [MEMBERS]
+        # Called after serving file content, e.g. to save a new version mid-download.
+        self.after_download = None
+        # Login -> the low half of SP.BasePermissions GetUserEffectivePermissions reports.
+        self.effective_low = {ALICE["LoginName"]: 138612833}
 
     def lists_calls(self):
         return sum("/_api/web/lists" in url for url in self.calls)
@@ -189,22 +265,49 @@ class SharePointServer:
                 return self.response(404, {})
             if index >= self.count:
                 return self.response(404, {})
-            if endpoint.endswith("/$value"):
+            suffix = endpoint.split("')", 1)[1]
+            if suffix == "/$value":
+                if self.after_download:
+                    self.after_download(self)
                 return self.response(200, f"document {index}".encode())
-            return self.response(
-                200,
-                {
-                    "d": {
-                        "Name": f"doc-{index}.txt",
-                        "ServerRelativeUrl": location,
-                        "Length": 9,
-                        "TimeCreated": "2024-02-01T00:00:00Z",
-                        "TimeLastModified": self.file_modified,
-                        "ETag": '"version-1"',
-                        **self.file_metadata,
-                    }
-                },
-            )
+            if suffix == "/ListItemAllFields/ParentList":
+                return self.response(200, {"d": {"DraftVersionVisibility": self.draft_visibility}})
+            if suffix == "/ListItemAllFields/GetUserEffectivePermissions(@user)":
+                login = query["@user"][0].removeprefix("'").removesuffix("'").replace("''", "'")
+                low = str(self.effective_low.get(login, 0))
+                return self.response(
+                    200, {"d": {"GetUserEffectivePermissions": {"High": "0", "Low": low}}}
+                )
+            if suffix == "/ListItemAllFields/RoleAssignments":
+                items = list(self.role_assignments)
+            elif suffix:
+                return self.response(404, {})
+            else:
+                return self.response(
+                    200,
+                    {
+                        "d": {
+                            "Name": f"doc-{index}.txt",
+                            "ServerRelativeUrl": location,
+                            "Length": 9,
+                            "TimeCreated": "2024-02-01T00:00:00Z",
+                            "TimeLastModified": self.file_modified,
+                            "ETag": '"version-1"',
+                            "Level": 1,
+                            "Author": {"__metadata": {"type": "SP.User"}, **ALICE},
+                            **self.file_metadata,
+                        }
+                    },
+                )
+        elif endpoint.startswith("sitegroups/getbyid(") and endpoint.endswith(")/users"):
+            group_id = int(endpoint.removeprefix("sitegroups/getbyid(").removesuffix(")/users"))
+            if group_id not in self.group_members:
+                return self.response(404, {})
+            items = list(self.group_members[group_id])
+        elif endpoint == "currentuser":
+            return self.response(200, {"d": self.current_user})
+        elif endpoint == "currentuser/groups":
+            items = list(self.current_user_groups)
         else:
             return self.response(404, {})
         if self.mutate:
@@ -266,7 +369,7 @@ def navigate(adapter):
     return library, nested
 
 
-def test_navigation_inventory_and_owner_scoped_download(connector):
+def test_navigation_inventory_and_download(connector):
     adapter, server = connector
     assert run(adapter.authenticate()) is True
     library, nested = navigate(adapter)
@@ -301,12 +404,15 @@ def test_navigation_inventory_and_owner_scoped_download(connector):
     selected = next(entry for entry in inventory if entry["name"] == "doc-536.txt")
     document = run(adapter.get_file_content(selected["id"]))
     assert document.content == b"document 536"
-    assert document.acl.owner == "owner-123"
-    assert document.acl.allowed_users == ["owner-123"]
-    assert document.acl.allowed_groups == []
+    assert document.acl.owner is None  # the host indexes the syncing user
+    assert document.acl.allowed_users == [
+        "bob@corp.example",
+        "Alice@Corp.example",
+        "alice@corp.example",
+    ]
     assert document.modified_time.isoformat() == "2024-03-01T00:00:00+00:00"
     assert document.source_url == ORIGIN + NESTED + "/doc-536.txt"
-    assert server.calls[-1].endswith("/$value")
+    assert any(call.endswith("/$value") for call in server.calls)
 
 
 def test_untrusted_ids_and_continuation_cannot_leave_configured_scope(connector):
@@ -511,17 +617,313 @@ def test_legacy_rest_refuses_ambiguous_resource_path_names(connector):
             run(invalid.authenticate())
 
 
-def test_document_cannot_download_without_trusted_owner(connector):
-    adapter, server = connector
+def first_file(adapter):
     _, nested = navigate(adapter)
-    file_id = run(adapter.list_children(nested["id"], None, 1))["nodes"][0]["id"]
-    missing_owner = SharePointOnPremConnector(
-        {key: value for key, value in adapter.config.items() if key != "user_id"}
+    return run(adapter.list_children(nested["id"], None, 1))["nodes"][0]["id"]
+
+
+def reader_names(acl):
+    return {label["display_name"] for label in acl.allowed_principal_labels}
+
+
+ASSIGNMENTS = (
+    "GetFileByServerRelativeUrl('" + NESTED + "/doc-0.txt')/ListItemAllFields/RoleAssignments"
+)
+MEMBERS_USERS = "sitegroups/getbyid(7)/users"
+EVERY_READER = {
+    "Alpha Members",
+    "Bob",
+    "CORP\\engineering",
+    "Alpha Owners",
+    "Alice",
+    "CORP\\finance",
+}
+
+
+def test_download_records_who_sharepoint_lets_read_the_file(connector):
+    adapter, server = connector
+    acl = run(adapter.get_file_content(first_file(adapter))).acl
+    # Users by e-mail as sent and lower-cased, SharePoint groups expanded to their
+    # members, AD groups recorded; the Limited Access grant lets no one read.
+    assert acl.allowed_users == ["bob@corp.example", "Alice@Corp.example", "alice@corp.example"]
+    assert acl.allowed_groups == [
+        sharepoint_group_role(7),
+        group_role(ENGINEERING["LoginName"]),
+        sharepoint_group_role(3),
+        group_role(FINANCE["LoginName"]),
+    ]
+    assert acl.allowed_principals == [
+        sharepoint_group_role(7),
+        user_principal(BOB["LoginName"]),
+        group_role(ENGINEERING["LoginName"]),
+        sharepoint_group_role(3),
+        user_principal(ALICE["LoginName"]),
+        group_role(FINANCE["LoginName"]),
+    ]
+    assert reader_names(acl) == EVERY_READER
+    assert acl.owner is None
+
+
+@pytest.mark.parametrize("login", ["i:0#.w|corp\\bob", "i:05.t|adfs|bob@corp.example"])
+def test_user_without_email_is_listed_by_full_login(connector, login):
+    # Stripped, the SAML account name would alias any OpenRAG user signing in as
+    # bob@corp.example; the full claims login cannot match an OpenRAG identity.
+    adapter, server = connector
+    no_mail = {**BOB, "LoginName": login, "Email": ""}
+    server.role_assignments = [{"Member": no_mail, "RoleDefinitionBindings": READ}]
+    acl = run(adapter.get_file_content(first_file(adapter))).acl
+    assert acl.allowed_users == [login]
+    assert acl.allowed_principals == [user_principal(login)]
+
+
+@pytest.mark.parametrize(
+    ("visibility", "readers"),
+    [
+        (0, EVERY_READER),
+        (1, {"Alpha Members", "Bob", "CORP\\engineering", "Alpha Owners"}),
+        (2, {"Alpha Owners", "Alice"}),  # approvers and the item's author
+    ],
+)
+def test_draft_version_is_readable_only_by_who_may_see_drafts(connector, visibility, readers):
+    adapter, server = connector
+    server.file_metadata = {"Level": 2}
+    server.draft_visibility = visibility
+    assert reader_names(run(adapter.get_file_content(first_file(adapter))).acl) == readers
+
+
+def test_draft_author_without_read_access_is_not_a_reader(connector):
+    adapter, server = connector
+    server.file_metadata = {"Level": 2}
+    server.draft_visibility = 2
+    server.effective_low = {}  # Alice still authored the file but lost access to it.
+    assert reader_names(run(adapter.get_file_content(first_file(adapter))).acl) == {"Alpha Owners"}
+
+
+@pytest.mark.parametrize(
+    ("visibility", "right"),
+    [(1, 0x4), (2, 0x10)],  # Edit Items, Approve Items without View Items
+)
+def test_draft_right_without_view_items_is_not_a_reader(connector, visibility, right):
+    adapter, server = connector
+    server.file_metadata = {"Level": 2}
+    server.draft_visibility = visibility
+    server.effective_low = {}
+    server.role_assignments = [
+        {"Member": BOB, "RoleDefinitionBindings": role("Custom", right)},
+        # Rights split across two bindings of one assignment still count.
+        {
+            "Member": ALICE,
+            "RoleDefinitionBindings": {
+                "results": [
+                    *role("Custom", right)["results"],
+                    *READ["results"],
+                ]
+            },
+        },
+    ]
+    assert reader_names(run(adapter.get_file_content(first_file(adapter))).acl) == {"Alice"}
+
+
+def missing_bindings(server):
+    server.role_assignments.append({"Member": ALICE})
+
+
+def missing_level(server):
+    server.file_metadata = {"Level": None}
+
+
+def unknown_level(server):
+    server.file_metadata = {"Level": 3}
+
+
+def missing_login(server):
+    server.role_assignments.append(
+        {"Member": {"Id": 40, "PrincipalType": 1}, "RoleDefinitionBindings": READ}
     )
+
+
+def unknown_draft_visibility(server):
+    server.file_metadata = {"Level": 2}
+    server.draft_visibility = 7
+
+
+def denied(endpoint):
+    return lambda server: server.status.update({endpoint: 403})
+
+
+def missing(endpoint):
+    return lambda server: server.status.update({endpoint: 404})
+
+
+@pytest.mark.parametrize(
+    "break_permissions",
+    [
+        denied(ASSIGNMENTS),
+        missing(ASSIGNMENTS),
+        missing(MEMBERS_USERS),
+        missing_bindings,
+        missing_login,
+        missing_level,
+        unknown_level,
+        unknown_draft_visibility,
+    ],
+)
+def test_unusable_permissions_leave_the_file_to_the_connection_owner(
+    connector, caplog, break_permissions
+):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    break_permissions(server)
+    with caplog.at_level("ERROR"):
+        document = run(adapter.get_file_content(file_id))
+    # Indexed, and replaces earlier grants, with no SharePoint reader: only the
+    # syncing OpenRAG user (the indexed owner) can find it. Never a deletion.
+    assert document.content == b"document 0"
+    assert (document.acl.allowed_users, document.acl.allowed_principals) == ([], [])
+    assert document.acl.allowed_groups == []
+    assert "Failed to read SharePoint permissions for a file" in caplog.text
+
+
+def test_hidden_group_membership_drops_only_that_groups_members(connector, caplog):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    server.status[MEMBERS_USERS] = 403  # "Who can view membership": Group Members
+    with caplog.at_level("ERROR", logger="sharepoint_onprem"):
+        acl = run(adapter.get_file_content(file_id)).acl
+        run(adapter.get_file_content(file_id))
+    # Direct grants survive; the group is still recorded, so a member who
+    # connects their own account matches it. Its members are not expanded.
+    assert "alice@corp.example" in acl.allowed_users
+    assert "bob@corp.example" not in acl.allowed_users
+    assert sharepoint_group_role(7) in acl.allowed_groups
+    assert sharepoint_group_role(7) in acl.allowed_principals
+    assert "Failed to read SharePoint permissions for a file" not in caplog.text
+    assert caplog.text.count("Cannot read the members of SharePoint group 7") == 1
+
+
+@pytest.mark.parametrize("endpoint", [ASSIGNMENTS, MEMBERS_USERS])
+def test_transient_permission_failure_fails_the_download(connector, endpoint):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    server.status[endpoint] = "timeout"
+    with pytest.raises(TimeoutError):
+        run(adapter.get_file_content(file_id))
+
+
+def test_checked_out_file_fails_without_downloading_or_deleting(connector):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    server.file_metadata = {"Level": 255}
+    # A RuntimeError (not FileNotFoundError) keeps the indexed version and its
+    # grants: the file is neither re-indexed owner-only nor deleted.
+    with pytest.raises(RuntimeError, match="checked out"):
+        run(adapter.get_file_content(file_id))
+    assert not any("/$value" in unquote(call) for call in server.calls)
+    assert not any("/RoleAssignments" in unquote(call) for call in server.calls)
+
+
+def test_file_checked_out_during_download_fails_without_deleting(connector):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    server.after_download = lambda server: server.file_metadata.update({"Level": 255})
+    with pytest.raises(RuntimeError, match="changed during download"):
+        run(adapter.get_file_content(file_id))
+
+
+def test_version_saved_during_download_fails_without_deleting(connector):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    server.after_download = lambda server: server.file_metadata.update(
+        {"ETag": '"version-2"', "Level": 2}
+    )
+    with pytest.raises(RuntimeError, match="changed during download"):
+        run(adapter.get_file_content(file_id))
+
+
+def test_role_assignments_and_group_members_follow_continuations(connector):
+    adapter, server = connector
+    people = [
+        {
+            "Id": 100 + n,
+            "LoginName": f"i:0#.w|corp\\user{n}",
+            "Title": f"User {n}",
+            "Email": f"user{n}@corp.example",
+            "PrincipalType": 1,
+        }
+        for n in range(160)
+    ]
+    server.role_assignments = [
+        {"Member": person, "RoleDefinitionBindings": READ} for person in people[:80]
+    ] + [{"Member": MEMBERS, "RoleDefinitionBindings": READ}]
+    server.group_members = {7: people[80:]}
+    acl = run(adapter.get_file_content(first_file(adapter))).acl
+    assert acl.allowed_users == [f"user{n}@corp.example" for n in range(160)]
+    continued = [unquote(call) for call in server.calls if "$skiptoken" in unquote(call)]
+    assert any("RoleAssignments" in call for call in continued)
+    assert any("sitegroups/getbyid(7)" in call for call in continued)
+
+
+def test_group_member_removed_between_syncs_loses_access(connector):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    assert "bob@corp.example" in run(adapter.get_file_content(file_id)).acl.allowed_users
+    server.group_members[7] = [ENGINEERING]  # Bob leaves Alpha Members.
+    assert "bob@corp.example" not in run(adapter.get_file_content(file_id)).acl.allowed_users
+
+
+def test_connected_user_matches_the_principals_recorded_at_ingest(connector):
+    adapter, server = connector
+    acl = run(adapter.get_file_content(first_file(adapter))).acl
+    principals = run(adapter.get_current_user_principals())
+    roles = run(adapter.get_current_user_group_roles())
+    assert principals == [user_principal(ALICE["LoginName"])]
+    # Groups per nominated site: SharePoint group IDs are site-collection scoped.
+    assert roles == [sharepoint_group_role(7), sharepoint_group_role(7, "/sites/beta")]
+    assert set(principals + roles) & set(acl.allowed_principals) == {
+        user_principal(ALICE["LoginName"]),
+        sharepoint_group_role(7),
+    }
     before = len(server.calls)
-    with pytest.raises(ValueError, match="owner"):
-        run(missing_owner.get_file_content(file_id))
-    assert len(server.calls) == before
+    labels = run(adapter.get_current_user_principal_labels())
+    assert {label["display_name"] for label in labels} == {"Alice", "Alpha Members"}
+    assert len(server.calls) == before  # one lookup serves every hook
+
+
+@pytest.mark.parametrize(
+    ("blocked", "readable"),
+    [("/sites/beta", SITE), (SITE, "/sites/beta")],
+)
+def test_site_refusing_the_connected_user_drops_only_that_sites_groups(
+    connector, caplog, blocked, readable
+):
+    adapter, server = connector
+    server.blocked_site = blocked
+    with caplog.at_level("WARNING", logger="sharepoint_onprem"):
+        principals = run(adapter.get_current_user_principals())
+        roles = run(adapter.get_current_user_group_roles())
+    # The user principal still comes from the site that answers.
+    assert principals == [user_principal(ALICE["LoginName"])]
+    assert roles == [sharepoint_group_role(7, readable)]
+    assert "cannot read its groups on nominated site path" in caplog.text
+
+
+def test_connected_user_refused_by_every_site_has_no_identity(connector):
+    adapter, server = connector
+    server.status.update({"currentuser": 403})
+    with pytest.raises(PermissionError):
+        run(adapter.get_current_user_principals())
+
+
+def test_transient_identity_failure_is_raised_not_cached(connector):
+    adapter, server = connector
+    server.status["currentuser/groups"] = "timeout"
+    with pytest.raises(TimeoutError):
+        run(adapter.get_current_user_group_roles())
+    server.status.clear()
+    assert run(adapter.get_current_user_group_roles()) == [
+        sharepoint_group_role(7),
+        sharepoint_group_role(7, "/sites/beta"),
+    ]
 
 
 def test_authentication_checks_every_nominated_site(connector):
