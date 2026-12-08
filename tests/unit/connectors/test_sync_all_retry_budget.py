@@ -184,6 +184,30 @@ async def test_skipped_documents_do_not_use_up_max_files(registry, cap):
 
 
 @pytest.mark.asyncio
+async def test_a_fully_blocked_first_page_continues_to_the_next(registry):
+    """Every file on page one is blocked, so a capped sync must follow the
+    continuation token instead of stopping with nothing queued."""
+    blocked_a, blocked_b = "bucket::bad-a.pdf", "bucket::bad-b.pdf"
+    await _exhaust_budget(registry, file_id=blocked_a)
+    await _exhaust_budget(registry, file_id=blocked_b)
+    pages = {
+        None: ([_listed(blocked_a, "bad-a.pdf"), _listed(blocked_b, "bad-b.pdf")], "p2"),
+        "p2": ([_listed("bucket::a.pdf", "a.pdf"), _listed("bucket::b.pdf", "b.pdf")], None),
+    }
+    service = _service([])
+    connector = service.get_connector.return_value
+    connector.list_files.side_effect = lambda page_token=None, max_files=None: {
+        "files": pages[page_token][0],
+        "next_page_token": pages[page_token][1],
+    }
+
+    ids, _ = await _full_ingest(service, max_files=1)
+
+    assert ids == ["bucket::a.pdf"]
+    assert [c.args[0] for c in connector.list_files.await_args_list] == [None, "p2"]
+
+
+@pytest.mark.asyncio
 async def test_the_listed_source_version_reaches_the_processor(registry):
     """Without it a failure is recorded against no version, so a later update to
     the document could never be told apart from the version that failed."""
