@@ -1,4 +1,4 @@
-"""Operator-facing tests for --repair in the Langflow secret key migration script."""
+"""Operator-facing tests for --repair and --repair-and-reset in the Langflow secret key migration script."""
 
 import hashlib
 import json
@@ -14,6 +14,8 @@ from cryptography.fernet import Fernet
 SCRIPT = Path(__file__).parents[2] / "scripts" / "migration" / "langflow" / "migrate_secret_key.py"
 OLD_KEY = Fernet.generate_key().decode()
 NEW_KEY = Fernet.generate_key().decode()
+# A key Langflow ran on for a while that the operator no longer has.
+LOST_KEY = Fernet.generate_key().decode()
 STARTER_KEY = "sk-starter-project-key"
 OWNER = uuid.uuid4()
 PROJECT = uuid.uuid4()
@@ -28,7 +30,13 @@ def decrypt(value: str, key: str) -> str:
 
 
 def add_api_key(
-    db: Path, plaintext: str, *, name: str, user: uuid.UUID = OWNER, created_at: str
+    db: Path,
+    plaintext: str,
+    *,
+    name: str,
+    user: uuid.UUID = OWNER,
+    created_at: str,
+    key: str = OLD_KEY,
 ) -> None:
     with sqlite3.connect(db) as conn:
         conn.execute(
@@ -37,7 +45,7 @@ def add_api_key(
                 uuid.uuid4().hex,
                 name,
                 user.hex,
-                encrypt(plaintext, OLD_KEY),
+                encrypt(plaintext, key),
                 hashlib.sha256(plaintext.encode()).hexdigest(),
                 created_at,
             ),
@@ -204,3 +212,110 @@ def test_repair_leaves_a_filled_slot_alone(damaged_db):
     header, argument = stored_api_key_slots(damaged_db)
     assert header == kept
     assert decrypt(argument, NEW_KEY) == STARTER_KEY
+
+
+def mcp_config(db: Path) -> dict | None:
+    with sqlite3.connect(db) as conn:
+        row = conn.execute("SELECT config FROM mcp_server").fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def set_mcp_config(db: Path, config: dict) -> None:
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE mcp_server SET config = ?", (json.dumps(config),))
+
+
+def api_key_names(db: Path) -> list[str]:
+    with sqlite3.connect(db) as conn:
+        return sorted(name for (name,) in conn.execute("SELECT name FROM apikey"))
+
+
+@pytest.fixture
+def lost_key_db(damaged_db):
+    """damaged_db after Langflow ran on LOST_KEY: OpenRAG's key and the MCP headers it wrote are on it."""
+    add_api_key(
+        damaged_db,
+        "sk-openrag",
+        name="openrag-auto-generated",
+        created_at="2026-12-02 10:00:00",
+        key=LOST_KEY,
+    )
+    config = mcp_config(damaged_db)
+    config["headers"]["X-Langflow-Global-Var-OPENSEARCH_URL"] = encrypt("OPENSEARCH_URL", LOST_KEY)
+    config["headers"]["x-api-key"] = encrypt(STARTER_KEY, LOST_KEY)
+    set_mcp_config(damaged_db, config)
+    return damaged_db
+
+
+def test_repair_and_reset_refills_the_key_clears_global_var_headers_and_drops_openrags_key(
+    lost_key_db,
+):
+    result = run_script(lost_key_db, "--repair-and-reset")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    config = mcp_config(lost_key_db)
+    assert config["headers"]["X-Langflow-Global-Var-OPENSEARCH_URL"] == ""
+    assert {decrypt(value, NEW_KEY) for value in stored_api_key_slots(lost_key_db)} == {STARTER_KEY}
+    assert api_key_names(lost_key_db) == ["MCP Project Starter Project - default"]
+    copies = list(lost_key_db.parent.glob("langflow.db.before-repair-and-reset.*"))
+    assert len(copies) == 1
+    assert "openrag-auto-generated" in api_key_names(copies[0])
+
+
+def test_repair_and_reset_deletes_the_starter_server_when_its_key_is_lost_too(lost_key_db):
+    with sqlite3.connect(lost_key_db) as conn:
+        conn.execute(
+            "UPDATE apikey SET api_key = ? WHERE name LIKE 'MCP Project%'",
+            (encrypt("sk-other", LOST_KEY),),
+        )
+
+    result = run_script(lost_key_db, "--repair-and-reset")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert mcp_config(lost_key_db) is None
+    assert api_key_names(lost_key_db) == []
+
+
+def test_repair_and_reset_restores_an_api_key_row_that_an_mcp_server_still_holds(lost_key_db):
+    with sqlite3.connect(lost_key_db) as conn:
+        conn.execute(
+            "UPDATE apikey SET api_key = ? WHERE name LIKE 'MCP Project%'",
+            (encrypt(STARTER_KEY, LOST_KEY),),
+        )
+    config = mcp_config(lost_key_db)
+    config["headers"]["x-api-key"] = encrypt(STARTER_KEY, OLD_KEY)
+    set_mcp_config(lost_key_db, config)
+
+    result = run_script(lost_key_db, "--repair-and-reset")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    with sqlite3.connect(lost_key_db) as conn:
+        (stored,) = conn.execute(
+            "SELECT api_key FROM apikey WHERE name LIKE 'MCP Project%'"
+        ).fetchone()
+    assert decrypt(stored, NEW_KEY) == STARTER_KEY
+
+
+def test_repair_and_reset_leaves_everything_when_a_key_of_unknown_use_is_lost(lost_key_db):
+    add_api_key(
+        lost_key_db, "sk-ci", name="ci-pipeline", created_at="2026-12-03 10:00:00", key=LOST_KEY
+    )
+    before = (api_key_names(lost_key_db), mcp_config(lost_key_db))
+
+    result = run_script(lost_key_db, "--repair-and-reset")
+
+    assert result.returncode == 1
+    assert "'ci-pipeline': no key decrypts it" in result.stdout
+    assert (api_key_names(lost_key_db), mcp_config(lost_key_db)) == before
+
+
+def test_repair_and_reset_dry_run_reports_without_writing_or_copying(lost_key_db):
+    before = (api_key_names(lost_key_db), mcp_config(lost_key_db))
+
+    result = run_script(lost_key_db, "--repair-and-reset", "--dry-run")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Planned: delete API key" in result.stdout
+    assert ", 0 failures" in result.stdout
+    assert (api_key_names(lost_key_db), mcp_config(lost_key_db)) == before
+    assert not list(lost_key_db.parent.glob("langflow.db.before-repair-and-reset.*"))

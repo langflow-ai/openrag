@@ -193,6 +193,18 @@ Values already under the new key are left as they are, so the run re-encrypts on
 
 The repair writes a key only when exactly one active API key of the server's owner is named `MCP Project <project> - default` or `MCP Project <project> - <username>` and matches its stored hash. Langflow accepts any active key of the project owner on that project's MCP endpoint. If several keys match (Langflow creates a new one each time it regenerates the server, for example after an upgrade), the run lists the server under `ACTION NEEDED`; rerun with `--repair-use-newest`, or delete the server in Langflow and restart Langflow so it recreates the server with a new key, then revoke the old key. Secrets you typed into other MCP servers cannot be recovered and must be entered again.
 
+### Values neither key decrypts
+
+If Langflow ran on a third key for a while (for example because the operator kept supplying a different `LANGFLOW_SECRET_KEY`), the dry run reports `Could not decrypt apikey.api_key` and `Could not migrate MCP server ... X-Langflow-Global-Var-...` even with the right old and current keys. Use `--repair-and-reset` instead of `--repair`, in the dry run and in the real run. Make sure first that `$K/new` is the key Langflow will keep running on; Langflow encrypts everything it recreates with that key. `--repair-and-reset` works on SQLite only and copies the database to `langflow.db.before-repair-and-reset.<time>` before it writes. For values that neither key decrypts, it:
+
+- clears `X-Langflow-Global-Var-*` MCP headers, which OpenRAG's MCP patch rewrites (their values are variable names, not secrets);
+- clears `x-api-key` values, then refills them as `--repair` does;
+- deletes API keys named `openrag-auto-generated`, because the OpenRAG backend creates a new one when `LANGFLOW_KEY` is unset;
+- deletes API keys named `MCP Project Starter Project - ...` unless an MCP server still holds the same key, in which case it restores the stored copy instead;
+- deletes the `lf-starter_project` server when no key can fill its `x-api-key`; Langflow recreates the server with a new key on its next start.
+
+Any other undecryptable value, such as an API key someone created by hand or a credential variable, is reported (`Needs a manual fix` or `Could not decrypt ...`), and the run changes nothing. Replace that value in Langflow (for an API key: create a new one, hand it out, delete the old one), then run again. After the real run, start Langflow first, then the OpenRAG backend.
+
 ## Rollback
 
 If the migration or the smoke test fails, restore the old key from the Secrets Manager backup (step 1) into `openrag-lf-env` with the same piped method as step 7, and restore the Langflow database from your volume snapshot or backup. Never run data encrypted with one key against the other key.
