@@ -155,6 +155,8 @@ describe("looksLikeProviderErrorContent", () => {
 });
 
 const BENIGN_ERROR_KEY_TEXTS: string[] = [
+  '{"error": {"code": "not_found_example"}}',
+  '{"error": "not found"}',
   "Example: {'error': 'not found'}",
   'Example: {"error": "not found"}',
   '```json\n{"error": "not found"}\n```',
@@ -171,6 +173,10 @@ const BENIGN_ERROR_KEY_TEXTS: string[] = [
   "Error code: 400 - {\"error': 'x'}",
 ];
 const SDK_ERROR_TEXTS: string[] = [
+  'Error code: 400 - {\'message\': \'unfinished\nError code: 500 - {"error":{"message":"Bad request"}}',
+  'Error code: 400-{"error": {"message": "x"}}',
+  '{"error": {"code": "context_length_exceeded"}}',
+  '{"errors": [{"code": "model_not_found", "message": "x"}]}',
   "Error code: 400 - {} Error code: 400 - {'error': 'x'}",
   "Error code: 400 - {'error': {'message': 'Bad request'}}",
   "Error building Component Agent: Error code: 400 - {'error': {'message': 'Bad request'}}",

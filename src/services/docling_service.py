@@ -455,7 +455,18 @@ class DoclingService:
         #   trust one, since docling-serve holds whatever it is given for the
         #   life of the conversion. That is part of why Microsoft Entra
         #   authentication is not wired through here; see the Azure branches.
-        if is_pic_desc_enabled and knowledge_config.vlm_enabled:
+        # The "docling" provider is the settings UI's "Docling default" choice:
+        # send no model block, only the deployment's default preset. A custom
+        # VLM must not get the preset, which docling-serve would prefer over it.
+        uses_custom_vlm = (
+            knowledge_config.vlm_enabled and knowledge_config.vlm_provider != "docling"
+        )
+        if is_pic_desc_enabled and not uses_custom_vlm:
+            # Without a preset docling-serve falls back to the docling library's
+            # built-in SmolVLM and ignores the deployment's configured default.
+            # "default" resolves to DOCLING_SERVE_DEFAULT_PICTURE_DESCRIPTION_PRESET.
+            options["picture_description_preset"] = "default"
+        if is_pic_desc_enabled and uses_custom_vlm:
             provider = knowledge_config.vlm_provider
             vlm_model = knowledge_config.vlm_model
             prompt = knowledge_config.vlm_prompt

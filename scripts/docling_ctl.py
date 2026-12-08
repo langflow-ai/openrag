@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Helper script to control docling-serve using DoclingManager for CI/testing."""
 
-import sys
-import asyncio
 import argparse
+import asyncio
+import sys
 from pathlib import Path
 
 # Add src to path so we can import DoclingManager
@@ -18,12 +18,19 @@ async def start_docling(
     enable_ui: bool = False,
     workers: int | None = None,
     timeout: int = 10,
+    state_dir: Path | None = None,
 ):
     """Start docling-serve."""
-    manager = DoclingManager()
+    manager = DoclingManager(state_dir=state_dir)
 
     if manager.is_running():
-        print(f"Docling-serve is already running")
+        if state_dir is not None:
+            print(
+                "ERROR: this private state directory already owns a running Docling process",
+                file=sys.stderr,
+            )
+            return 1
+        print("Docling-serve is already running")
         status = manager.get_status()
         print(f"Endpoint: {status['endpoint']}")
         return 0
@@ -48,11 +55,11 @@ async def start_docling(
         return 1
 
 
-async def stop_docling():
+async def stop_docling(state_dir: Path | None = None):
     """Stop docling-serve."""
-    manager = DoclingManager()
+    manager = DoclingManager(state_dir=state_dir)
 
-    if not manager.is_running():
+    if state_dir is None and not manager.is_running():
         print("Docling-serve is not running")
         return 0
 
@@ -67,9 +74,9 @@ async def stop_docling():
         return 1
 
 
-async def status_docling():
+async def status_docling(state_dir: Path | None = None):
     """Get docling-serve status."""
-    manager = DoclingManager()
+    manager = DoclingManager(state_dir=state_dir)
     status = manager.get_status()
 
     print(f"Status: {status['status']}")
@@ -83,12 +90,8 @@ async def status_docling():
 
 async def main():
     parser = argparse.ArgumentParser(description="Control docling-serve for CI/testing")
-    parser.add_argument(
-        "command", choices=["start", "stop", "status"], help="Command to run"
-    )
-    parser.add_argument(
-        "--port", type=int, default=5001, help="Port to run on (default: 5001)"
-    )
+    parser.add_argument("command", choices=["start", "stop", "status"], help="Command to run")
+    parser.add_argument("--port", type=int, default=5001, help="Port to run on (default: 5001)")
     parser.add_argument(
         "--host",
         default=None,
@@ -101,6 +104,11 @@ async def main():
         help="Number of worker processes (default: DOCLING_WORKERS env var value or 1)",
     )
     parser.add_argument("--enable-ui", action="store_true", help="Enable UI")
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        help="Private PID/log directory for an isolated run; stop verifies PID and creation time",
+    )
     parser.add_argument(
         "--timeout",
         type=int,
@@ -117,11 +125,12 @@ async def main():
             enable_ui=args.enable_ui,
             workers=args.workers,
             timeout=args.timeout,
+            state_dir=args.state_dir,
         )
     elif args.command == "stop":
-        return await stop_docling()
+        return await stop_docling(state_dir=args.state_dir)
     elif args.command == "status":
-        return await status_docling()
+        return await status_docling(state_dir=args.state_dir)
 
 
 if __name__ == "__main__":
