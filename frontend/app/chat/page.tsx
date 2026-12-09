@@ -1,7 +1,14 @@
 "use client";
 
 import { Loader2, Upload, Zap } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
 import { ProtectedRoute } from "@/components/protected-route";
@@ -168,11 +175,17 @@ function ChatPage() {
   const conversationFilterId = conversationFilter?.id;
   const sendGenerationRef = useRef(0);
   const seenConversationIdRef = useRef(currentConversationId);
-  if (seenConversationIdRef.current !== currentConversationId) {
+  // Another conversation is shown: drop sends still resolving their scope and
+  // clear the loading state they set. `loading` lives in ChatProvider, so this
+  // runs after the render, not during it (React rejects updating another
+  // component's state mid-render). A layout effect runs in the same commit, so
+  // no stale scope fetch can resolve before the generation moves on.
+  useLayoutEffect(() => {
+    if (seenConversationIdRef.current === currentConversationId) return;
     seenConversationIdRef.current = currentConversationId;
     sendGenerationRef.current += 1;
     setLoading(false);
-  }
+  }, [currentConversationId, setLoading]);
   useEffect(() => {
     if (!conversationFilterId) return;
     let cancelled = false;
