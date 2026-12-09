@@ -111,3 +111,35 @@ def merge_filter_overrides(
         score_threshold = resolved["score_threshold"]
 
     return filters, limit, score_threshold
+
+
+# Keys a request keeps when it also names a saved filter. The Knowledge toolbar
+# owns the date range (it sends the effective range, so a range the user
+# cleared must not fall back to the saved one), and some views scope a request
+# to particular documents or one website source.
+_REQUEST_SCOPED_KEYS = ("document_ids", "web_source_ids", *_DATE_BOUNDS)
+
+
+async def apply_saved_filter(
+    filter_id: str | None,
+    inline_filters: dict[str, Any] | None,
+    knowledge_filter_service,
+    user,
+) -> dict[str, Any]:
+    """Scope the UI's own search, suggest, file list and nudges by a saved filter.
+
+    Every filter dimension comes from the saved filter, including ones the
+    browser doesn't know about, such as the ``labels`` condition that holds
+    collection membership. The request keeps only its date bounds and its
+    request-scoped keys. Without a ``filter_id``, the inline filters are used
+    unchanged. Raises HTTPException(404) if the filter can't be loaded.
+    """
+    inline = dict(inline_filters or {})
+    if not filter_id:
+        return inline
+    resolved = await resolve_filter_id(
+        filter_id, knowledge_filter_service, user_id=user.user_id, jwt_token=user.jwt_token
+    )
+    saved = {key: value for key, value in resolved["filters"].items() if key not in _DATE_BOUNDS}
+    kept = {key: value for key, value in inline.items() if key in _REQUEST_SCOPED_KEYS}
+    return {**saved, **kept}

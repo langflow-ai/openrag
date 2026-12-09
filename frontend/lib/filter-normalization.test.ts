@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   buildSearchPayloadFilters,
+  concreteLabels,
   extensionMimetypes,
   filterRestrictsChat,
+  isCollectionFilter,
   queryDataRestrictsChat,
 } from "./filter-normalization";
 import { BASE_SUPPORTED_FILE_TYPES } from "./supported-file-types";
@@ -108,5 +110,42 @@ describe("extensionMimetypes", () => {
       extensionMimetypes("labs report", BASE_SUPPORTED_FILE_TYPES),
     ).toEqual([]);
     expect(extensionMimetypes(".xyz", BASE_SUPPORTED_FILE_TYPES)).toEqual([]);
+  });
+});
+
+describe("collection membership (labels)", () => {
+  const collection = {
+    data_sources: ["*"],
+    document_types: ["*"],
+    owners: ["*"],
+    connector_types: ["*"],
+    labels: ["collection:legal"],
+  };
+
+  it("keeps a collection filter's labels in the payload", () => {
+    expect(buildSearchPayloadFilters(collection)).toEqual({
+      labels: ["collection:legal"],
+    });
+  });
+
+  it("counts membership as restricting chat even when every source is allowed", () => {
+    expect(filterRestrictsChat(collection)).toBe(true);
+    expect(
+      queryDataRestrictsChat(JSON.stringify({ filters: collection })),
+    ).toBe(true);
+  });
+
+  it("recognizes a collection filter by its concrete labels", () => {
+    expect(isCollectionFilter(collection)).toBe(true);
+    expect(isCollectionFilter({ labels: ["*"] })).toBe(false);
+    expect(isCollectionFilter({ labels: [] })).toBe(false);
+    expect(isCollectionFilter(null)).toBe(false);
+  });
+
+  it("drops wildcards, blanks and non-strings from labels", () => {
+    expect(concreteLabels(["collection:a", "*", "", 3, null])).toEqual([
+      "collection:a",
+    ]);
+    expect(concreteLabels("collection:a")).toEqual([]);
   });
 });

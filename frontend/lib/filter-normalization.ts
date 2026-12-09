@@ -8,6 +8,8 @@ export interface FilterInput {
   created_before?: string;
   document_ids?: string[];
   web_source_ids?: string[];
+  /** Collection membership (`collection:<filter id>`); set by the API, read-only here. */
+  labels?: string[];
 }
 
 export interface NormalizedSelectedFilters {
@@ -17,6 +19,7 @@ export interface NormalizedSelectedFilters {
   connector_types: string[];
   document_ids: string[];
   web_source_ids: string[];
+  labels: string[];
 }
 
 function normalizeFilterDimension(values?: string[]): string[] {
@@ -36,7 +39,25 @@ function normalizeSelectedFilters(
     connector_types: normalizeFilterDimension(filters?.connector_types),
     document_ids: normalizeFilterDimension(filters?.document_ids),
     web_source_ids: normalizeFilterDimension(filters?.web_source_ids),
+    labels: concreteLabels(filters?.labels),
   };
+}
+
+/**
+ * The concrete labels in a saved filter's `labels` condition. Anything that
+ * isn't a non-empty string, and the `*` wildcard, is dropped.
+ */
+export function concreteLabels(values: unknown): string[] {
+  if (!Array.isArray(values)) return [];
+  return values.filter(
+    (value): value is string =>
+      typeof value === "string" && value !== "" && value !== "*",
+  );
+}
+
+/** Whether a filter is scoped to its collection's members. */
+export function isCollectionFilter(filters?: FilterInput | null): boolean {
+  return concreteLabels(filters?.labels).length > 0;
 }
 
 function dateBound(value?: string): string | undefined {
@@ -82,14 +103,17 @@ export function buildSearchPayloadFilters(
   if (normalized.web_source_ids.length > 0) {
     payloadFilters.web_source_ids = normalized.web_source_ids;
   }
+  if (normalized.labels.length > 0) {
+    payloadFilters.labels = normalized.labels;
+  }
 
   return Object.keys(payloadFilters).length > 0 ? payloadFilters : undefined;
 }
 
 /**
  * Whether a filter narrows chat retrieval. Chat only applies sources, types,
- * owners, connectors and dates; the saved search query affects the Knowledge
- * table alone.
+ * owners, connectors, collection membership and dates; the saved search query
+ * affects the Knowledge table alone.
  */
 export function filterRestrictsChat(filters?: FilterInput): boolean {
   return buildSearchPayloadFilters(filters) !== undefined;

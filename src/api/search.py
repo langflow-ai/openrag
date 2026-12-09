@@ -5,9 +5,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from api.files import validate_date_filter_bounds
+from api.v1._filter_resolution import apply_saved_filter
 from config.settings import is_url_connector_enabled
 from connectors.url.projection import get_source_manifest, list_page_manifests
 from dependencies import (
+    get_knowledge_filter_service,
     get_search_service,
     require_permission,
 )
@@ -35,6 +37,8 @@ class SearchBody(BaseModel):
     created_after: str | None = None
     created_before: str | None = None
     resultMode: Literal["chunks", "knowledge_sources", "website_pages"] = "chunks"
+    # A saved filter whose dimensions replace the inline ones; see apply_saved_filter.
+    filter_id: str | None = None
 
     model_config = {"populate_by_name": True}
 
@@ -47,6 +51,7 @@ class SuggestBody(BaseModel):
     # False: cheap keyword phase for every debounced keystroke.
     # True: also run the semantic (embedding) search.
     semantic: bool = False
+    filter_id: str | None = Field(default=None, max_length=200)
     scoreThreshold: float = Field(default=0, ge=0, le=100)
 
     model_config = {"populate_by_name": True}
@@ -257,10 +262,13 @@ async def _search_knowledge_sources(
 async def search(
     body: SearchBody,
     search_service=Depends(get_search_service),
+    knowledge_filter_service=Depends(get_knowledge_filter_service),
     user: User = Depends(require_permission("search:use")),
 ):
     """Search for documents"""
-    merged_filters: dict[str, Any] = dict(body.filters)
+    merged_filters = await apply_saved_filter(
+        body.filter_id, body.filters, knowledge_filter_service, user
+    )
     if body.created_after:
         merged_filters["created_after"] = body.created_after
     if body.created_before:
@@ -316,15 +324,17 @@ async def search(
 async def suggest(
     body: SuggestBody,
     search_service=Depends(get_search_service),
+    knowledge_filter_service=Depends(get_knowledge_filter_service),
     user: User = Depends(require_permission("search:use")),
 ):
     """Query completions, matching files and per-file previews."""
+    filters = await apply_saved_filter(body.filter_id, body.filters, knowledge_filter_service, user)
     try:
         result = await search_service.suggest(
             body.query,
             user_id=user.user_id,
             jwt_token=user.jwt_token,
-            filters=body.filters,
+            filters=filters,
             semantic=body.semantic,
             score_threshold=body.scoreThreshold,
         )

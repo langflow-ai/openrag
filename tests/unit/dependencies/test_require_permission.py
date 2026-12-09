@@ -227,6 +227,9 @@ async def app(monkeypatch):
 
     app.add_api_route("/test/real-upload-histogram", real_upload_histogram, methods=["GET"])
     app.dependency_overrides[get_file_service_v2] = lambda: _Histogram()
+    from dependencies import get_knowledge_filter_service
+
+    app.dependency_overrides[get_knowledge_filter_service] = lambda: None
 
     @app.post("/test/whoami")
     async def whoami(user=Depends(require_permission("chat:use"))):

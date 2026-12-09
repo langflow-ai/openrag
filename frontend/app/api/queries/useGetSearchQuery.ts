@@ -19,6 +19,8 @@ export interface SearchPayload {
   created_after?: string;
   created_before?: string;
   resultMode?: "chunks" | "knowledge_sources" | "website_pages";
+  /** Saved filter whose full scope (including collection membership) the server applies. */
+  filter_id?: string;
 }
 
 /** Display metadata for an ACL principal; `principal` is the stored canonical id. */
@@ -222,6 +224,9 @@ export const useGetSearchQuery = (
           buildSearchPayloadFilters(queryData.filters, {
             includeDates: false,
           }) ?? undefined;
+      }
+      if (queryData?.filterId) {
+        searchPayload.filter_id = queryData.filterId;
       }
       if (dateRange?.createdAfter) {
         searchPayload.created_after = dateRange.createdAfter;

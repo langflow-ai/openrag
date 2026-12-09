@@ -131,6 +131,18 @@ async def upload_ingest_router(
         filter_ids if isinstance(filter_ids, list | str) else None
     )
     if requested_filter_ids:
+        from config.settings import is_filter_collections_flag_enabled
+
+        if not is_filter_collections_flag_enabled():
+            return JSONResponse(
+                {
+                    "error": (
+                        "Adding documents to knowledge filters on ingest is disabled. "
+                        "Set OPENRAG_FILTER_COLLECTIONS_ENABLED=true to enable filter_ids."
+                    )
+                },
+                status_code=400,
+            )
         rejection = await validate_ingest_filter_ids(
             requested_filter_ids,
             request=request,

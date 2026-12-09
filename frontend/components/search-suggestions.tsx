@@ -61,6 +61,8 @@ function buildSuggestionItems(
 interface UseSearchSuggestionsBoxOptions {
   query: string;
   filters: FilterInput | undefined;
+  /** Saved filter whose full scope (including collection membership) the server applies. */
+  filterId?: string;
   enabled: boolean;
   scoreThreshold?: number;
   onPickSuggestion: (text: string) => void;
@@ -76,6 +78,7 @@ interface UseSearchSuggestionsBoxOptions {
 export function useSearchSuggestionsBox({
   query,
   filters,
+  filterId,
   enabled,
   scoreThreshold,
   onPickSuggestion,
@@ -91,6 +94,7 @@ export function useSearchSuggestionsBox({
     filters,
     enabled && focused,
     scoreThreshold,
+    filterId,
   );
   const items = useMemo(() => buildSuggestionItems(data), [data]);
 

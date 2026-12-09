@@ -737,6 +737,7 @@ function ChatPage() {
     {
       chatId: previousResponseIds[endpoint],
       filters: processedFiltersForNudges,
+      filterId: conversationFilterId,
       limit: parsedFilterData?.limit ?? 3,
       scoreThreshold: parsedFilterData?.scoreThreshold ?? 0,
     },

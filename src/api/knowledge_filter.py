@@ -255,6 +255,43 @@ async def get_knowledge_filter(
     return _error_response(result)
 
 
+def _keep_saved_labels(query_data: str | dict, saved_query_data: str | dict | None) -> str | dict:
+    """Carry the saved ``labels`` condition into an update that leaves it out.
+
+    ``labels`` holds collection membership, written by
+    ``services.collection_membership`` rather than by the filter editor, so an
+    edit that doesn't mention it (the UI's filter panel, for example) must not
+    erase it. An update that does include ``labels``, even an empty list,
+    replaces it. Malformed input is returned unchanged for
+    ``normalize_query_data`` to handle.
+    """
+
+    def _as_dict(value):
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except json.JSONDecodeError:
+                return None
+            return parsed if isinstance(parsed, dict) else None
+        return None
+
+    incoming = _as_dict(query_data)
+    saved = _as_dict(saved_query_data)
+    if incoming is None or saved is None:
+        return query_data
+    incoming_filters = incoming.get("filters")
+    if isinstance(incoming_filters, dict) and "labels" in incoming_filters:
+        return query_data
+    saved_filters = saved.get("filters")
+    saved_labels = saved_filters.get("labels") if isinstance(saved_filters, dict) else None
+    if not saved_labels:
+        return query_data
+    filters = incoming_filters if isinstance(incoming_filters, dict) else {}
+    return {**incoming, "filters": {**filters, "labels": saved_labels}}
+
+
 async def update_knowledge_filter(
     filter_id: str,
     body: UpdateFilterBody,
@@ -277,6 +314,7 @@ async def update_knowledge_filter(
 
     query_data = body.queryData if body.queryData is not None else existing_filter["query_data"]
     try:
+        query_data = _keep_saved_labels(query_data, existing_filter.get("query_data"))
         normalized_query_data = normalize_query_data(query_data)
     except Exception:
         logger.error("Failed to normalize query_data", exc_info=True)

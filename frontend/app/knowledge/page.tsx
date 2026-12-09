@@ -624,6 +624,7 @@ function SearchPage() {
       ),
       createdAfter,
       createdBefore,
+      filterId: parsedFilterData?.filterId,
     },
     {
       refetchInterval: 5000,

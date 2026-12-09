@@ -106,6 +106,7 @@ class FileServiceV2:
         data_sources: list[str] | None = None,
         created_after: str | None = None,
         created_before: str | None = None,
+        labels: list[str] | None = None,
     ) -> dict[str, Any]:
         """
         List files with server-side pagination via composite aggregation.
@@ -130,6 +131,7 @@ class FileServiceV2:
             data_sources,
             created_after,
             created_before,
+            labels=labels,
         )
         total, is_approximate = await self._get_file_count(opensearch_client, query)
 
@@ -353,8 +355,13 @@ class FileServiceV2:
         data_sources: list[str] | None = None,
         created_after: str | None = None,
         created_before: str | None = None,
+        labels: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Build the bool query (filters, filename search, date range) for file views."""
+        """Build the bool query (filters, filename search, date range) for file views.
+
+        ``labels`` restricts to chunks carrying any of those labels, such as the
+        ``collection:<filter id>`` membership a collection filter scopes by.
+        """
 
         def _effective_values(values: str | list[str] | None) -> list[str]:
             if values is None:
@@ -399,6 +406,15 @@ class FileServiceV2:
                 {"term": {"filename": effective_sources[0]}}
                 if len(effective_sources) == 1
                 else {"terms": {"filename": effective_sources}}
+            )
+            filter_clauses.append(clause)
+
+        effective_labels = _effective_values(labels)
+        if effective_labels:
+            clause = (
+                {"term": {"labels": effective_labels[0]}}
+                if len(effective_labels) == 1
+                else {"terms": {"labels": effective_labels}}
             )
             filter_clauses.append(clause)
 

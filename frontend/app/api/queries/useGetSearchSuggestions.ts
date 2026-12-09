@@ -49,6 +49,7 @@ async function fetchSuggestions(
   semantic: boolean,
   filters: FilterInput | undefined,
   scoreThreshold: number,
+  filterId: string | undefined,
   signal: AbortSignal,
 ): Promise<SearchSuggestResult> {
   const response = await apiClient.post(
@@ -58,6 +59,7 @@ async function fetchSuggestions(
       semantic,
       filters: buildSearchPayloadFilters(filters) ?? {},
       scoreThreshold,
+      ...(filterId && { filter_id: filterId }),
     },
     { signal },
   );
@@ -90,6 +92,8 @@ export function useSearchSuggestions(
   filters: FilterInput | undefined,
   enabled = true,
   baseScoreThreshold: number = SEARCH_CONSTANTS.DEFAULT_SCORE_THRESHOLD,
+  /** Saved filter whose full scope (including collection membership) the server applies. */
+  filterId?: string,
 ): UseSearchSuggestionsResult {
   // Mirror the server's normalization (whitespace collapse, length cap) so the
   // returned query matches what was typed and equivalent inputs share a cache
@@ -116,10 +120,18 @@ export function useSearchSuggestions(
       "keyword",
       keywordQuery,
       filtersKey,
+      filterId,
       keywordThreshold,
     ],
     queryFn: ({ signal }) =>
-      fetchSuggestions(keywordQuery, false, filters, keywordThreshold, signal),
+      fetchSuggestions(
+        keywordQuery,
+        false,
+        filters,
+        keywordThreshold,
+        filterId,
+        signal,
+      ),
     enabled: enabled && keywordQuery.length >= SUGGEST_MIN_CHARS,
     staleTime: SUGGEST_STALE_TIME_MS,
     retry: false,
@@ -137,10 +149,18 @@ export function useSearchSuggestions(
       "semantic",
       semanticQuery,
       filtersKey,
+      filterId,
       scoreThreshold,
     ],
     queryFn: ({ signal }) =>
-      fetchSuggestions(semanticQuery, true, filters, scoreThreshold, signal),
+      fetchSuggestions(
+        semanticQuery,
+        true,
+        filters,
+        scoreThreshold,
+        filterId,
+        signal,
+      ),
     enabled: semanticEnabled,
     staleTime: SUGGEST_STALE_TIME_MS,
     retry: false,

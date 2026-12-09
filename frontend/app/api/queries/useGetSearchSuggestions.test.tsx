@@ -19,6 +19,7 @@ interface SuggestRequest {
   semantic: boolean;
   filters: Record<string, string[]>;
   scoreThreshold?: number;
+  filter_id?: string;
 }
 
 function result(
@@ -62,6 +63,19 @@ describe("useSearchSuggestions", () => {
     );
     expect(hook.current.data?.suggestions[0].text).toBe("docling-semantic");
     expect(hook.current.isRefining).toBe(false);
+  });
+
+  it("sends the saved filter's id when one is selected", async () => {
+    const requests = serveSuggest();
+    renderHook(
+      () =>
+        useSearchSuggestions("docling", undefined, true, undefined, "legal"),
+      { wrapper: createQueryWrapper() },
+    );
+
+    await waitFor(() => expect(requests.length).toBeGreaterThan(0));
+
+    expect(requests.every((r) => r.filter_id === "legal")).toBe(true);
   });
 
   it("sends nothing below the minimum length", async () => {
