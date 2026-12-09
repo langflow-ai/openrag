@@ -193,19 +193,26 @@ function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
     : members;
   return (
     <Collapsible>
-      <CollapsibleTrigger className="group flex w-full items-center gap-1 rounded py-1 text-left hover:bg-muted/50">
-        <ChevronDown
-          aria-hidden
-          className="h-4 w-4 shrink-0 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]:rotate-0"
-        />
-        <EntryLine entry={group} />
-        <span
-          className="ml-auto shrink-0 rounded-full border px-2 text-xs text-muted-foreground"
-          aria-label={`${members.length} members`}
-        >
-          {members.length}
-        </span>
-      </CollapsibleTrigger>
+      {/* The button is the only focus target; its tooltip carries the
+          group's identifiers. */}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <CollapsibleTrigger className="group flex w-full items-center gap-1 rounded py-1 text-left hover:bg-muted/50 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring">
+            <ChevronDown
+              aria-hidden
+              className="h-4 w-4 shrink-0 -rotate-90 text-muted-foreground transition-transform group-aria-expanded:rotate-0"
+            />
+            <EntryLine entry={group} focusable={false} />
+            <span
+              className="ml-auto shrink-0 rounded-full border px-2 text-xs text-muted-foreground"
+              aria-label={`${members.length} members`}
+            >
+              {members.length}
+            </span>
+          </CollapsibleTrigger>
+        </TooltipTrigger>
+        <TooltipContent>{group.detail}</TooltipContent>
+      </Tooltip>
       <CollapsibleContent className="pl-5 pt-1">
         {members.length > SEARCH_THRESHOLD && (
           <Input

@@ -339,6 +339,39 @@ describe("ChunksPage — access-control sections", () => {
     expect(screen.getByText("also direct")).toBeTruthy();
   });
 
+  it("expands a group and explains a memberless group from the keyboard", async () => {
+    const user = userEvent.setup();
+    serveGroupedFile();
+
+    const button = await screen.findByRole(
+      "button",
+      { name: /Alpha Members/ },
+      { timeout: 5000 },
+    );
+    // The disclosure button is the only focus target in its row.
+    expect(button.querySelector("[tabindex]")).toBeNull();
+    for (let i = 0; i < 50 && document.activeElement !== button; i++) {
+      await user.tab();
+    }
+    expect(document.activeElement).toBe(button);
+    expect((await screen.findByRole("tooltip")).textContent).toBe(
+      `7 · ${members}`,
+    );
+    await user.keyboard("{Enter}");
+    expect(await screen.findByText("Bob")).toBeTruthy();
+    // The arrow rotates on aria-expanded: the tooltip overwrites data-state.
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+
+    const badge = screen.getByText("no members listed");
+    for (let i = 0; i < 50 && document.activeElement !== badge; i++) {
+      await user.tab();
+    }
+    expect(document.activeElement).toBe(badge);
+    expect((await screen.findByRole("tooltip")).textContent).toMatch(
+      /may be empty/,
+    );
+  });
+
   it("opens an entry's identifier tooltip from the keyboard", async () => {
     const user = userEvent.setup();
     setMockLocation({
