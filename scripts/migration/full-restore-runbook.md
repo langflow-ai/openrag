@@ -43,6 +43,22 @@ def emit(values):
         print(f"export {k}={shlex.quote(str(v))}")
 
 
+def read_env():
+    """Parse the .env on stdin the way the backend's python-dotenv does for simple lines."""
+    dot = {}
+    keylines = 0
+    for line in sys.stdin:
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            k = k.strip()
+            dot[k] = v.strip().strip('"').strip("'")
+            keylines += k == "OPENRAG_ENCRYPTION_KEY"
+    if keylines != 1:
+        sys.exit("STOP: expected exactly one OPENRAG_ENCRYPTION_KEY line in .env, found %d" % keylines)
+    return dot
+
+
 def analyse(path):
     items = json.load(open(path))["items"]
     if len(items) != 1:
@@ -81,17 +97,7 @@ if mode == "deploy":
         "OWNER": ",".join(o["kind"] for o in d["metadata"].get("ownerReferences", [])) or "none",
     })
 elif mode == "paths":                      # .env arrives on stdin; argv[2] = container working dir
-    dot = {}
-    keylines = 0
-    for line in sys.stdin:
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            k = k.strip()
-            dot[k] = v.strip().strip('"').strip("'")
-            keylines += k == "OPENRAG_ENCRYPTION_KEY"
-    if keylines != 1:
-        sys.exit("STOP: expected exactly one OPENRAG_ENCRYPTION_KEY line in .env, found %d" % keylines)
+    dot = read_env()
     if dot.get("DATABASE_URL"):
         sys.exit("STOP: DATABASE_URL is set (PostgreSQL); this runbook covers SQLite only")
 
@@ -102,6 +108,8 @@ elif mode == "paths":                      # .env arrives on stdin; argv[2] = co
     emit({"DATA": path("OPENRAG_DATA_PATH", "data"),
           "CFG": path("OPENRAG_CONFIG_PATH", "config"),
           "TENANT": dot.get("OPENRAG_TENANT_ID") or "openrag"})
+elif mode == "key":                        # .env on stdin; writes the parsed key to stdout, for piping only
+    sys.stdout.write(read_env()["OPENRAG_ENCRYPTION_KEY"] + "\n")
 elif mode == "helper":                     # argv: dep.json, helper pod name
     d, spec, c, vols, pvc, env = analyse(sys.argv[2])
     pod = {
@@ -130,7 +138,7 @@ elif mode == "helper":                     # argv: dep.json, helper pod name
             pod["spec"][k] = spec[k]
     print(json.dumps(pod))
 else:
-    sys.exit("usage: discover.py deploy|paths|helper ...")
+    sys.exit("usage: discover.py deploy|paths|key|helper ...")
 DISCOVER_PY
 ```
 
@@ -141,6 +149,7 @@ kubectl -n $NS get deploy -l app.kubernetes.io/component=be -o json > $TOOLS/dep
 python3 $TOOLS/discover.py deploy $TOOLS/dep.json > $TOOLS/dep.env && . $TOOLS/dep.env
 export H=${DEP}-rotation                 # helper pod name
 P=$(kubectl -n $NS get pod -l "$SEL" -o name | head -1); echo "backend pod: $P"
+[ -n "$P" ] || echo "STOP: no running backend pod; preflight needs the backend running (step 3 stops it)"
 WORKDIR=$(kubectl -n $NS exec $P -c backend -- pwd)
 kubectl -n $NS get secret $ENV_SECRET -o go-template='{{index .data "'"$ENV_KEY"'"}}' | base64 -d \
   | python3 $TOOLS/discover.py paths "$WORKDIR" > $TOOLS/paths.env && . $TOOLS/paths.env
@@ -249,13 +258,27 @@ def inventory():
     print("data dir:", DATA, "| config dir:", CFG, "| config present:", config_rel())
     for n in ["openrag.db"] + files():
         print(f"  {n}  {os.path.getsize(os.path.join(DATA, n))} bytes")
-    doc = json.load(open(os.path.join(DATA, "connections.json")))
-    recs = doc["connections"] if isinstance(doc, dict) else doc
+    conn = os.path.join(DATA, "connections.json")
+    if not os.path.isfile(conn):
+        # The backend creates the file on its first saved connection; absent means none.
+        print("connections: 0 (no connections.json - no connector has been saved yet)")
+        return
+    try:
+        doc = json.load(open(conn))
+    except ValueError:
+        die("connections.json is empty or not valid JSON - restore it from a backup")
+    if isinstance(doc, dict) and "ciphertext" in doc:
+        print("connections: file is encrypted as a whole; step 7 'check' reports its contents")
+        return
+    recs = doc.get("connections", []) if isinstance(doc, dict) else doc
+    if not isinstance(recs, list):
+        die("connections.json: expected a list of connection records")
     print("connections:", len(recs))
     if not recs:
         print("WARNING: connections.json lists no connections - restore it before rotating if that is unexpected")
     for r in recs:
-        tf = (r.get("config") or {}).get("token_file")
+        cfg = r.get("config") if isinstance(r, dict) else None
+        tf = cfg.get("token_file") if isinstance(cfg, dict) else None
         if not tf:
             continue
         where = "ok" if os.path.isfile(tf) else "MISSING (counts as 'absent OAuth cache paths')"
@@ -276,7 +299,9 @@ def tar_out():
 def copy(dest):
     require_offline_db()
     dest = os.path.join(DATA, dest)
-    os.makedirs(dest, mode=0o700)          # fails if it exists: never overwrites
+    if os.path.exists(dest):
+        die(dest + " already exists (an earlier attempt?). Keep it if it predates any promote and skip this step; otherwise pass a new name and use that name in step 11")
+    os.makedirs(dest, mode=0o700)
     for n in files():
         shutil.copy2(os.path.join(DATA, n), dest)
     if config_rel():
@@ -322,10 +347,21 @@ def promote():
         print("promoted config.yaml")
 
 
+def set_aside(path):
+    os.replace(path, path + ".rolled-back")
+    print("set aside", os.path.basename(path), "->", os.path.basename(path) + ".rolled-back")
+
+
 def restore(src):
     src = os.path.join(DATA, src)
     if not os.path.isfile(os.path.join(src, "openrag.db")):
         die("no openrag.db in " + src)
+    # Files the backup does not have were written after it (new key or a crashed
+    # backend's SQLite sidecars); leaving them would mix them with the old data.
+    kept = set(os.listdir(src))
+    for n in [n for n in files() if n not in kept] + ["openrag.db" + s for s in ("-wal", "-shm", "-journal")]:
+        if os.path.exists(os.path.join(DATA, n)):
+            set_aside(os.path.join(DATA, n))
     put_back(src, "restored")
     cfg = os.path.join(src, "config", "config.yaml")
     if os.path.isfile(cfg):
@@ -333,6 +369,8 @@ def restore(src):
         shutil.copy2(cfg, tmp)
         os.replace(tmp, os.path.join(CFG, "config.yaml"))
         print("restored config.yaml")
+    elif os.path.isfile(os.path.join(CFG, "config.yaml")):
+        set_aside(os.path.join(CFG, "config.yaml"))
 
 
 cmd = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -357,7 +395,8 @@ rot inventory
 
 Read the `inventory` output:
 
-- `connections.json` must list the connections you expect. If it lists none unexpectedly, stop and restore it from a backup first.
+- `connections: 0 (no connections.json ...)` is normal when no connector (Google Drive, OneDrive, SharePoint, IBM credentials) was ever saved: the backend creates the file on the first save. If you expected connections, stop and restore the file from a backup first.
+- Otherwise `connections.json` must list the connections you expect. If it lists none unexpectedly, stop and restore it from a backup first.
 - Every `token_file` should say `ok`. A `MISSING` entry only adds one to the `absent OAuth cache paths` count; that connection needs re-authorizing in the UI later, and it does not block the rotation.
 - A token path marked `outside the data dir` needs `--map-token-cache STORED_PATH COPY_PATH` in step 7. Stage the file under `/tmp/work/data` first. Ask the owner if you meet this.
 - A `STOP:` line (SQLite sidecars, `config.yaml` outside the volume) must be resolved before you go on.
@@ -376,7 +415,7 @@ rot tar > pre-rotation.tar
 tar -tvf pre-rotation.tar
 ```
 
-The file list must contain `openrag.db`, `connections.json`, and every OAuth cache from the inventory. Stop if one is missing. Store the tar with the old key.
+The file list must contain `openrag.db`, every OAuth cache from the inventory, and `connections.json` if the inventory found one. Stop if one is missing. Store the tar with the old key.
 
 **5.3 Make an on-volume copy** (SQLite backup API for the database; refuses to overwrite):
 
@@ -392,15 +431,15 @@ The sizes must match step 4's inventory. This copy is your fast rollback source 
 rot workcopy
 ```
 
-- `connections.json` must be non-empty, and every OAuth cache must be present.
+- `connections.json` must be present and non-empty if the inventory listed connections, and every OAuth cache must be present.
 - If `config.yaml` exists it is copied and rotated too (`config.yaml providers` appears in the counts).
 - If an OAuth cache has another name or location, add `--token-cache <path relative to /tmp/work/data>` to all three commands in step 7.
 
-**Old key.** It comes straight from the secret, so you never type or see it:
+**Old key.** It comes straight from the secret, so you never type or see it. `discover.py key` parses `.env` like the backend does (quotes and `\r` removed):
 
 ```bash
 kubectl -n $NS get secret $ENV_SECRET -o go-template='{{index .data "'"$ENV_KEY"'"}}' | base64 -d \
-  | grep '^OPENRAG_ENCRYPTION_KEY=' | cut -d= -f2- | hx sh -c 'umask 077; cat > /tmp/work/keys/old'
+  | python3 $TOOLS/discover.py key | hx sh -c 'umask 077; cat > /tmp/work/keys/old'
 ```
 
 **New key.** Paste it at the hidden prompt:
@@ -519,12 +558,12 @@ kubectl -n $NS logs $P -c backend --tail=5000 | grep -iE 'Failed to decrypt|unre
 kubectl -n $NS logs $P -c backend --tail=5000 | grep 'Loaded persisted connector connections'
 ```
 
-The `loaded_count` must equal the number of connections from the step 4 inventory. Then check in the UI:
+The `loaded_count` must equal the number of connections from the step 4 inventory (`0` when it found no `connections.json`). If the log shows `Skipping connection loading in no-auth mode` instead, the backend runs without auth and does not load connections. Then check in the UI:
 
 - Sign in and open your profile and preferences.
 - Run a chat with a model that uses a stored provider key.
 - Sync an existing connector, or refresh its token.
-- Confirm `connections.json` still lists your connections.
+- Confirm `connections.json` still lists your connections (skip if the deployment had none).
 
 ## 11. Rollback
 
@@ -532,7 +571,7 @@ If any check fails:
 
 1. Stop the backend: `kubectl -n $NS scale deploy/$DEP --replicas=0`, and wait for the pod to go (step 3).
 2. Start a helper pod (step 4: only the pod creation and the `rot.py` copy are needed) and define `hx` and `rot`.
-3. Restore the data as a unit: `rot restore pre-rotation-$STAMP`. If you lost the on-volume copy, restore from the step 5.2 tar or the PVC snapshot.
+3. Restore the data as a unit: `rot restore pre-rotation-$STAMP`. Files the backup does not contain (a `connections.json` or OAuth cache created after the cutover, a `config.yaml` that did not exist before, SQLite `-wal`/`-shm`/`-journal` files) are renamed to `<name>.rolled-back`, because they hold new-key or post-backup data. If you lost the on-volume copy, restore from the step 5.2 tar or the PVC snapshot.
 4. Put the old key back with the step 9 function. Take it from your secrets manager and paste it at a hidden prompt, never on the command line:
    ```bash
    printf 'OLD key: ' >&2; IFS= read -rs K; echo >&2
