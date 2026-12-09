@@ -13,6 +13,7 @@
  */
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "@/lib/api-client";
 import { authPresets, makeUser, withAuth } from "@/test-utils/fixtures/auth";
@@ -67,6 +68,8 @@ const { chatFilterState, sendStreamingMessageMock } = vi.hoisted(() => ({
       updated_at: string;
     },
     setConversationFilter: vi.fn(),
+    currentConversationId: null as string | null,
+    setLoading: vi.fn(),
   },
   sendStreamingMessageMock: vi.fn(),
 }));
@@ -76,7 +79,7 @@ vi.mock("@/contexts/chat-context", async (importOriginal) => ({
   useChat: () => ({
     endpoint: "chat",
     setEndpoint: vi.fn(),
-    currentConversationId: null,
+    currentConversationId: chatFilterState.currentConversationId,
     conversationData: null,
     setCurrentConversationId: vi.fn(),
     addConversationDoc: vi.fn(),
@@ -91,7 +94,7 @@ vi.mock("@/contexts/chat-context", async (importOriginal) => ({
     conversationFilter: chatFilterState.conversationFilter,
     setConversationFilter: chatFilterState.setConversationFilter,
     loading: false,
-    setLoading: vi.fn(),
+    setLoading: chatFilterState.setLoading,
     setChatError: vi.fn(),
   }),
 }));
@@ -239,6 +242,8 @@ describe("ChatPage — coverage for diff-flagged lines", () => {
     uploadFileForContextMock.mockReset();
     chatFilterState.conversationFilter = null;
     chatFilterState.setConversationFilter.mockReset();
+    chatFilterState.currentConversationId = null;
+    chatFilterState.setLoading = vi.fn();
     sendStreamingMessageMock.mockReset();
   });
   afterEach(() => {
@@ -519,6 +524,98 @@ describe("ChatPage — coverage for diff-flagged lines", () => {
           }),
         ),
       );
+    });
+  });
+
+  describe("switching conversations", () => {
+    it("clears the loading state after the render, not during it", () => {
+      // `loading` belongs to ChatProvider, so the setter must update a parent
+      // component's real state for React to flag a mid-render update.
+      const consoleError = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const setLoading = vi.fn();
+      function LoadingOwner({ children }: { children: React.ReactNode }) {
+        const [, setOwnerLoading] = useState(true);
+        setLoading.mockImplementation(setOwnerLoading);
+        return <>{children}</>;
+      }
+      chatFilterState.setLoading = setLoading;
+      const page = (
+        <LoadingOwner>
+          <ProtectedChatPage />
+        </LoadingOwner>
+      );
+      const { rerender } = renderWithProviders(page, {
+        providers: ["auth"],
+        auth: authPresets.noAuthMode,
+      });
+      // The conversation shown at mount is not a switch.
+      expect(setLoading).not.toHaveBeenCalled();
+
+      chatFilterState.currentConversationId = "conv-2";
+      rerender(page);
+
+      expect(setLoading).toHaveBeenCalledTimes(1);
+      expect(setLoading).toHaveBeenCalledWith(false);
+      const renderPhaseWarnings = consoleError.mock.calls.filter((args) =>
+        args.some(
+          (arg) =>
+            typeof arg === "string" &&
+            arg.includes("while rendering a different component"),
+        ),
+      );
+      expect(renderPhaseWarnings).toEqual([]);
+
+      // Re-rendering the same conversation changes nothing.
+      rerender(page);
+      expect(setLoading).toHaveBeenCalledTimes(1);
+    });
+
+    it("drops a send still resolving its filter when another conversation is shown", async () => {
+      vi.useRealTimers();
+      let releaseFilter: () => void = () => {};
+      const filterHeld = new Promise<void>((resolve) => {
+        releaseFilter = resolve;
+      });
+      const filter = {
+        id: "f1",
+        name: "held",
+        description: "",
+        query_data: JSON.stringify({ filters: { data_sources: ["a.txt"] } }),
+        owner: "me",
+        created_at: "",
+        updated_at: "1",
+      };
+      chatFilterState.conversationFilter = filter;
+      const { rerender } = renderWithProviders(<ProtectedChatPage />, {
+        providers: ["auth"],
+        auth: authPresets.noAuthMode,
+        handlers: [
+          http.get("/api/knowledge-filter/f1", async () => {
+            await filterHeld;
+            return HttpResponse.json({ success: true, filter });
+          }),
+        ],
+      });
+
+      fireEvent.change(await screen.findByRole("textbox"), {
+        target: { value: "what is in the file?" },
+      });
+      await act(async () => {
+        void chatCallbacks.onSubmit?.({ preventDefault() {} });
+      });
+      expect(chatFilterState.setLoading).toHaveBeenCalledWith(true);
+
+      chatFilterState.currentConversationId = "conv-2";
+      rerender(<ProtectedChatPage />);
+      await act(async () => {
+        releaseFilter();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+
+      expect(sendStreamingMessageMock).not.toHaveBeenCalled();
+      expect(chatFilterState.setLoading).toHaveBeenLastCalledWith(false);
     });
   });
 });
