@@ -264,7 +264,7 @@ export function DateRangePicker({
   // window that includes its exact bounds; edits switch to the viewer's zone.
   const windowStartISO = toLocalDayStartISOString(windowStart);
   const windowEndISO = toLocalDayEndISOString(today);
-  const { data: histogram } = useUploadHistogram(
+  const { data, isPlaceholderData } = useUploadHistogram(
     {
       start: countInSavedZone
         ? earlierInstant(windowStartISO, savedRange?.createdAfter)
@@ -281,6 +281,9 @@ export function DateRangePicker({
     },
     { enabled: open },
   );
+  // Placeholder data belongs to the previous request (another window or
+  // filter), so its counts would be wrong here; show none until this one lands.
+  const histogram = isPlaceholderData ? undefined : data;
   const days = histogram?.days ?? EMPTY_DAYS;
 
   const handleOpenChange = (next: boolean) => {
