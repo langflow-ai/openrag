@@ -114,7 +114,13 @@ export function DocumentAccess({ file }: { file: Access | undefined }) {
   });
   const direct = [
     ...labels
-      .filter((label) => label.kind !== "group" && label.direct)
+      // A user label without direct/via says nothing about how access was
+      // granted; it is still access, so it is listed here, not dropped.
+      .filter(
+        (label) =>
+          label.kind !== "group" &&
+          (label.direct || (label.direct === undefined && !label.via?.length)),
+      )
       .map((label) => asEntry(label)),
     // Values no label explains are still access: show them as they are.
     ...unlabelledUsers,
