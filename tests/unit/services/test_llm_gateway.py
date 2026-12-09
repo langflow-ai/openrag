@@ -1602,7 +1602,13 @@ def test_sanitise_messages_joins_text_parts_of_a_tool_result():
         [{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": "x"}}],
         [{"type": "text", "text": "a"}, 42],
         [{"type": "text", "text": None}],
+        [{"type": "text", "text": "a", "cache_control": {"type": "ephemeral"}}],
+        [
+            {"type": "text", "text": "a"},
+            {"type": "text", "text": "b", "cache_control": {"type": "ephemeral"}},
+        ],
     ],
+    ids=["image-part", "non-dict-part", "non-string-text", "cache-control", "mixed-cache-control"],
 )
 def test_sanitise_messages_leaves_a_tool_result_with_non_text_parts_unchanged(content):
     """Joining would lose whatever is not text, so the provider gets it as sent."""
@@ -1650,6 +1656,26 @@ async def test_chat_completions_sends_an_empty_tool_result_as_json_text_upstream
     )
 
     assert captured["messages"][-1] == {"role": "tool", "tool_call_id": "call_1", "content": "[]"}
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_keeps_tool_result_cache_control_upstream(monkeypatch):
+    """A part's `cache_control` is an Anthropic prompt-cache breakpoint: it must reach LiteLLM."""
+    captured = {}
+
+    async def fake_acompletion(**kwargs):
+        captured.update(kwargs)
+        return {"id": "1", "choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
+    parts = [{"type": "text", "text": "hit", "cache_control": {"type": "ephemeral"}}]
+
+    await chat_completions(
+        {"model": "gpt-4o-mini", "messages": _tool_turn(parts)},
+        config=_config(),
+    )
+
+    assert captured["messages"][-1]["content"] == parts
 
 
 @pytest.mark.asyncio

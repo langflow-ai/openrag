@@ -1141,6 +1141,18 @@ def _finalise_tool_call(call: dict[str, Any]) -> bool:
 #: list the tool returned. See `_tool_content_as_text`.
 EMPTY_TOOL_RESULT_TEXT = "[]"
 
+#: Keys on a tool result's content part that joining it into a string would
+#: lose, and that change what the provider does with the request: LiteLLM
+#: forwards a part's `cache_control` to Anthropic (and as a Bedrock
+#: `cachePoint`) as a prompt-cache breakpoint. A part carrying one keeps the
+#: whole result as sent. See `_tool_content_as_text`.
+_TOOL_PART_KEYS_NOT_TO_FLATTEN = frozenset({"cache_control"})
+
+
+def _part_keys_not_to_flatten(part: Any) -> bool:
+    """Whether a content part carries a key that flattening would drop."""
+    return isinstance(part, dict) and not _TOOL_PART_KEYS_NOT_TO_FLATTEN.isdisjoint(part)
+
 
 def _tool_content_as_text(content: Any) -> str | None:
     """A tool result's array-of-text-parts `content` as one string, else None.
@@ -1164,7 +1176,11 @@ def _tool_content_as_text(content: Any) -> str | None:
     tool again, and the streamed turn then ends with nothing to show.
 
     None means "leave it as it is": the content is already a string, is not a
-    list, or holds something other than text, which joining would lose.
+    list, or holds something other than text, which joining would lose. A
+    text part carrying `cache_control` counts as such: it marks a prompt-cache
+    breakpoint that LiteLLM forwards to Anthropic and Bedrock, and a string has
+    nowhere to keep it. This holds for every provider, so the gateway stays
+    free of provider branches; a provider without prompt caching ignores it.
     """
     if not isinstance(content, list):
         return None
@@ -1172,6 +1188,8 @@ def _tool_content_as_text(content: Any) -> str | None:
         return EMPTY_TOOL_RESULT_TEXT
     texts: list[str] = []
     for part in content:
+        if _part_keys_not_to_flatten(part):
+            return None
         if isinstance(part, str):
             texts.append(part)
         elif (
@@ -1239,8 +1257,12 @@ def _sanitise_messages(messages: Any) -> tuple[list[Any], int]:
             elif isinstance(content, list):
                 # Content itself is never logged: it may hold document text.
                 logger.debug(
-                    "Left a tool result with non-text content parts unchanged",
+                    "Left a list-shaped tool result unchanged: flattening would lose "
+                    "non-text parts or part metadata",
                     parts=len(content),
+                    cache_control_parts=sum(
+                        1 for part in content if _part_keys_not_to_flatten(part)
+                    ),
                 )
             cleaned.append(message)
             continue
