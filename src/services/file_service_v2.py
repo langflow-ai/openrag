@@ -214,11 +214,12 @@ class FileServiceV2:
         mimetype: list[str] | None = None,
         owner: list[str] | None = None,
         data_sources: list[str] | None = None,
+        labels: list[str] | None = None,
     ) -> dict[str, Any]:
         """Distinct files (filename + document_id, like the file list) per calendar day (in *time_zone*) within [start, end], plus the all-time total."""
         opensearch_client = self.session_manager.get_user_opensearch_client(user_id, jwt_token)
         query = self._build_filter_query(
-            user_id, connector_type, mimetype, owner, None, data_sources
+            user_id, connector_type, mimetype, owner, None, data_sources, labels=labels
         )
         # The window is a filter sub-agg rather than part of the query so the
         # same request also yields the all-time total.

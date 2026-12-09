@@ -188,6 +188,56 @@ async def test_list_files_endpoint_scopes_by_filter_id():
     assert kwargs["created_after"] is None
 
 
+@pytest.mark.asyncio
+async def test_upload_histogram_endpoint_scopes_by_filter_id():
+    from api.files import upload_histogram
+
+    file_service = MagicMock()
+    file_service.upload_histogram = AsyncMock(return_value={"total": 0, "days": {}})
+
+    response = await upload_histogram(
+        start="2024-05-01T00:00:00Z",
+        end="2024-06-01T00:00:00Z",
+        tz="UTC",
+        connector_type=None,
+        mimetype=None,
+        owner=["mallory"],
+        data_sources=None,
+        filter_id="legal",
+        file_service=file_service,
+        knowledge_filter_service=FILTERS,
+        user=USER,
+    )
+
+    assert response.status_code == 200
+    kwargs = file_service.upload_histogram.await_args.kwargs
+    assert kwargs["labels"] == ["collection:legal"]
+    assert kwargs["mimetype"] == ["application/pdf"]
+    assert kwargs["owner"] is None
+
+
+@pytest.mark.asyncio
+async def test_upload_histogram_query_restricts_to_labels():
+    from services.file_service_v2 import FileServiceV2
+
+    client = MagicMock()
+    client.search = AsyncMock(return_value={"aggregations": {}})
+    session_manager = MagicMock()
+    session_manager.get_user_opensearch_client.return_value = client
+
+    await FileServiceV2(session_manager).upload_histogram(
+        user_id="u1",
+        start="2024-05-01T00:00:00Z",
+        end="2024-06-01T00:00:00Z",
+        labels=["collection:legal"],
+    )
+
+    query = client.search.await_args.kwargs["body"]["query"]
+    assert {"term": {"labels": "collection:legal"}} in json.loads(json.dumps(query))["bool"][
+        "filter"
+    ]
+
+
 def test_file_list_query_restricts_to_labels():
     from services.file_service_v2 import FileServiceV2
 

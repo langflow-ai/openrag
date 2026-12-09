@@ -163,6 +163,10 @@ function buildFilterPageResetKey(
   }
 
   return JSON.stringify({
+    // Collection filters can share every condition below (all wildcards)
+    // while covering different documents, so the filter itself is part of
+    // the key.
+    filterId: parsedFilterData.filterId,
     query: parsedFilterData.query,
     connector_types: parsedFilterData.filters.connector_types,
     document_types: parsedFilterData.filters.document_types,

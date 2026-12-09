@@ -74,6 +74,7 @@ export function KnowledgeDateRangeFilter() {
       value={dateRange}
       onChange={setDateRange}
       facetFilters={parsedFilterData?.filters}
+      filterId={parsedFilterData?.filterId}
       savedRange={effectiveDateRange}
     />
   );
@@ -220,6 +221,8 @@ export interface DateRangePickerProps {
     owners?: string[];
     connector_types?: string[];
   };
+  /** Saved filter to scope the counts by, so collection filters count only their members. */
+  filterId?: string;
   /**
    * Bounds + timezone context behind `value`. While the user has not edited the
    * range, upload counts use this timezone so they agree with retrieval.
@@ -236,6 +239,7 @@ export function DateRangePicker({
   value: dateRange,
   onChange,
   facetFilters,
+  filterId,
   savedRange,
 }: DateRangePickerProps) {
   const [open, setOpen] = useState(false);
@@ -273,6 +277,7 @@ export function DateRangePicker({
       mimetype: filterValues(facetFilters?.document_types),
       owner: filterValues(facetFilters?.owners),
       dataSources: filterValues(facetFilters?.data_sources),
+      filterId,
     },
     { enabled: open },
   );

@@ -45,10 +45,11 @@ function normalizeSelectedFilters(
 
 /**
  * The concrete labels in a saved filter's `labels` condition. Anything that
- * isn't a non-empty string, and the `*` wildcard, is dropped.
+ * isn't a non-empty string is dropped. A `*` anywhere in the list means "any
+ * label", matching the backend, which ignores the whole condition then.
  */
 export function concreteLabels(values: unknown): string[] {
-  if (!Array.isArray(values)) return [];
+  if (!Array.isArray(values) || values.includes("*")) return [];
   return values.filter(
     (value): value is string =>
       typeof value === "string" && value !== "" && value !== "*",

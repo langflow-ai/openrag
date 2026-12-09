@@ -241,7 +241,9 @@ async def upload_histogram(
     mimetype: list[str] | None = Query(None, description="Filter by MIME type (repeatable)"),
     owner: list[str] | None = Query(None, description="Filter by owner (repeatable)"),
     data_sources: list[str] | None = Query(None, description="Filename whitelist (repeatable)"),
+    filter_id: str | None = Query(None, description=FILTER_ID_DESCRIPTION),
     file_service=Depends(get_file_service_v2),
+    knowledge_filter_service=Depends(get_knowledge_filter_service),
     user: User = Depends(require_permission("knowledge:read:own")),
 ):
     """Count distinct uploaded files per calendar day, plus the all-time total."""
@@ -251,6 +253,16 @@ async def upload_histogram(
         ZoneInfo(tz)
     except (ZoneInfoNotFoundError, ValueError) as err:
         raise HTTPException(status_code=422, detail="tz must be an IANA time zone") from err
+
+    labels = None
+    # Same scoping as list_files, so the counts match the rows it returns.
+    if isinstance(filter_id, str) and filter_id:
+        scope = await apply_saved_filter(filter_id, {}, knowledge_filter_service, user)
+        connector_type = scope.get("connector_types")
+        mimetype = scope.get("document_types")
+        owner = scope.get("owners")
+        data_sources = scope.get("data_sources")
+        labels = scope.get("labels")
 
     try:
         result = await file_service.upload_histogram(
@@ -263,6 +275,7 @@ async def upload_histogram(
             mimetype=mimetype,
             owner=owner,
             data_sources=data_sources,
+            labels=labels,
         )
         return JSONResponse(result)
     except Exception as e:

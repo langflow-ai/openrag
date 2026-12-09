@@ -47,11 +47,12 @@ function collectionFilter(id: string) {
 const LEGAL = collectionFilter("legal");
 const MARKETING = collectionFilter("marketing");
 
-const MEMBERS: Record<string, string[]> = {
+const SMALL_MEMBERS: Record<string, string[]> = {
   legal: ["nda.pdf"],
   marketing: ["launch-plan.pdf"],
 };
-const EVERY_FILE = [...MEMBERS.legal, ...MEMBERS.marketing];
+let MEMBERS = SMALL_MEMBERS;
+const everyFile = () => Object.values(MEMBERS).flat();
 
 interface ScopedRequest {
   endpoint: "search" | "files";
@@ -108,7 +109,7 @@ async function renderPage() {
           const body = (await request.json()) as { filter_id?: string };
           const filterId = body.filter_id ?? null;
           requests.push({ endpoint: "search", filterId });
-          const files = filterId ? (MEMBERS[filterId] ?? []) : EVERY_FILE;
+          const files = filterId ? (MEMBERS[filterId] ?? []) : everyFile();
           return HttpResponse.json({
             results: files.map(chunkFor),
             warnings: [],
@@ -117,7 +118,7 @@ async function renderPage() {
         http.get("/api/files", ({ request }) => {
           const filterId = new URL(request.url).searchParams.get("filter_id");
           requests.push({ endpoint: "files", filterId });
-          const files = filterId ? (MEMBERS[filterId] ?? []) : EVERY_FILE;
+          const files = filterId ? (MEMBERS[filterId] ?? []) : everyFile();
           return HttpResponse.json({
             files: files.map((filename) => ({
               filename,
@@ -147,6 +148,7 @@ vi.setConfig({ testTimeout: 20_000 });
 describe("Knowledge page with two collection filters", () => {
   beforeEach(() => {
     requests = [];
+    MEMBERS = SMALL_MEMBERS;
   });
 
   it("scopes the table to the selected collection only", async () => {
@@ -174,5 +176,23 @@ describe("Knowledge page with two collection filters", () => {
 
     const after = requests.slice(since - 1);
     expect(after.every((r) => r.filterId === "legal")).toBe(true);
+  });
+
+  it("goes back to page 1 when switching between collections", async () => {
+    // Two pages each. Both filters have the same all-wildcard conditions, so
+    // only the filter id tells them apart.
+    const thirty = (prefix: string) =>
+      Array.from({ length: 30 }, (_, i) => `${prefix}-${i}.pdf`);
+    MEMBERS = { legal: thirty("legal"), marketing: thirty("marketing") };
+    await renderPage();
+
+    await click(screen.getByRole("button", { name: "select-legal" }));
+    await screen.findByText(/Page 1 of 2/);
+    await click(screen.getByRole("button", { name: "Next page" }));
+    await screen.findByText(/Page 2 of 2/);
+
+    await click(screen.getByRole("button", { name: "select-marketing" }));
+    await waitFor(() => expect(last().filterId).toBe("marketing"));
+    expect(await screen.findByText(/Page 1 of 2/)).toBeInTheDocument();
   });
 });

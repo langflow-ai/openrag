@@ -142,10 +142,15 @@ describe("collection membership (labels)", () => {
     expect(isCollectionFilter(null)).toBe(false);
   });
 
-  it("drops wildcards, blanks and non-strings from labels", () => {
-    expect(concreteLabels(["collection:a", "*", "", 3, null])).toEqual([
+  it("drops blanks and non-strings from labels", () => {
+    expect(concreteLabels(["collection:a", "", 3, null])).toEqual([
       "collection:a",
     ]);
     expect(concreteLabels("collection:a")).toEqual([]);
+  });
+
+  it("treats a wildcard anywhere in labels as no collection, like the backend", () => {
+    expect(concreteLabels(["collection:a", "*"])).toEqual([]);
+    expect(isCollectionFilter({ labels: ["collection:a", "*"] })).toBe(false);
   });
 });
