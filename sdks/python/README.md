@@ -62,6 +62,7 @@ from openrag_sdk import OpenRAGClient
 async with httpx.AsyncClient(verify="/path/to/ca.pem", timeout=120) as http_client:
     async with OpenRAGClient(
         base_url="https://openrag.example.com",
+        api_key="orag_...",  # or set OPENRAG_API_KEY; omit only if the gateway supplies OpenRAG credentials
         extra_headers={"<Header-Name>": "<value>"},
         http_client=http_client,
     ) as client:
@@ -369,6 +370,7 @@ Other exceptions, outside `OpenRAGError`:
 
 - `TimeoutError` (built-in) when `ingest(wait=True)` or `wait_for_task()` reaches its `timeout`. A `"cancelled"` task is not treated as finished, so polling it ends in `TimeoutError`.
 - `ValueError` for invalid arguments, for example `ingest()` without a file, or `delete()` with both or neither of `filename` and `filter_id`.
+- `httpx` exceptions (subclasses of `httpx.HTTPError`, such as `httpx.ConnectError` or `httpx.ReadTimeout`) for network failures and HTTP timeouts. The SDK does not wrap them in `OpenRAGError`.
 
 ```python
 from openrag_sdk import (

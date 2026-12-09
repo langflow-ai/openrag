@@ -9,6 +9,9 @@ call these same routes with the same credentials.
 Other paths under `/api` are internal to the OpenRAG web UI. They are not versioned and may change
 or be removed without notice. Do not build integrations on them, even if a request happens to succeed.
 
+The OpenAI-compatible routes `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/embeddings` are used
+internally by OpenRAG's Langflow flows. They are not part of this reference and are not supported for direct integration.
+
 ## Authentication
 
 Send your OpenRAG API key (`orag_...`) in the `X-API-Key` header on every request.
