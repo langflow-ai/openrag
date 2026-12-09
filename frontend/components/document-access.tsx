@@ -207,7 +207,7 @@ function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
           <CollapsibleTrigger className="group flex w-full items-center gap-1 rounded py-1 text-left hover:bg-muted/50 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring">
             <ChevronDown
               aria-hidden
-              className="h-4 w-4 shrink-0 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]:rotate-0"
+              className="h-4 w-4 shrink-0 -rotate-90 text-muted-foreground transition-transform group-aria-expanded:rotate-0"
             />
             <EntryLine entry={group} focusable={false} />
             <span

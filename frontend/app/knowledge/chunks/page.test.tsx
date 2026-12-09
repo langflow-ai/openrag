@@ -430,6 +430,8 @@ describe("ChunksPage — access-control sections", () => {
     );
     await user.keyboard("{Enter}");
     expect(await screen.findByText("Bob")).toBeTruthy();
+    // The arrow rotates on aria-expanded: the tooltip overwrites data-state.
+    expect(button.getAttribute("aria-expanded")).toBe("true");
 
     const badge = screen.getByText("no members listed");
     for (let i = 0; i < 50 && document.activeElement !== badge; i++) {
