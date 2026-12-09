@@ -31,8 +31,15 @@ The SDK can be configured via environment variables or constructor arguments:
 
 | Environment Variable | Constructor Argument | Description |
 |---------------------|---------------------|-------------|
-| `OPENRAG_API_KEY` | `api_key` | API key for authentication (required) |
+| `OPENRAG_API_KEY` | `api_key` | API key, sent as `X-API-Key`. Pass `api_key` or `extra_headers`: with neither, the constructor raises `AuthenticationError`, even if a gateway would add credentials. Requests get `401` if no credentials that OpenRAG accepts reach it |
 | `OPENRAG_URL` | `base_url` | Base URL for the OpenRAG frontend (default: `http://localhost:3000`) |
+| — | `extra_headers` | Headers sent on every request, for example when a gateway needs its own auth headers |
+| — | `timeout` | Request timeout in seconds (default `30`; use at least `60` for chat). Ignored when you pass `http_client` |
+| — | `http_client` | Your own `httpx.AsyncClient`, for a private CA bundle or proxies. Its own timeout applies, so set it to at least `60` seconds, for example `httpx.AsyncClient(timeout=120)` |
+
+The SDK sends your API key as `X-API-Key`. Do not use a JWT or the web UI's session token as your OpenRAG credential; they are not supported. Headers that a gateway needs for its own authentication can go in `extra_headers`.
+
+The SDK wraps the `/v1` REST API. See [OpenRAG API](https://github.com/langflow-ai/openrag/blob/main/sdks/API.md) for the supported routes, authentication and status codes.
 
 ```python
 # Using environment variables
@@ -41,9 +48,27 @@ client = OpenRAGClient()
 # Using explicit arguments
 client = OpenRAGClient(
     api_key="orag_...",
-    base_url="https://api.example.com"
+    base_url="https://api.example.com",
+    timeout=120,
 )
 ```
+
+Behind a gateway that needs its own headers, or a private CA:
+
+```python
+import httpx
+from openrag_sdk import OpenRAGClient
+
+async with httpx.AsyncClient(verify="/path/to/ca.pem", timeout=120) as http_client:
+    async with OpenRAGClient(
+        base_url="https://openrag.example.com",
+        extra_headers={"<Header-Name>": "<value>"},
+        http_client=http_client,
+    ) as client:
+        ...
+```
+
+The SDK does not close an `http_client` you pass in, so manage it with its own `async with` block.
 
 ## Chat
 
@@ -295,7 +320,55 @@ response = await client.chat.create(
 results = await client.search.query("API endpoints", filter_id=filter_id)
 ```
 
+## Method Reference
+
+Every method is `async` except `chat.stream()`, which returns a `ChatStream` that you use with `async with` (do not `await` it). Parameters after `*` are keyword-only.
+
+| Area | Method | Route |
+|---|---|---|
+| Chat | `client.chat.create(message, *, chat_id=None, filters=None, limit=10, score_threshold=0, filter_id=None, stream=False)` → `ChatResponse` (`response`, `chat_id`, `sources`). With `stream=True` it returns an async iterator of events (`ContentEvent`, `SourcesEvent`, `DoneEvent`) instead | `POST /v1/chat` |
+| Chat | `client.chat.stream(message, *, chat_id=, filters=, limit=, score_threshold=, filter_id=)` → `ChatStream` (`text_stream`, `final_text()`, `chat_id`, `sources`) | `POST /v1/chat` |
+| Chat | `client.chat.list()`, `client.chat.get(chat_id)`, `client.chat.delete(chat_id)` | `GET /v1/chat`, `GET`/`DELETE /v1/chat/{chat_id}` |
+| Search | `client.search.query(query, *, filters=None, limit=10, score_threshold=0, filter_id=None, search_mode="hybrid")` → `SearchResponse` (`results[].filename`, `.text`, `.score`, `.page`) | `POST /v1/search` |
+| Documents | `client.documents.ingest(file_path, *, wait=True, poll_interval=1.0, timeout=300)` or `ingest(file=<binary file>, filename=...)` → `IngestTaskStatus` (or `IngestResponse` with `task_id` when `wait=False`). A file with the same name as an indexed one replaces it; the SDK has no option to keep the old copy | `POST /v1/documents/ingest` |
+| Documents | `client.documents.get_task_status(task_id)`, `client.documents.wait_for_task(task_id, poll_interval=1.0, timeout=300)` | `GET /v1/tasks/{task_id}` |
+| Documents | `client.documents.delete(filename)` or `delete(filter_id=...)` (exactly one) → `DeleteDocumentResponse` | `DELETE /v1/documents` |
+| Documents | `client.documents.get_all_files()` → `GetAllFilesResponse` (up to 500 files) | `GET /v1/files/get_all` |
+| Documents | `client.documents.list_files(*, page_size=25, after_key=None, ...)` → `ListFilesResponse` | `GET /v2/files` |
+| Knowledge filters | `client.knowledge_filters.create({"name": ..., "description": ..., "queryData": {...}})` → `CreateKnowledgeFilterResponse` (`id`) | `POST /v1/knowledge-filters` |
+| Knowledge filters | `client.knowledge_filters.search(query="", limit=20)` | `POST /v1/knowledge-filters/search` |
+| Knowledge filters | `client.knowledge_filters.get(filter_id)`, `.update(filter_id, options)`, `.delete(filter_id)` | `GET`/`PUT`/`DELETE /v1/knowledge-filters/{filter_id}` |
+| Settings | `client.settings.get()`; `client.settings.update({...})` with `llm_model`, `llm_provider`, `system_prompt`, `embedding_model`, `embedding_provider`, `chunk_size`, `chunk_overlap`, `table_structure`, `ocr`, `picture_descriptions` | `GET`/`POST /v1/settings` |
+| Models | `client.models.list(provider)` | `GET /v1/models/{provider}` |
+
+Detailed task status (`/v1/tasks/.../enhanced`), the model catalog and model providers are available through
+the REST API and MCP, but not through the Python SDK yet.
+
+`queryData.filters` takes `data_sources`, `document_types`, `owners` and `connector_types` lists.
+
 ## Error Handling
+
+HTTP error responses raise typed exceptions, all extending `OpenRAGError`:
+
+| Exception | HTTP status |
+|---|---|
+| `AuthenticationError` | 401, 403 |
+| `NotFoundError` | 404 |
+| `ValidationError` | 400 |
+| `RateLimitError` | 429 |
+| `ServerError` | 5xx |
+
+Some methods do not raise:
+
+- `client.knowledge_filters.get()` catches every error, including authentication and server errors, and returns `None`. A `None` result does not prove that the filter is missing.
+- `client.chat.delete()` returns `False` when the conversation is not found.
+- `client.documents.delete(filename)` returns `success=False` when the file is not found. With `filter_id`, failures raise an `OpenRAGError` subclass, and files deleted before the failure stay deleted.
+- `ingest()` and `wait_for_task()` return normally when the task fails. A task can also end as `"completed"` with some files failed, so check both `status` and `failed_files` (per-file detail is in `files`).
+
+Other exceptions, outside `OpenRAGError`:
+
+- `TimeoutError` (built-in) when `ingest(wait=True)` or `wait_for_task()` reaches its `timeout`. A `"cancelled"` task is not treated as finished, so polling it ends in `TimeoutError`.
+- `ValueError` for invalid arguments, for example `ingest()` without a file, or `delete()` with both or neither of `filename` and `filter_id`.
 
 ```python
 from openrag_sdk import (
