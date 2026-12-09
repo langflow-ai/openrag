@@ -279,7 +279,13 @@ function EntryLine({ entry }: { entry: Entry }) {
       </span>
       <Tooltip>
         <TooltipTrigger asChild>
-          <span className="min-w-0 truncate text-sm">{entry.name}</span>
+          {/* Focusable, so keyboard users can open the identifiers. */}
+          <span
+            tabIndex={0}
+            className="min-w-0 truncate text-sm rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {entry.name}
+          </span>
         </TooltipTrigger>
         <TooltipContent>{entry.detail}</TooltipContent>
       </Tooltip>

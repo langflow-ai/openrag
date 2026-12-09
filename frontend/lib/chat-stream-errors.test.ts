@@ -154,6 +154,82 @@ describe("looksLikeProviderErrorContent", () => {
   });
 });
 
+const BENIGN_ERROR_KEY_TEXTS: string[] = [
+  "Error code: 400 - {'message': \"see Error code: 500 - {'error': 'x'}\"}",
+  'Error code: 400 - {"message": "see Error code: 500 - {\\"error\\": \\"x\\"}"}',
+  "Error code: 400 - {'message': 'quoted Error code: 500 - {', 'note': 'x'}",
+  '{"error": {"message": "x", "provider": "openai"}}',
+  JSON.stringify({
+    errors: Array.from({ length: 200_000 }, () => ({ code: "x" })),
+  }),
+  "Error code: 400 - {'a ".repeat(378),
+  '{"error": {"code": "not_found_example"}}',
+  '{"error": "not found"}',
+  '{"error": {"code": "not_found_example"}}',
+  '{"error": "not found"}',
+  "Example: {'error': 'not found'}",
+  'Example: {"error": "not found"}',
+  '```json\n{"error": "not found"}\n```',
+  "```python\nresp = {'error': 'not found'}\n```",
+  "Example: {'message': 'error'}",
+  "Error code: 400 - {'message': 'error'}",
+  "Error code: 400 - {'error'}",
+  "Error code: 40 - {'error': 'x'}",
+  "Error code: 4000 - {'error': 'x'}",
+  "Error code: 400; example: {'error': 'not found'}",
+  "Example: {'error': 'not found'}; Error code: 400 - {'message': 'hello'}",
+  "SDK shape: Error code: 400 - {'message': 'hello'}.\nApplication example: {'error': 'not found'}",
+  "Error code: 400 - {'message': \"see 'error': for details\"}",
+  "Error code: 400 - {\"error': 'x'}",
+];
+const SDK_ERROR_TEXTS: string[] = [
+  "Error code: 400 - {'message': \"see Error code: 500 - {\", 'error': 'x'}",
+  "Error code: 400 - {'message': 'unfinished Error code: 500 - {'error': {'message': 'x'}}",
+  "Error code: 400 - {'a Error code: 500 - {'error': 'x'}",
+  // The gateway's `_error_frame`, relayed as plain text or as the raw SSE line.
+  '{"error": {"message": "boom", "type": "api_error", "code": "upstream_error", "provider": "openai", "model": "gpt-4o"}}',
+  'data: {"error": {"message": "boom", "type": "api_error", "code": "upstream_error", "provider": "openai", "model": "gpt-4o"}}\n\n',
+  '{"error": {"message": "x", "type": "other", "code": "upstream_auth_error"}}',
+  // A large errors array with a recognized entry at the end must not overflow the call stack.
+  JSON.stringify({
+    errors: [
+      ...Array.from({ length: 200_000 }, () => ({ code: "x" })),
+      { code: "model_not_found" },
+    ],
+  }),
+  // Hundreds of unfinished candidates must not hide the real error that follows.
+  `${"Error code: 400 - {'a ".repeat(378)}Error code: 500 - {'error': {'message': 'Bad request'}}`,
+  '{"error": {"message": "We could not parse the JSON body of your request", "type": "invalid_request_error", "code": null}}',
+  '{"error": {"message": "Too many requests", "type": "rate_limit_error", "code": null}}',
+  // Two short unterminated candidates must not exhaust the scan budget before the real error.
+  "Error code: 400 - {\"message\": \"unfinished\nError code: 400 - {'message': 'unfinished\nError code: 500 - {'error': {'message': 'Bad request'}}",
+  'Error code: 400 - {\'message\': \'unfinished\nError code: 500 - {"error":{"message":"Bad request"}}',
+  'Error code: 400-{"error": {"message": "x"}}',
+  '{"error": {"code": "context_length_exceeded"}}',
+  '{"errors": [{"code": "model_not_found", "message": "x"}]}',
+  "Error code: 400 - {} Error code: 400 - {'error': 'x'}",
+  "Error code: 400 - {'error': {'message': 'Bad request'}}",
+  "Error building Component Agent: Error code: 400 - {'error': {'message': 'Bad request'}}",
+  'Error code: 400 - {"error": {"message": "Bad request"}}',
+  "ERROR CODE: 400 - {'error': 'x'}",
+  "error code: 429 {'error': 'x'}",
+  "Error code:\n 400 -\n {'error': 'x'}",
+  "Error code: 400 - {'message': 'x', 'error': 'y'}",
+  "Error code: 400 - {'errors': [{'message': 'x'}]}",
+  "Error code: 400 - {'errorMessage': 'x'}",
+  "Error code: 400 - {'errorCode': 'x'}",
+];
+
+describe("looksLikeProviderErrorContent error-key rule", () => {
+  it.each(BENIGN_ERROR_KEY_TEXTS)("ignores bare error keys: %j", (text) => {
+    assert.equal(looksLikeProviderErrorContent(text), false);
+  });
+
+  it.each(SDK_ERROR_TEXTS)("flags SDK error bodies: %j", (text) => {
+    assert.equal(looksLikeProviderErrorContent(text), true);
+  });
+});
+
 describe("dedupeConsecutiveErrorMessages", () => {
   it("collapses repeated identical assistant errors", () => {
     const err = {
@@ -170,6 +246,17 @@ describe("dedupeConsecutiveErrorMessages", () => {
       ]),
       [{ role: "user", content: "hello" }, err],
     );
+  });
+
+  it("keeps identical unflagged benign replies containing an error key", () => {
+    const reply = {
+      role: "assistant",
+      content: "Example: {'error': 'not found'}",
+    };
+    assert.deepEqual(dedupeConsecutiveErrorMessages([reply, { ...reply }]), [
+      reply,
+      reply,
+    ]);
   });
 });
 

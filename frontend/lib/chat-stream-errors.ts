@@ -114,6 +114,184 @@ function extractBalancedJsonObject(text: string): string | null {
 }
 
 /**
+ * OpenAI SDK error prefix leading directly into the body object (matched on lowercased
+ * text). `\s*(?:-\s*)?` rather than `\s*-?\s*` so two whitespace runs never compete.
+ */
+const SDK_ERROR_PREFIX = /\berror code:\s*[0-9]{3}\s*(?:-\s*)?\{/g;
+const ERROR_OBJECT_KEYS = new Set([
+  "error",
+  "errormessage",
+  "errorcode",
+  "errors",
+]);
+/** Longest object scanned per SDK prefix, so an unterminated one cannot hide a later error. */
+const SDK_OBJECT_SCAN_WINDOW = 8192;
+/**
+ * Codes and types marking a raw `{"error": {"code": ...}}` envelope as a failure: the
+ * providers' own and the OpenRAG gateway's (`api_error` plus the `upstream_*` codes of
+ * `_classify_upstream_failure`). A bare key is not enough.
+ */
+const PROVIDER_ERROR_ENVELOPE_CODES = new Set([
+  "context_length_exceeded",
+  "invalid_api_key",
+  "insufficient_quota",
+  "rate_limit_exceeded",
+  "model_not_found",
+  "authentication_error",
+  "invalid_request_error",
+  "rate_limit_error",
+  "api_error",
+  "upstream_error",
+  "upstream_unreachable",
+  "upstream_auth_error",
+  "upstream_timeout",
+  "upstream_unavailable",
+  "upstream_invalid_request",
+]);
+
+/**
+ * Scan the object opening at `start` once. A key is a whole quoted string followed
+ * by `:`, so `'error':` inside a quoted value does not count. Returns whether an
+ * error key was found, where to resume, and the work done (charged to the caller's
+ * budget, which keeps total work linear).
+ *
+ * A finished object resumes just after its closing brace, and an SDK prefix inside it
+ * (in a quoted value, say) is part of the object, not a candidate of its own. Quote and
+ * escape state is tracked through the whole object. A prefix met on the way is
+ * remembered and used only if the object turns out to be incomplete: at a prefix
+ * outside any quote (the object cannot continue past it), or at the end of the bounded
+ * window or text. The scan then resumes at the first remembered prefix, so a later SDK
+ * error is still found; with none it resumes at the window end.
+ */
+function scanSdkObjectForErrorKey(
+  lowered: string,
+  start: number,
+): { found: boolean; resume: number; scanned: number } {
+  let depth = 0;
+  let quote = "";
+  let escaped = false;
+  let tokenStart = 0;
+  const n = lowered.length;
+  const limit = Math.min(n, start + SDK_OBJECT_SCAN_WINDOW);
+  // Prefix lookups see only the window, so one scan never searches past it.
+  const view = lowered.slice(0, limit);
+  const prefixAfter = (from: number): number => {
+    SDK_ERROR_PREFIX.lastIndex = from;
+    const match = SDK_ERROR_PREFIX.exec(view);
+    return match ? match.index : n;
+  };
+  let nextPrefix = prefixAfter(start + 1);
+  let firstPrefix = -1;
+  for (let i = start; i < limit; i++) {
+    if (i === nextPrefix) {
+      if (firstPrefix < 0) {
+        firstPrefix = i;
+      }
+      if (!quote) {
+        return { found: false, resume: firstPrefix, scanned: i - start };
+      }
+      nextPrefix = prefixAfter(i + 1);
+    }
+    const ch = lowered[i];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = "";
+        if (ERROR_OBJECT_KEYS.has(lowered.slice(tokenStart, i))) {
+          let j = i + 1;
+          while (j < n && /\s/.test(lowered[j])) {
+            j += 1;
+          }
+          if (lowered[j] === ":") {
+            return { found: true, resume: n, scanned: i + 1 - start };
+          }
+        }
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      tokenStart = i + 1;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return { found: false, resume: i + 1, scanned: i + 1 - start };
+      }
+    }
+  }
+  return {
+    found: false,
+    resume: firstPrefix >= 0 ? firstPrefix : limit,
+    scanned: limit - start,
+  };
+}
+
+function hasSdkErrorBody(lowered: string): boolean {
+  let pos = 0;
+  // Total work stays linear even when every candidate is unterminated.
+  let budget = 4 * lowered.length + SDK_OBJECT_SCAN_WINDOW;
+  while (pos < lowered.length && budget > 0) {
+    SDK_ERROR_PREFIX.lastIndex = pos;
+    const prefix = SDK_ERROR_PREFIX.exec(lowered);
+    if (!prefix) {
+      return false;
+    }
+    const start = prefix.index + prefix[0].length - 1;
+    const { found, resume, scanned } = scanSdkObjectForErrorKey(lowered, start);
+    if (found) {
+      return true;
+    }
+    budget -= scanned;
+    pos = resume;
+  }
+  return false;
+}
+
+/** True when `entry` is an error object whose `code` or `type` is a known failure code. */
+function isKnownProviderErrorEntry(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") {
+    return false;
+  }
+  return ["code", "type"].some((field) => {
+    const value = (entry as Record<string, unknown>)[field];
+    return (
+      typeof value === "string" &&
+      PROVIDER_ERROR_ENVELOPE_CODES.has(value.toLowerCase())
+    );
+  });
+}
+
+/**
+ * True when the whole reply is a JSON error envelope carrying a known provider code.
+ * The gateway's SSE error frame (`data: {...}`) counts too: Langflow can relay it as text.
+ */
+function isProviderErrorEnvelope(content: string): boolean {
+  const body = content.replace(/^data:\s*/, "");
+  if (!body.startsWith("{")) {
+    return false;
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    return false;
+  }
+  if (!data || typeof data !== "object") {
+    return false;
+  }
+  const { error, errors } = data as { error?: unknown; errors?: unknown };
+  // Inspect `errors` in place: spreading a huge array into a call overflows the
+  // engine's argument limit and would throw during classification.
+  return (
+    isKnownProviderErrorEntry(error) ||
+    (Array.isArray(errors) && errors.some(isKnownProviderErrorEntry))
+  );
+}
+
+/**
  * True when assistant text looks like a provider/auth failure rather than a reply.
  * Marker list aligned with src/api/provider_validation.py (_PROVIDER_ERROR_CONTENT_MARKERS).
  * Ambiguous phrases use tighter patterns so ordinary assistant prose is not flagged.
@@ -174,12 +352,10 @@ export function looksLikeProviderErrorContent(text: string): boolean {
   ) {
     return true;
   }
-  // Either quote: the OpenAI SDK prints an error body as a Python dict,
-  // `Error code: 400 - {'error': {...}}`, not as JSON.
-  if (
-    trimmed.includes("{") &&
-    /["'](?:error|errormessage|errorcode|errors)["']/.test(lowered)
-  ) {
+  // Ordinary assistant replies can contain error keys (examples, docs), so a
+  // bare key is insufficient: require the OpenAI SDK's `Error code: NNN - {`
+  // prefix and a quoted error key inside that object.
+  if (hasSdkErrorBody(lowered) || isProviderErrorEnvelope(trimmed)) {
     return true;
   }
   return false;

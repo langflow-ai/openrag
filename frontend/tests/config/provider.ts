@@ -29,7 +29,7 @@ export const OLLAMA_CONFIG: ProviderConfig = {
 export const WATSONX_CONFIG: ProviderConfig = {
   provider: "IBM watsonx.ai",
   language: "ibm/granite-4-h-small",
-  embedding: "ibm/slate-125m-english-rtrvr-v2",
+  embedding: "ibm/granite-embedding-278m-multilingual",
   testCase: {
     url: "https://kubernetes.io/docs/concepts/overview/",
     docName: "Overview | Kubernetes",

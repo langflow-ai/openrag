@@ -275,9 +275,10 @@ class _AclBuilder:
         self._label(role, "group", member, external_id=str(group_id))
         return role
 
-    def acl(self, owner):
+    def acl(self):
+        # No owner: the host indexes the syncing OpenRAG user as owner and never
+        # reads DocumentACL.owner, and a SharePoint login must not become one.
         return DocumentACL(
-            owner=owner,
             allowed_users=unique_acl_principals(self._users),
             allowed_groups=unique_acl_principals(self._groups),
             allowed_principals=unique_acl_principals(self._principals),
@@ -334,6 +335,8 @@ class SharePointOnPremConnector(BaseConnector):
         self._idle_sessions: list[tuple[requests.Session, float]] = []
         self._library_cache: dict[str, tuple[float, dict[str, str]]] = {}
         self._identity_cache: tuple[float, DocumentACL] | None = None
+        # SharePoint groups whose hidden membership was already logged.
+        self._hidden_groups_logged: set[tuple[str, int]] = set()
         self._authenticated_until = 0.0
 
     @staticmethod
@@ -1081,6 +1084,33 @@ class SharePointOnPremConnector(BaseConnector):
             {"$select": "Id,LoginName,Title,Email,PrincipalType", "$top": str(_PAGE_SIZE)},
         )
 
+    def _readable_group_members(self, session, site, group_id):
+        """Members of a SharePoint group, or none when its membership is hidden.
+
+        A group owner can restrict "Who can view the membership of the group?"
+        to its members, and SharePoint then denies the listing. Only that
+        group's members are dropped (fail closed): its principal is still
+        recorded, so a member who connects their own account matches it, and
+        the file's other grants are kept. Logged once per group and connector.
+        """
+        try:
+            return self._group_members(session, site, group_id)
+        except PermissionError:
+            key = (site, group_id)
+            with self._lock:
+                first = key not in self._hidden_groups_logged
+                self._hidden_groups_logged.add(key)
+            if first:
+                logger.error(
+                    "Cannot read the members of SharePoint group %d on nominated site "
+                    "path %d: access denied. Its members find the file only by "
+                    "connecting their own SharePoint account. Set the group's "
+                    "membership to be visible to everyone to include them.",
+                    group_id,
+                    self._sites.index(site),
+                )
+            return []
+
     def _can_view(self, session, site, item, user):
         """Whether SharePoint lets ``user`` view the item, group memberships included.
 
@@ -1107,13 +1137,11 @@ class SharePointOnPremConnector(BaseConnector):
         covered. Only assignments whose permission levels include the read right
         count ("Limited Access" does not). A draft is visible only to whom the
         library's draft visibility allows: editors, or approvers plus the item's
-        author. A checked-out file may be the account's own private copy, so it
-        gets no readers. Site collection administrators and web-application
-        policies are not role assignments and are not read.
+        author. Checked-out files never reach here (see _get_file_content). Site
+        collection administrators and web-application policies are not role
+        assignments and are not read.
         """
         level = _int(level)
-        if level == _CHECKED_OUT:
-            raise ValueError("file is checked out, so the downloaded copy may be private")
         if level not in (_PUBLISHED, _DRAFT):
             raise ValueError("Unknown SharePoint file level")
         item = self._file_endpoint(path) + "/ListItemAllFields"
@@ -1144,7 +1172,7 @@ class SharePointOnPremConnector(BaseConnector):
                 raise ValueError("Invalid SharePoint REST response")
             if member.get("PrincipalType") == _SHAREPOINT_GROUP:
                 group = readers.add_sharepoint_group(site, member)
-                for user in self._group_members(session, site, _principal_id(member)):
+                for user in self._readable_group_members(session, site, _principal_id(member)):
                     readers.add(user, via=group)
             else:
                 readers.add(member)
@@ -1152,7 +1180,7 @@ class SharePointOnPremConnector(BaseConnector):
 
     def _read_acl(self, session, site, path, metadata):
         """The file's ACL, or an empty one when SharePoint's answer is definitive
-        but unusable (denied, missing, malformed, checked out).
+        but unusable (denied, missing, malformed).
 
         An empty ACL leaves the file visible to the connection owner only, and
         on re-sync it replaces grants an earlier sync recorded. Timeouts and
@@ -1161,9 +1189,8 @@ class SharePointOnPremConnector(BaseConnector):
         """
         author = metadata.get("Author")
         author = author if isinstance(author, dict) else {}
-        owner = _text(author, "Email") or _text(author, "LoginName")
         try:
-            return self._item_acl(session, site, path, metadata.get("Level"), author).acl(owner)
+            return self._item_acl(session, site, path, metadata.get("Level"), author).acl()
         except PermissionError:
             logger.error(
                 "Failed to read SharePoint permissions for a file. Error: access denied. "
@@ -1176,7 +1203,7 @@ class SharePointOnPremConnector(BaseConnector):
                 "Only the connection owner can search the file.",
                 error,
             )
-        return DocumentACL(owner=owner)
+        return DocumentACL()
 
     def _get_file_content(self, file_id):
         self._settings()
@@ -1202,6 +1229,16 @@ class SharePointOnPremConnector(BaseConnector):
                 length = metadata.get("Length")
                 if length is not None and _size(length) > _MAX_FILE_BYTES:
                     raise ValueError("SharePoint file exceeds size limit")
+                # Level 255 means checked out by anyone, and does not say whether
+                # the last checked-in version is published or a draft, so its
+                # readers are unknown. Fail without deleting: the indexed version
+                # and its grants stay until the file is checked in. A malformed
+                # Level is left to _read_acl, which indexes it owner-only.
+                if metadata.get("Level") in (_CHECKED_OUT, str(_CHECKED_OUT)):
+                    raise RuntimeError(
+                        "SharePoint file is checked out; keeping the indexed version "
+                        "until it is checked in"
+                    )
                 content = self._request(
                     session, self._url(site, endpoint + "/$value"), limit=_MAX_FILE_BYTES
                 )
@@ -1253,31 +1290,53 @@ class SharePointOnPremConnector(BaseConnector):
         principals recorded at ingest: their user principal and the SharePoint
         groups they belong to on each nominated site. Membership of directory
         groups is not visible through SharePoint REST.
+
+        A site that refuses the account (denied or missing) contributes no
+        groups instead of failing the whole identity, which would cost the user
+        their grants on every other site too; that still fails closed. The user
+        principal comes from the first site that answers. Timeouts, connection
+        errors and malformed responses propagate, so a transient fault is never
+        cached as "no groups".
         """
         self._settings()
         with self._lock:
             cached = self._identity_cache
         if cached is not None and time.monotonic() < cached[0]:
             return cached[1]
-        identity = _AclBuilder(self._approved_origin)
+        user = None
+        site_groups = []
         with self._borrow_session() as session:
-            identity.add(
-                self._json(
-                    session,
-                    self._url(self._sites[0], "currentuser"),
-                    params={"$select": "Id,LoginName,Title,Email,PrincipalType"},
-                )
-            )
-            for site in self._sites:
-                groups = self._collection(
-                    session,
-                    site,
-                    "currentuser/groups",
-                    {"$select": "Id,LoginName,Title", "$top": str(_PAGE_SIZE)},
-                )
-                for group in groups:
-                    identity.add_sharepoint_group(site, group)
-        acl = identity.acl(None)
+            for index, site in enumerate(self._sites):
+                try:
+                    if user is None:
+                        user = self._json(
+                            session,
+                            self._url(site, "currentuser"),
+                            params={"$select": "Id,LoginName,Title,Email,PrincipalType"},
+                        )
+                    groups = self._collection(
+                        session,
+                        site,
+                        "currentuser/groups",
+                        {"$select": "Id,LoginName,Title", "$top": str(_PAGE_SIZE)},
+                    )
+                except (PermissionError, FileNotFoundError):
+                    logger.warning(
+                        "The connected SharePoint account cannot read its groups on "
+                        "nominated site path %d; it matches no grants from that site's "
+                        "SharePoint groups.",
+                        index,
+                    )
+                    continue
+                site_groups.append((site, groups))
+        if user is None:
+            raise PermissionError("The SharePoint account cannot open any nominated site")
+        identity = _AclBuilder(self._approved_origin)
+        identity.add(user)
+        for site, groups in site_groups:
+            for group in groups:
+                identity.add_sharepoint_group(site, group)
+        acl = identity.acl()
         with self._lock:
             self._identity_cache = (time.monotonic() + _LIBRARY_CACHE_SECONDS, acl)
         return acl

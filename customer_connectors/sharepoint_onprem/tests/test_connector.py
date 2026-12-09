@@ -404,7 +404,7 @@ def test_navigation_inventory_and_download(connector):
     selected = next(entry for entry in inventory if entry["name"] == "doc-536.txt")
     document = run(adapter.get_file_content(selected["id"]))
     assert document.content == b"document 536"
-    assert document.acl.owner == "Alice@Corp.example"
+    assert document.acl.owner is None  # the host indexes the syncing user
     assert document.acl.allowed_users == [
         "bob@corp.example",
         "Alice@Corp.example",
@@ -661,7 +661,7 @@ def test_download_records_who_sharepoint_lets_read_the_file(connector):
         group_role(FINANCE["LoginName"]),
     ]
     assert reader_names(acl) == EVERY_READER
-    assert acl.owner == "Alice@Corp.example"
+    assert acl.owner is None
 
 
 def test_labels_say_whether_access_is_direct_or_through_a_group(connector):
@@ -765,10 +765,6 @@ def unknown_draft_visibility(server):
     server.draft_visibility = 7
 
 
-def checked_out(server):
-    server.file_metadata = {"Level": 255}
-
-
 def denied(endpoint):
     return lambda server: server.status.update({endpoint: 403})
 
@@ -782,14 +778,12 @@ def missing(endpoint):
     [
         denied(ASSIGNMENTS),
         missing(ASSIGNMENTS),
-        denied(MEMBERS_USERS),
         missing(MEMBERS_USERS),
         missing_bindings,
         missing_login,
         missing_level,
         unknown_level,
         unknown_draft_visibility,
-        checked_out,
     ],
 )
 def test_unusable_permissions_leave_the_file_to_the_connection_owner(
@@ -808,12 +802,49 @@ def test_unusable_permissions_leave_the_file_to_the_connection_owner(
     assert "Failed to read SharePoint permissions for a file" in caplog.text
 
 
+def test_hidden_group_membership_drops_only_that_groups_members(connector, caplog):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    server.status[MEMBERS_USERS] = 403  # "Who can view membership": Group Members
+    with caplog.at_level("ERROR", logger="sharepoint_onprem"):
+        acl = run(adapter.get_file_content(file_id)).acl
+        run(adapter.get_file_content(file_id))
+    # Direct grants survive; the group is still recorded, so a member who
+    # connects their own account matches it. Its members are not expanded.
+    assert "alice@corp.example" in acl.allowed_users
+    assert "bob@corp.example" not in acl.allowed_users
+    assert sharepoint_group_role(7) in acl.allowed_groups
+    assert sharepoint_group_role(7) in acl.allowed_principals
+    assert "Failed to read SharePoint permissions for a file" not in caplog.text
+    assert caplog.text.count("Cannot read the members of SharePoint group 7") == 1
+
+
 @pytest.mark.parametrize("endpoint", [ASSIGNMENTS, MEMBERS_USERS])
 def test_transient_permission_failure_fails_the_download(connector, endpoint):
     adapter, server = connector
     file_id = first_file(adapter)
     server.status[endpoint] = "timeout"
     with pytest.raises(TimeoutError):
+        run(adapter.get_file_content(file_id))
+
+
+def test_checked_out_file_fails_without_downloading_or_deleting(connector):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    server.file_metadata = {"Level": 255}
+    # A RuntimeError (not FileNotFoundError) keeps the indexed version and its
+    # grants: the file is neither re-indexed owner-only nor deleted.
+    with pytest.raises(RuntimeError, match="checked out"):
+        run(adapter.get_file_content(file_id))
+    assert not any("/$value" in unquote(call) for call in server.calls)
+    assert not any("/RoleAssignments" in unquote(call) for call in server.calls)
+
+
+def test_file_checked_out_during_download_fails_without_deleting(connector):
+    adapter, server = connector
+    file_id = first_file(adapter)
+    server.after_download = lambda server: server.file_metadata.update({"Level": 255})
+    with pytest.raises(RuntimeError, match="changed during download"):
         run(adapter.get_file_content(file_id))
 
 
@@ -874,6 +905,43 @@ def test_connected_user_matches_the_principals_recorded_at_ingest(connector):
     labels = run(adapter.get_current_user_principal_labels())
     assert {label["display_name"] for label in labels} == {"Alice", "Alpha Members"}
     assert len(server.calls) == before  # one lookup serves every hook
+
+
+@pytest.mark.parametrize(
+    ("blocked", "readable"),
+    [("/sites/beta", SITE), (SITE, "/sites/beta")],
+)
+def test_site_refusing_the_connected_user_drops_only_that_sites_groups(
+    connector, caplog, blocked, readable
+):
+    adapter, server = connector
+    server.blocked_site = blocked
+    with caplog.at_level("WARNING", logger="sharepoint_onprem"):
+        principals = run(adapter.get_current_user_principals())
+        roles = run(adapter.get_current_user_group_roles())
+    # The user principal still comes from the site that answers.
+    assert principals == [user_principal(ALICE["LoginName"])]
+    assert roles == [sharepoint_group_role(7, readable)]
+    assert "cannot read its groups on nominated site path" in caplog.text
+
+
+def test_connected_user_refused_by_every_site_has_no_identity(connector):
+    adapter, server = connector
+    server.status.update({"currentuser": 403})
+    with pytest.raises(PermissionError):
+        run(adapter.get_current_user_principals())
+
+
+def test_transient_identity_failure_is_raised_not_cached(connector):
+    adapter, server = connector
+    server.status["currentuser/groups"] = "timeout"
+    with pytest.raises(TimeoutError):
+        run(adapter.get_current_user_group_roles())
+    server.status.clear()
+    assert run(adapter.get_current_user_group_roles()) == [
+        sharepoint_group_role(7),
+        sharepoint_group_role(7, "/sites/beta"),
+    ]
 
 
 def test_authentication_checks_every_nominated_site(connector):

@@ -14,6 +14,8 @@ export type GroupedModelOption = {
   group: string;
   /** Provider key for custom entries typed under this group. */
   provider?: string;
+  /** False hides the "Use <typed name>" row for this group. */
+  allowCustom?: boolean;
   options: ModelOption[];
   icon?: React.ReactNode;
 };

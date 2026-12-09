@@ -106,10 +106,14 @@ test("URL connector ingestion - Invalid URL handling @34581217", async ({
   await chat.open();
   const { toolData, fullResponse } = await chat.ingestUrl(invalidUrl);
 
-  // Verify tool call input (ensures failure is not due to incorrect input)
-  expect(toolData).toBeDefined();
-  expect(toolData.inputs.input_value).toBe(invalidUrl);
-  logger.info(`  ✓ Tool called with correct URL`);
+  // The assistant may reject an obviously invalid URL without invoking a tool.
+  // When it does invoke one, verify the URL passed to it.
+  if (toolData) {
+    expect(toolData.inputs.input_value).toBe(invalidUrl);
+    logger.info(`  ✓ Tool called with correct URL`);
+  } else {
+    logger.info(`  ℹ️ Assistant responded without calling the ingestion tool`);
+  }
 
   // Verify chat response contains error message and helpful guidance
   // Check for failure indication

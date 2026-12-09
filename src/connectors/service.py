@@ -18,6 +18,22 @@ from .connection_manager import ConnectionManager
 logger = get_logger(__name__)
 
 
+def _file_versions(
+    file_infos: list[dict[str, Any]],
+) -> dict[str, tuple[str | None, str | None]]:
+    """Source version (etag, modified_time) of each listed file, by file id.
+
+    Handed to ``ConnectorFileProcessor`` so a failure is recorded against the
+    version that failed; the retry policy in ``failed_ingestion_service`` needs
+    it to tell an unchanged file from an updated one.
+    """
+    return {
+        f["id"]: (f.get("etag"), f.get("modified_time"))
+        for f in file_infos
+        if f.get("id") and (f.get("etag") or f.get("modified_time"))
+    }
+
+
 def _next_page_token(file_list: dict[str, Any]) -> str | None:
     """Read the continuation token out of a ``list_files`` result.
 
@@ -291,8 +307,11 @@ class ConnectorService:
         if shared and connector.CONNECTOR_TYPE != "ibm_cos":
             raise ValueError("shared flag is only supported for the ibm_cos connector")
 
+        from services import failed_ingestion_service
+
         # Collect files to process (limited by max_files)
         files_to_process: list[dict[str, Any]] = []
+        skipped_failed = 0
         page_token = None
 
         # A zero cap means "sync nothing" and has to short-circuit before the
@@ -300,14 +319,10 @@ class ConnectorService:
         # so 0 would fall through as "no cap" and enumerate the whole source.
         # None (no cap) and positive caps take the loop as before.
         while max_files != 0:
-            # Pass max_files straight through — None means "no cap". Asking for a
-            # synthetic page size instead silently truncated every sync: the
-            # connectors that paginate internally (all three bucket ones, and
-            # Google Drive) honour the cap and then report next_page_token=None,
-            # so there was no token to continue with and everything past the
-            # first page was simply dropped.
-            logger.debug("Calling list_files", max_files=max_files, page_token=page_token)
-            file_list = await connector.list_files(page_token, max_files=max_files)
+            # Some connectors stop at the requested limit without a continuation
+            # token. Apply the task limit below, after checking eligibility.
+            logger.debug("Calling list_files", page_token=page_token)
+            file_list = await connector.list_files(page_token, max_files=None)
             logger.debug("Got files from connector", file_count=len(file_list.get("files", [])))
             files = file_list["files"]
             page_token = _next_page_token(file_list)
@@ -315,9 +330,23 @@ class ConnectorService:
             if not files and not page_token:
                 break
 
+            # Files that keep failing on their current source version are left
+            # out, like the bucket_filter path does; a changed file is retried.
+            # Dropped before the cap below so they do not use up max_files.
+            blocked = (
+                await failed_ingestion_service.blocked_file_ids(
+                    user_id, connector.CONNECTOR_TYPE, files
+                )
+                if files
+                else {}
+            )
+
             for file_info in files:
                 if max_files and len(files_to_process) >= max_files:
                     break
+                if file_info.get("id") in blocked:
+                    skipped_failed += 1
+                    continue
                 # Filter by filename if filter is provided
                 if filename_filter is not None:
                     file_name = file_info.get("name", "")
@@ -332,6 +361,13 @@ class ConnectorService:
             # Stop if we have enough files or no more pages
             if (max_files and len(files_to_process) >= max_files) or not page_token:
                 break
+
+        if skipped_failed:
+            logger.info(
+                "Skipped files whose ingestion failed repeatedly",
+                connection_id=connection_id,
+                skipped_failed=skipped_failed,
+            )
 
         # Get user information
         user = self.session_manager.get_user(user_id) if self.session_manager else None
@@ -361,6 +397,7 @@ class ConnectorService:
             connector_type=connector.CONNECTOR_TYPE,
             shared=shared,
             allow_anonymous_delete=allow_anonymous_delete,
+            file_versions=_file_versions(files_to_process),
         )
 
         # Use file IDs as items (no more fake file paths!)
@@ -522,6 +559,13 @@ class ConnectorService:
         from services.document_service import DocumentService
 
         # Use expanded_file_ids which has folders already expanded
+        # Combine file_infos and expanded_files_info
+        all_infos = (file_infos or []) + expanded_files_info
+
+        # Source version (etag, modified_time) of each file, so a failure is
+        # recorded against the version that failed.
+        file_versions = _file_versions(all_infos)
+
         processor = ConnectorFileProcessor(
             self,
             connection_id,
@@ -541,13 +585,13 @@ class ConnectorService:
             connector_type=connector.CONNECTOR_TYPE,
             shared=shared,
             allow_anonymous_delete=allow_anonymous_delete,
+            file_versions=file_versions,
+            preview_mode=preview_mode,
         )
 
         # Create custom task using TaskService
         original_filenames = {}
 
-        # Combine file_infos and expanded_files_info
-        all_infos = (file_infos or []) + expanded_files_info
         if all_infos:
             original_filenames = {
                 f["id"]: clean_connector_filename(

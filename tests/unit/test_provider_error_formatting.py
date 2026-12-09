@@ -121,6 +121,53 @@ def test_looks_like_provider_error_content_reads_the_sdk_python_dict():
     )
 
 
+_BENIGN_ERROR_KEY_TEXTS = [
+    '{"error": {"code": "not_found_example"}}',
+    '{"error": "not found"}',
+    "Example: {'error': 'not found'}",
+    'Example: {"error": "not found"}',
+    '```json\n{"error": "not found"}\n```',
+    "```python\nresp = {'error': 'not found'}\n```",
+    "Example: {'message': 'error'}",
+    "Error code: 400 - {'message': 'error'}",
+    "Error code: 400 - {'error'}",
+    "Error code: 40 - {'error': 'x'}",
+    "Error code: 4000 - {'error': 'x'}",
+    "Error code: 400; example: {'error': 'not found'}",
+    "Example: {'error': 'not found'}; Error code: 400 - {'message': 'hello'}",
+    "SDK shape: Error code: 400 - {'message': 'hello'}.\nApplication example: {'error': 'not found'}",
+    "Error code: 400 - {'message': \"see 'error': for details\"}",
+    "Error code: 400 - {\"error': 'x'}",
+]
+_SDK_ERROR_TEXTS = [
+    'Error code: 400 - {\'message\': \'unfinished\nError code: 500 - {"error":{"message":"Bad request"}}',
+    'Error code: 400-{"error": {"message": "x"}}',
+    '{"error": {"code": "context_length_exceeded"}}',
+    '{"errors": [{"code": "model_not_found", "message": "x"}]}',
+    "Error code: 400 - {} Error code: 400 - {'error': 'x'}",
+    "Error code: 400 - {'error': {'message': 'Bad request'}}",
+    "Error building Component Agent: Error code: 400 - {'error': {'message': 'Bad request'}}",
+    'Error code: 400 - {"error": {"message": "Bad request"}}',
+    "ERROR CODE: 400 - {'error': 'x'}",
+    "error code: 429 {'error': 'x'}",
+    "Error code:\n 400 -\n {'error': 'x'}",
+    "Error code: 400 - {'message': 'x', 'error': 'y'}",
+    "Error code: 400 - {'errors': [{'message': 'x'}]}",
+    "Error code: 400 - {'errorMessage': 'x'}",
+    "Error code: 400 - {'errorCode': 'x'}",
+]
+
+
+@pytest.mark.parametrize("text", _BENIGN_ERROR_KEY_TEXTS)
+def test_looks_like_provider_error_content_ignores_bare_error_keys(text):
+    assert not looks_like_provider_error_content(text)
+
+
+@pytest.mark.parametrize("text", _SDK_ERROR_TEXTS)
+def test_looks_like_provider_error_content_requires_sdk_prefix_and_key(text):
+    assert looks_like_provider_error_content(text)
+
+
 def test_resolve_chat_stream_error_message_keeps_generic_without_probing():
     # Sync helper must not probe — that stays in the async path.
     assert (
@@ -703,3 +750,153 @@ def test_is_provider_truncated_response_error(text):
 )
 def test_is_provider_truncated_response_error_rejects_other_failures(text):
     assert not is_provider_truncated_response_error(text)
+
+
+def test_looks_like_provider_error_content_scales_linearly_with_repeated_prefixes():
+    import time
+
+    text = "Error code: 400 - {} " * 4000
+    start = time.perf_counter()
+    assert not looks_like_provider_error_content(text)
+    assert time.perf_counter() - start < 0.5
+
+
+def test_looks_like_provider_error_content_separator_does_not_backtrack():
+    import time
+
+    text = "error code: 400" + " " * 20000
+    start = time.perf_counter()
+    assert not looks_like_provider_error_content(text)
+    assert time.perf_counter() - start < 0.2
+
+
+def test_looks_like_provider_error_content_unterminated_candidates_stay_linear():
+    import time
+
+    text = "Error code: 400 - {'a " * 6000
+    start = time.perf_counter()
+    looks_like_provider_error_content(text)
+    assert time.perf_counter() - start < 0.5
+
+
+_TWO_UNFINISHED_THEN_SDK_ERROR = (
+    'Error code: 400 - {"message": "unfinished\n'
+    "Error code: 400 - {'message': 'unfinished\n"
+    "Error code: 500 - {'error': {'message': 'Bad request'}}"
+)
+
+
+def test_looks_like_provider_error_content_short_unterminated_candidates_keep_budget():
+    # Each incomplete object is charged for what was scanned, not the whole window,
+    # so two short ones cannot exhaust the budget before the real error is reached.
+    assert looks_like_provider_error_content(_TWO_UNFINISHED_THEN_SDK_ERROR)
+
+
+def test_has_sdk_error_body_charges_actual_scan_work():
+    from api.provider_validation import _sdk_object_has_error_key
+
+    text = "error code: 400 - {'a"
+    start = text.index("{")
+    found, resume, scanned = _sdk_object_has_error_key(text, start)
+    # No later prefix, so nothing more to find: resume at the end, charged for the distance.
+    assert (found, resume, scanned) == (False, len(text), len(text) - start)
+
+
+def test_looks_like_provider_error_content_deeply_nested_json_does_not_raise():
+    assert not looks_like_provider_error_content("{" + '"a":{' * 100000)
+
+
+def test_looks_like_provider_error_content_hundreds_of_unfinished_candidates_keep_real_error():
+    import time
+
+    real = "Error code: 500 - {'error': {'message': 'Bad request'}}"
+    text = ("Error code: 400 - {'a " * 378) + real
+    start = time.perf_counter()
+    assert looks_like_provider_error_content(text)
+    assert time.perf_counter() - start < 0.5
+
+
+def test_looks_like_provider_error_content_many_unfinished_candidates_alone_are_not_errors():
+    assert not looks_like_provider_error_content("Error code: 400 - {'a " * 378)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"error": {"message": "We could not parse the JSON body of your request", '
+        '"type": "invalid_request_error", "code": null}}',
+        '{"error": {"message": "Too many requests", "type": "rate_limit_error", "code": null}}',
+    ],
+)
+def test_looks_like_provider_error_content_flags_typed_raw_envelopes(text):
+    assert looks_like_provider_error_content(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"error": {"code": "not_found_example"}}',
+        '{"error": "not found"}',
+        "Example: {'error': 'not found'}",
+    ],
+)
+def test_looks_like_provider_error_content_keeps_unknown_envelopes_as_replies(text):
+    assert not looks_like_provider_error_content(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Error code: 400 - {'message': \"see Error code: 500 - {'error': 'x'}\"}",
+        'Error code: 400 - {"message": "see Error code: 500 - {\\"error\\": \\"x\\"}"}',
+        "Error code: 400 - {'message': 'quoted Error code: 500 - {', 'note': 'x'}",
+    ],
+)
+def test_looks_like_provider_error_content_ignores_sdk_prefix_inside_quoted_value(text):
+    assert not looks_like_provider_error_content(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Outer object is complete and carries the error key after the quoted prefix.
+        "Error code: 400 - {'message': \"see Error code: 500 - {\", 'error': 'x'}",
+        # Outer object is unterminated: recover at the quoted prefix, which is a real error.
+        "Error code: 400 - {'message': 'unfinished Error code: 500 - {'error': {'message': 'x'}}",
+        # Unquoted prefix ends an unfinished outer object and is then scanned itself.
+        "Error code: 400 - {'a Error code: 500 - {'error': 'x'}",
+    ],
+)
+def test_looks_like_provider_error_content_recovers_after_quoted_or_unfinished_prefix(text):
+    assert looks_like_provider_error_content(text)
+
+
+def test_looks_like_provider_error_content_gateway_error_frame_relayed_as_text():
+    import json
+
+    envelope = {
+        "error": {
+            "message": "The model server closed the connection",
+            "type": "api_error",
+            "code": "upstream_error",
+            "provider": "openai",
+            "model": "gpt-4o",
+        }
+    }
+    assert looks_like_provider_error_content(json.dumps(envelope))
+    assert looks_like_provider_error_content("data: " + json.dumps(envelope) + "\n\n")
+    assert looks_like_provider_error_content(
+        json.dumps({"error": {**envelope["error"], "type": "x", "code": "upstream_auth_error"}})
+    )
+
+
+def test_gateway_error_frame_is_recognized_as_emitted():
+    from services.llm_gateway import _error_frame
+
+    assert looks_like_provider_error_content(_error_frame("boom", "openai", "gpt-4o"))
+
+
+def test_looks_like_provider_error_content_bare_error_key_is_still_not_enough():
+    assert not looks_like_provider_error_content(
+        '{"error": {"message": "x", "provider": "openai"}}'
+    )

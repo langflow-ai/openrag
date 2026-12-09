@@ -1,5 +1,5 @@
 import path from "path";
-import { AZURE_CONFIG } from "../config/provider";
+import { AZURE_CONFIG, WATSONX_CONFIG } from "../config/provider";
 import { expect, test } from "../utils/fixtures";
 import { navigateToSettings } from "../utils/navigation";
 
@@ -36,12 +36,9 @@ test.describe("Update model providers to watsonx.ai and Azure OpenAI @33219219, 
     await settings.configureWatsonxai();
     await settings.removeModelProviderSetup("azure", "Azure OpenAI");
     await settings.clickTab("Agent");
-    await settings.selectModel("Language model", "ibm/granite-4-h-small");
+    await settings.selectModel("Language model", WATSONX_CONFIG.language);
     await settings.clickTab("Ingestion");
-    await settings.selectModel(
-      "Embedding model",
-      "ibm/slate-125m-english-rtrvr-v2",
-    );
+    await settings.selectModel("Embedding model", WATSONX_CONFIG.embedding);
     await knowledge.deleteDocument(testDocumentName);
     await knowledge.ingestFile(testDocumentPath);
     await knowledge.verifyDocumentActive(testDocumentName);
