@@ -599,7 +599,7 @@ describe("ChatPage — coverage for diff-flagged lines", () => {
         ],
       });
 
-      fireEvent.change(screen.getByTestId("chat-input"), {
+      fireEvent.change(await screen.findByRole("textbox"), {
         target: { value: "what is in the file?" },
       });
       await act(async () => {
