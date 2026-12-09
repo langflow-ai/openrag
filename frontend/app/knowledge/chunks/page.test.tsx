@@ -322,20 +322,28 @@ describe("ChunksPage — access-control sections", () => {
     expect(screen.queryByText("u:spserver:farm:alice")).toBeNull();
   });
 
-  it("groups members under the group that granted them when labels say how", async () => {
+  const members = "g:sp:farm:members";
+  const finance = "g:sp:farm:finance";
+  // Alice: direct and via Members; Bob: via Members only; Carol: a label with
+  // no direct/via (written before grants were recorded); finance: an AD group
+  // with no listed members.
+  const serveGroupedFile = () => {
     setMockLocation({
       pathname: "/knowledge/chunks",
       searchParams: { filename: "access-test.pdf" },
     });
-    const members = "g:sp:farm:members";
-    const finance = "g:sp:farm:finance";
     serveFile({
       filename: "access-test.pdf",
-      allowed_users: ["alice@corp.example", "bob@corp.example"],
+      allowed_users: [
+        "alice@corp.example",
+        "bob@corp.example",
+        "carol@corp.example",
+      ],
       allowed_groups: [members, finance],
       allowed_principals: [
         "u:sp:farm:alice",
         "u:sp:farm:bob",
+        "u:sp:farm:carol",
         members,
         finance,
       ],
@@ -344,6 +352,7 @@ describe("ChunksPage — access-control sections", () => {
           principal: members,
           kind: "group",
           display_name: "Alpha Members",
+          external_id: "7",
           direct: true,
         },
         {
@@ -368,26 +377,68 @@ describe("ChunksPage — access-control sections", () => {
           direct: false,
           via: [members],
         },
+        {
+          principal: "u:sp:farm:carol",
+          kind: "user",
+          display_name: "Carol",
+          email: "carol@corp.example",
+        },
       ],
     });
-
     renderWithProviders(<ProtectedChunksPage />, {
       providers: ["tooltip", "auth", "knowledgeFilter"],
       auth: authPresets.admin,
     });
+  };
+
+  it("groups members under the group that granted them when labels say how", async () => {
+    serveGroupedFile();
 
     await screen.findByText("Direct access", {}, { timeout: 5000 });
     expect(screen.queryByText("Allowed principals")).toBeNull();
-    // Only Alice is granted directly; Bob appears once the group is expanded.
+    // Alice is granted directly; Bob appears once the group is expanded.
     expect(screen.getByText("Alice")).toBeTruthy();
     expect(screen.queryByText("Bob")).toBeNull();
-    expect(screen.getByText("not listed")).toBeTruthy(); // AD group, no members
+    // A label without direct/via is still access, so Carol stays listed.
+    expect(screen.getByText("Carol")).toBeTruthy();
+    expect(screen.getByText("no members listed")).toBeTruthy();
 
     await userEvent.click(
       screen.getByRole("button", { name: /Alpha Members/ }),
     );
     expect(await screen.findByText("Bob")).toBeTruthy();
     expect(screen.getByText("also direct")).toBeTruthy();
+  });
+
+  it("expands a group and explains a memberless group from the keyboard", async () => {
+    const user = userEvent.setup();
+    serveGroupedFile();
+
+    const button = await screen.findByRole(
+      "button",
+      { name: /Alpha Members/ },
+      { timeout: 5000 },
+    );
+    // The disclosure button is the only focus target in its row.
+    expect(button.querySelector("[tabindex]")).toBeNull();
+    for (let i = 0; i < 50 && document.activeElement !== button; i++) {
+      await user.tab();
+    }
+    expect(document.activeElement).toBe(button);
+    expect((await screen.findByRole("tooltip")).textContent).toBe(
+      `7 · ${members}`,
+    );
+    await user.keyboard("{Enter}");
+    expect(await screen.findByText("Bob")).toBeTruthy();
+
+    const badge = screen.getByText("no members listed");
+    for (let i = 0; i < 50 && document.activeElement !== badge; i++) {
+      await user.tab();
+    }
+    expect(document.activeElement).toBe(badge);
+    expect((await screen.findByRole("tooltip")).textContent).toMatch(
+      /may be empty/,
+    );
   });
 
   it("opens an entry's identifier tooltip from the keyboard", async () => {

@@ -162,18 +162,25 @@ export function DocumentAccess({ file }: { file: Access | undefined }) {
 function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
   const [query, setQuery] = useState("");
   if (members.length === 0) {
+    // Zero members is ambiguous: an empty group, an AD group SharePoint
+    // REST cannot expand, or a SharePoint group whose membership is hidden.
     return (
       <div className="flex items-center gap-2 py-1 pl-5">
         <EntryLine entry={group} />
         <Tooltip>
           <TooltipTrigger asChild>
-            <span className="ml-auto shrink-0 rounded-full border px-2 text-xs text-muted-foreground">
-              not listed
+            <span
+              tabIndex={0}
+              className="ml-auto shrink-0 rounded-full border px-2 text-xs text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              no members listed
             </span>
           </TooltipTrigger>
           <TooltipContent>
-            The source does not list this group's members (for example an AD
-            group in SharePoint Server).
+            No members were recorded for this group. It may be empty, or the
+            source may not share its members (for example an AD group in
+            SharePoint Server, or a SharePoint group whose membership is
+            hidden).
           </TooltipContent>
         </Tooltip>
       </div>
@@ -187,19 +194,26 @@ function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
     : members;
   return (
     <Collapsible>
-      <CollapsibleTrigger className="group flex w-full items-center gap-1 rounded py-1 text-left hover:bg-muted/50">
-        <ChevronDown
-          aria-hidden
-          className="h-4 w-4 shrink-0 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]:rotate-0"
-        />
-        <EntryLine entry={group} />
-        <span
-          className="ml-auto shrink-0 rounded-full border px-2 text-xs text-muted-foreground"
-          aria-label={`${members.length} members`}
-        >
-          {members.length}
-        </span>
-      </CollapsibleTrigger>
+      {/* The button is the only focus target; its tooltip carries the
+          group's identifiers. */}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <CollapsibleTrigger className="group flex w-full items-center gap-1 rounded py-1 text-left hover:bg-muted/50 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring">
+            <ChevronDown
+              aria-hidden
+              className="h-4 w-4 shrink-0 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]:rotate-0"
+            />
+            <EntryLine entry={group} focusable={false} />
+            <span
+              className="ml-auto shrink-0 rounded-full border px-2 text-xs text-muted-foreground"
+              aria-label={`${members.length} members`}
+            >
+              {members.length}
+            </span>
+          </CollapsibleTrigger>
+        </TooltipTrigger>
+        <TooltipContent>{group.detail}</TooltipContent>
+      </Tooltip>
       <CollapsibleContent className="pl-5 pt-1">
         {members.length > SEARCH_THRESHOLD && (
           <Input
@@ -264,7 +278,18 @@ function EntryList({ title, entries }: { title: string; entries: Entry[] }) {
   );
 }
 
-function EntryLine({ entry }: { entry: Entry }) {
+/**
+ * Avatar and name. `focusable` (default) makes the name a keyboard tooltip
+ * trigger for its identifiers; pass false inside an interactive parent, which
+ * then owns focus and the tooltip.
+ */
+function EntryLine({
+  entry,
+  focusable = true,
+}: {
+  entry: Entry;
+  focusable?: boolean;
+}) {
   return (
     <>
       <span
@@ -277,18 +302,21 @@ function EntryLine({ entry }: { entry: Entry }) {
       >
         {entry.name.charAt(0).toUpperCase()}
       </span>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          {/* Focusable, so keyboard users can open the identifiers. */}
-          <span
-            tabIndex={0}
-            className="min-w-0 truncate text-sm rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            {entry.name}
-          </span>
-        </TooltipTrigger>
-        <TooltipContent>{entry.detail}</TooltipContent>
-      </Tooltip>
+      {focusable ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span
+              tabIndex={0}
+              className="min-w-0 truncate text-sm rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {entry.name}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>{entry.detail}</TooltipContent>
+        </Tooltip>
+      ) : (
+        <span className="min-w-0 truncate text-sm">{entry.name}</span>
+      )}
     </>
   );
 }
