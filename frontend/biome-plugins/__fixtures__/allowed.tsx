@@ -2,7 +2,9 @@ declare function t(key: string): string;
 declare function cn(...args: string[]): string;
 declare const x: string;
 declare const items: string[];
-declare function Foo(): null;
+function Foo() {
+  return null;
+}
 
 export function Allowed() {
   return (

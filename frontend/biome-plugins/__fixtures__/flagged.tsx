@@ -1,4 +1,6 @@
-declare function Field(props: { label: string }): null;
+function Field(_props: { label: string }) {
+  return null;
+}
 declare const ok: boolean;
 declare const err: boolean;
 

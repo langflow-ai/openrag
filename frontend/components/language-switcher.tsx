@@ -18,13 +18,17 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useIsCloudBrand } from "@/contexts/brand-context";
 import { setUserLocale } from "@/i18n/actions";
-import { isLocale, type Locale } from "@/i18n/locales";
+import { isLocale, LOCALES, type Locale } from "@/i18n/locales";
 import { useEnabledLocales } from "./i18n-provider";
 
-function languageName(locale: Locale) {
+// Each language's name in its own language ("English", "Français"), built once
+// because Intl.DisplayNames is expensive to construct.
+const LANGUAGE_NAMES = {} as Record<Locale, string>;
+for (const locale of LOCALES) {
   const name =
     new Intl.DisplayNames([locale], { type: "language" }).of(locale) ?? locale;
-  return name.charAt(0).toLocaleUpperCase(locale) + name.slice(1);
+  LANGUAGE_NAMES[locale] =
+    name.charAt(0).toLocaleUpperCase(locale) + name.slice(1);
 }
 
 function useLanguageChoice() {
@@ -56,7 +60,7 @@ function LanguageRadioItems() {
     <DropdownMenuRadioGroup value={current} onValueChange={choose}>
       {locales.map((l) => (
         <DropdownMenuRadioItem key={l} value={l}>
-          {languageName(l)}
+          {LANGUAGE_NAMES[l]}
         </DropdownMenuRadioItem>
       ))}
     </DropdownMenuRadioGroup>

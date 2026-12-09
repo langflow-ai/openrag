@@ -1,7 +1,7 @@
 "use client";
 
 import { NextIntlClientProvider } from "next-intl";
-import { createContext, type ReactNode, useContext } from "react";
+import { createContext, type ReactNode, use } from "react";
 import type { Messages } from "@/i18n/load-messages";
 import { DEFAULT_LOCALE, type Locale } from "@/i18n/locales";
 
@@ -28,5 +28,5 @@ export function I18nProvider({
 }
 
 export function useEnabledLocales(): Locale[] {
-  return useContext(EnabledLocalesContext);
+  return use(EnabledLocalesContext);
 }
