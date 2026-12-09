@@ -15,6 +15,7 @@ import OpenShiftAILogo from "@/components/icons/openshift-ai-logo";
 import {
   canRemoveProvider,
   EMBEDDING_PROVIDER_ORDER,
+  getFallbackModels,
   getModelLogo,
   getProviderChrome,
   isProviderConfigured,
@@ -204,5 +205,15 @@ describe("requiresExplicitModelSelection", () => {
     assert.equal(requiresExplicitModelSelection("openai"), false);
     assert.equal(requiresExplicitModelSelection("anthropic"), false);
     assert.equal(requiresExplicitModelSelection(undefined), false);
+  });
+});
+
+describe("getFallbackModels", () => {
+  // Anthropic retired claude-sonnet-4-5-20250929 (and the undated alias) on
+  // 30 Nov 2026; requests to it now return 404 not_found_error (#2634).
+  it("does not offer retired Anthropic models", () => {
+    const values = getFallbackModels("anthropic").language.map((m) => m.value);
+    assert.ok(!values.some((value) => value.startsWith("claude-sonnet-4-5")));
+    assert.ok(values.includes("claude-sonnet-5-5"));
   });
 });

@@ -660,7 +660,7 @@ llmProviders:
 # ============================================================================
 appConfig:
   agent:
-    llmModel: "claude-sonnet-4-5-20250929"
+    llmModel: "claude-sonnet-5-5"
     llmProvider: "anthropic"
     # System prompt can be customized here
     systemPrompt: ""                      # Leave empty to use default
