@@ -35,11 +35,15 @@
  * Provider state resolves asynchronously (auth alone is three fetches), so the
  * first paint is always the loading state. Assert with `await screen.findBy…`
  * or `await waitFor(...)`, never a bare `getBy…` on the first tick.
+ *
+ * `I18nProvider` with English messages is always applied; override with
+ * `i18n: { locale, messages?, enabledLocales? }` (e.g. `await loadMessages("fr")`).
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type RenderOptions, render } from "@testing-library/react";
 import type { RequestHandler } from "msw";
 import type { ComponentType, ReactElement, ReactNode } from "react";
+import { I18nProvider } from "@/components/i18n-provider";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AuthProvider } from "@/contexts/auth-context";
 import { BrandProvider } from "@/contexts/brand-context";
@@ -48,7 +52,10 @@ import { ConsoleStatusProvider } from "@/contexts/console-status-context";
 import { KnowledgeFilterProvider } from "@/contexts/knowledge-filter-context";
 import { TaskProvider } from "@/contexts/task-context";
 import { UnsavedChangesProvider } from "@/contexts/unsaved-changes-context";
+import type { Messages } from "@/i18n/load-messages";
+import type { Locale } from "@/i18n/locales";
 import type { Brand } from "@/lib/brand";
+import en from "@/messages/en.json";
 import type { AuthScenario } from "@/test-utils/fixtures/auth";
 import { authHandlers } from "@/test-utils/msw/auth";
 import { server } from "@/test-utils/msw/server";
@@ -172,6 +179,12 @@ export interface ProviderOptions {
    */
   handlers?: RequestHandler[];
   queryClient?: QueryClient;
+  /**
+   * Locale, messages and enabled locales for `I18nProvider`. Defaults to
+   * English with only `en` enabled. For a non-English locale pass
+   * `messages: await loadMessages(locale)`.
+   */
+  i18n?: { locale: Locale; messages?: Messages; enabledLocales?: Locale[] };
 }
 
 interface RenderWithProvidersOptions
@@ -193,6 +206,7 @@ function applyProviderOptions({ auth, brand, handlers }: ProviderOptions) {
 function buildWrapper(
   queryClient: QueryClient,
   providers: ProviderName[] | "all",
+  i18n: ProviderOptions["i18n"] = { locale: "en" },
 ) {
   const active = resolveProviders(
     providers === "all" ? PROVIDER_ORDER : providers,
@@ -210,7 +224,15 @@ function buildWrapper(
     }, children);
 
     return (
-      <QueryClientProvider client={queryClient}>{tree}</QueryClientProvider>
+      <QueryClientProvider client={queryClient}>
+        <I18nProvider
+          locale={i18n.locale}
+          messages={i18n.messages ?? en}
+          enabledLocales={i18n.enabledLocales ?? ["en"]}
+        >
+          {tree}
+        </I18nProvider>
+      </QueryClientProvider>
     );
   };
 }
@@ -229,6 +251,7 @@ export function renderWithProviders(
     auth,
     brand,
     handlers,
+    i18n,
     ...options
   }: RenderWithProvidersOptions = {},
 ) {
@@ -237,7 +260,7 @@ export function renderWithProviders(
   return {
     queryClient,
     ...render(ui, {
-      wrapper: buildWrapper(queryClient, providers),
+      wrapper: buildWrapper(queryClient, providers, i18n),
       ...options,
     }),
   };
@@ -265,6 +288,7 @@ export function createQueryWrapper(
   return buildWrapper(
     opts.queryClient ?? createTestQueryClient(),
     opts.providers ?? [],
+    opts.i18n,
   );
 }
 

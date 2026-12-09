@@ -1,0 +1,25 @@
+{
+  "common": {},
+  "settings": {
+    "nav": {
+      "connectors": "Connectors",
+      "providers": "Providers",
+      "ingestion": "Ingestion",
+      "agent": "Agent",
+      "advanced": "Advanced",
+      "apiKeys": "API Keys",
+      "connectorAccess": "Connector Settings"
+    }
+  },
+  "userNav": {
+    "signIn": "Sign In",
+    "version": "Version",
+    "versionValue": "v{version}",
+    "theme": "Theme",
+    "language": "Language",
+    "logout": "Logout",
+    "toggleTheme": "Toggle theme",
+    "changeLanguage": "Change language",
+    "changeLanguageFailed": "Couldn't change the language. Try again."
+  }
+}

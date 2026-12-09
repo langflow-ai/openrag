@@ -83,6 +83,22 @@ There is deliberately **no global coverage threshold** (overall is ~5%). A globa
 
 Design notes and phased rollout: `local/plans/frontend-testing-foundation.md`.
 
+## UI text and translations
+
+The frontend uses `next-intl` with no URL locale prefix; the locale comes from the `NEXT_LOCALE` cookie.
+
+- Add user-visible strings to `frontend/messages/en.json`, under a namespace per feature (`settings.nav`, `userNav`, …). `en.json` is the source of truth.
+- Read them with `useTranslations("namespace")` in client components and `getTranslations` in server components. Do not hard-code UI text in JSX.
+- `app/settings/_components/settings-nav.tsx` is the reference conversion; copy its pattern. In tests, pass `i18n: { locale, messages, enabledLocales }` to `renderWithProviders`.
+- A Biome GritQL plugin (`frontend/biome-plugins/no-literal-ui-text.grit`) flags literal text in JSX. It is applied through an override in `frontend/biome.json`, which excludes files that are not yet converted. When you convert a file, remove it from that list (regenerate with `node scripts/list-untranslated-files.mjs`) so the list only shrinks.
+- Messages are ICU: `"versionValue": "v{version}"` is read as `t("versionValue", { version })`. Use `{count, plural, one {# file} other {# files}}` for plurals and `t.rich` for embedded markup.
+- `app/global-error.tsx` renders its own `<html>` outside the provider, so never call `useTranslations` there.
+- When you convert a component, switch its test from plain RTL `render` to `renderWithProviders`; without the provider the translation hooks throw.
+- The lint rule only sees JSX text and the `placeholder`, `title`, `label`, `aria-label` and `alt` props (string, template or ternary/`&&` forms). Strings outside JSX (toasts, module constants, aria text built in code) are not linted, so convert them by hand.
+- When a module-level table holds labels, store a message key, not text, and type the field as in `settings-nav.tsx` (`keyof Messages["settings"]["nav"]`).
+- `npm run i18n:check` (also a CI job) reports keys missing from other locales as warnings and fails on keys that are not in `en.json`.
+- `OPENRAG_UI_LOCALES` (comma-separated, default `en`) sets which locales the language switcher offers. It is read on the server at request time. `fr` stays hidden until it is listed, and should not be enabled by default until the French translation is complete.
+
 ## Operational constraints
 
 **Single-worker only (until Redis cache lands).** The RBAC permission cache and OAuth-subject→DB-id cache are both per-process (`cachetools.TTLCache`). Running with multiple uvicorn workers or multiple helm replicas means a role grant or revoke takes effect in only one process; the others serve stale permissions for up to `OPENRAG_PERM_CACHE_TTL` seconds (default 60). The startup event in `src/main.py` enforces `UVICORN_WORKERS<=1` and `CACHE_BACKEND=memory` and hard-fails otherwise. To horizontally scale, swap the cache to Redis first.

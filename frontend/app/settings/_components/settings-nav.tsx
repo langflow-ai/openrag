@@ -1,33 +1,45 @@
 "use client";
 
+// Reference pattern for converting components to next-intl: keys live in messages/en.json under settings.nav.
+// Use const t = useTranslations("settings.nav") then t(key). Keys are typed from
+// en.json, so a typo fails tsc.
+
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { useGetSettingsQuery } from "@/app/api/queries/useGetSettingsQuery";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/settings-tabs";
 import { useAuth } from "@/contexts/auth-context";
 import { useIsCloudBrand } from "@/contexts/brand-context";
 import { useSettingsTabAccess } from "@/hooks/use-permissions";
+import type { Messages } from "@/i18n/load-messages";
 import {
   canAccessConnectorAccessTab,
   canShowRbacGatedSettingsTab,
 } from "@/lib/brand";
 import { cn } from "@/lib/utils";
 
+type NavLabelKey = keyof Messages["settings"]["nav"];
+
 const TABS = [
-  { value: "connectors", label: "Connectors" },
-  { value: "providers", label: "Providers", perm: "providers:write" },
-  { value: "ingestion", label: "Ingestion", perm: "config:write" },
-  { value: "agent", label: "Agent", perm: "config:write" },
-  { value: "advanced", label: "Advanced", perm: "config:write" },
-  { value: "api-keys", label: "API Keys", apiKeysTab: true },
+  { value: "connectors", labelKey: "connectors" },
+  { value: "providers", labelKey: "providers", perm: "providers:write" },
+  { value: "ingestion", labelKey: "ingestion", perm: "config:write" },
+  { value: "agent", labelKey: "agent", perm: "config:write" },
+  { value: "advanced", labelKey: "advanced", perm: "config:write" },
+  { value: "api-keys", labelKey: "apiKeys", apiKeysTab: true },
   {
     value: "connector-access",
-    label: "Connector Settings",
+    labelKey: "connectorAccess",
     perm: "connectors:manage:access",
   },
-] as const;
+] as const satisfies readonly ({ labelKey: NavLabelKey } & Record<
+  string,
+  unknown
+>)[];
 
 export function SettingsNav() {
+  const t = useTranslations("settings.nav");
   const pathname = usePathname();
   const { isAuthenticated, isNoAuthMode, isIbmAuthMode } = useAuth();
   const isCloudBrand = useIsCloudBrand();
@@ -64,7 +76,7 @@ export function SettingsNav() {
             asChild
             className={cn(!isCloudBrand && "p-3 rounded-full")}
           >
-            <Link href={`/settings/${tab.value}`}>{tab.label}</Link>
+            <Link href={`/settings/${tab.value}`}>{t(tab.labelKey)}</Link>
           </TabsTrigger>
         ))}
       </TabsList>

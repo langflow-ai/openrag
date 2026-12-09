@@ -1,0 +1,113 @@
+"use client";
+
+import { Globe } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { useLocale, useTranslations } from "next-intl";
+import { useTransition } from "react";
+import { toast } from "sonner";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { useIsCloudBrand } from "@/contexts/brand-context";
+import { setUserLocale } from "@/i18n/actions";
+import { isLocale, type Locale } from "@/i18n/locales";
+import { useEnabledLocales } from "./i18n-provider";
+
+function languageName(locale: Locale) {
+  const name =
+    new Intl.DisplayNames([locale], { type: "language" }).of(locale) ?? locale;
+  return name.charAt(0).toLocaleUpperCase(locale) + name.slice(1);
+}
+
+function useLanguageChoice() {
+  const locales = useEnabledLocales();
+  const current = useLocale();
+  const router = useRouter();
+  const t = useTranslations("userNav");
+  const [, startTransition] = useTransition();
+
+  const choose = (value: string) => {
+    if (!isLocale(value) || value === current) return;
+    startTransition(async () => {
+      try {
+        await setUserLocale(value);
+      } catch {
+        toast.error(t("changeLanguageFailed"));
+        return;
+      }
+      router.refresh();
+    });
+  };
+
+  return { locales, current, choose };
+}
+
+function LanguageRadioItems() {
+  const { locales, current, choose } = useLanguageChoice();
+  return (
+    <DropdownMenuRadioGroup value={current} onValueChange={choose}>
+      {locales.map((l) => (
+        <DropdownMenuRadioItem key={l} value={l}>
+          {languageName(l)}
+        </DropdownMenuRadioItem>
+      ))}
+    </DropdownMenuRadioGroup>
+  );
+}
+
+export function LanguageSubmenu() {
+  const t = useTranslations("userNav");
+  const locales = useEnabledLocales();
+  if (locales.length < 2) return null;
+
+  return (
+    <>
+      <DropdownMenuSub>
+        <DropdownMenuSubTrigger className="flex items-center justify-between pl-3 pr-2 h-9">
+          <span className="text-sm">{t("language")}</span>
+        </DropdownMenuSubTrigger>
+        <DropdownMenuSubContent>
+          <LanguageRadioItems />
+        </DropdownMenuSubContent>
+      </DropdownMenuSub>
+      <DropdownMenuSeparator className="m-0" />
+    </>
+  );
+}
+
+export function LanguageMenuButton() {
+  const t = useTranslations("userNav");
+  const locales = useEnabledLocales();
+  const isCloudBrand = useIsCloudBrand();
+  if (locales.length < 2) return null;
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          aria-label={t("changeLanguage")}
+          className="flex justify-center items-center h-8 w-8 rounded-md hover:bg-muted"
+        >
+          <Globe
+            size={16}
+            className={
+              isCloudBrand ? "text-foreground" : "text-muted-foreground"
+            }
+          />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <LanguageRadioItems />
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
