@@ -149,7 +149,6 @@
         "!components/knowledge-search-input.tsx",
         "!components/knowledge-search-toolbar.tsx",
         "!components/layout-wrapper.tsx",
-        "!components/models/capability-strip.tsx",
         "!components/models/model-features.tsx",
         "!components/models/model-selector.tsx",
         "!components/models/rhoai-credential-sections.tsx",

@@ -1,4 +1,4 @@
-import { renderHook, screen } from "@testing-library/react";
+import { act, renderHook, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +8,11 @@ import type { Locale } from "@/i18n/locales";
 import en from "@/messages/en.json";
 import { renderWithProviders } from "@/test-utils/render";
 import { mockRouter } from "@/test-utils/router";
-import { I18nProvider, useEnabledLocales } from "./i18n-provider";
+import {
+  I18nProvider,
+  useEnabledLocales,
+  usePendingLocale,
+} from "./i18n-provider";
 import { LanguageMenuButton, LanguageSubmenu } from "./language-switcher";
 import { DropdownMenu, DropdownMenuContent } from "./ui/dropdown-menu";
 
@@ -77,6 +81,29 @@ describe("LanguageMenuButton failures and no-ops", () => {
     expect(mockRouter.refresh).not.toHaveBeenCalled();
   });
 
+  it("applies a newer selection made while an earlier change is pending", async () => {
+    const user = userEvent.setup();
+    // The first change never settles, so the page never refreshes to fr.
+    vi.mocked(setUserLocale).mockReturnValueOnce(new Promise(() => {}));
+    renderWithProviders(<LanguageMenuButton />, { i18n: both });
+
+    const trigger = screen.getByRole("button", { name: "Change language" });
+    await user.click(trigger);
+    await user.click(
+      await screen.findByRole("menuitemradio", { name: "Français" }),
+    );
+
+    // The menu closed on selection; reopening shows the pending choice.
+    await user.click(trigger);
+    expect(
+      await screen.findByRole("menuitemradio", { name: "Français" }),
+    ).toBeChecked();
+    await user.click(screen.getByRole("menuitemradio", { name: "English" }));
+
+    expect(vi.mocked(setUserLocale).mock.calls).toEqual([["fr"], ["en"]]);
+    await vi.waitFor(() => expect(mockRouter.refresh).toHaveBeenCalled());
+  });
+
   it("does nothing when re-selecting the current locale", async () => {
     const user = userEvent.setup();
     renderWithProviders(<LanguageMenuButton />, { i18n: both });
@@ -123,5 +150,30 @@ describe("useEnabledLocales", () => {
       ),
     });
     expect(result.current).toEqual(["en", "fr"]);
+  });
+});
+
+describe("usePendingLocale", () => {
+  it("clears the pending choice once the provider receives a new locale", async () => {
+    const fr = await loadMessages("fr");
+    let locale: Locale = "en";
+    const { result, rerender } = renderHook(() => usePendingLocale(), {
+      wrapper: ({ children }) => (
+        <I18nProvider
+          locale={locale}
+          messages={locale === "fr" ? fr : en}
+          enabledLocales={["en", "fr"]}
+        >
+          {children}
+        </I18nProvider>
+      ),
+    });
+
+    act(() => result.current[1]("fr"));
+    expect(result.current[0]).toBe("fr");
+
+    locale = "fr";
+    rerender();
+    expect(result.current[0]).toBeNull();
   });
 });

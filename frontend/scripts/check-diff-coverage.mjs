@@ -35,7 +35,7 @@ const COVERAGE_FILE = path.resolve("coverage/lcov.info");
 
 /** Source files we gate on. Mirrors coverage.include in vitest.config.mts. */
 const INCLUDED =
-  /^(app|components|contexts|hooks|lib|enhancements)\/.*\.(ts|tsx)$/;
+  /^(app|components|contexts|hooks|lib|enhancements|i18n)\/.*\.(ts|tsx)$/;
 /**
  * Never gate on these: tests themselves, types, Next route plumbing, and the
  * pure presentational SVG wrappers under components/icons/. Mirrors

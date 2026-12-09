@@ -1,8 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { getEnabledLocales } from "./locales";
 
 describe("getEnabledLocales", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
   it("defaults to English only", () => {
+    // Passing undefined falls back to the env var, so make sure it is unset.
+    vi.stubEnv("OPENRAG_UI_LOCALES", undefined);
     expect(getEnabledLocales(undefined)).toEqual(["en"]);
     expect(getEnabledLocales("")).toEqual(["en"]);
   });

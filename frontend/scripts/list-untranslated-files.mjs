@@ -27,6 +27,23 @@ export function toExcludeGlob(relativePath) {
   return `!${posixPath.replace(/[\\[\]{}*?]/g, "\\$&")}`;
 }
 
+/**
+ * Turns Biome's JSON report into the sorted, de-duplicated exclude globs for
+ * the files that have plugin diagnostics. Diagnostic paths may be absolute or
+ * relative to the frontend dir.
+ */
+export function excludeGlobsFromReport(reportJson, frontendDir) {
+  const { diagnostics } = JSON.parse(reportJson);
+  const files = new Set(
+    diagnostics
+      .filter((d) => d.category === "plugin")
+      .map((d) =>
+        path.relative(frontendDir, path.resolve(frontendDir, d.location.path)),
+      ),
+  );
+  return [...files].sort().map(toExcludeGlob);
+}
+
 function listUntranslatedFiles() {
   const frontendDir = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
@@ -89,14 +106,8 @@ function listUntranslatedFiles() {
       if (!stdout) throw error;
     }
 
-    const { diagnostics } = JSON.parse(stdout);
-    const files = new Set(
-      diagnostics
-        .filter((d) => d.category === "plugin")
-        .map((d) => path.relative(frontendDir, d.location.path)),
-    );
-    for (const file of [...files].sort()) {
-      process.stdout.write(`${JSON.stringify(toExcludeGlob(file))},\n`);
+    for (const glob of excludeGlobsFromReport(stdout, frontendDir)) {
+      process.stdout.write(`${JSON.stringify(glob)},\n`);
     }
   } finally {
     rmSync(configDir, { recursive: true, force: true });

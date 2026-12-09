@@ -19,6 +19,7 @@ export function Flagged() {
       <Field label={"Lbl"} />
       <button type="button" title={ok ? "A" : "B"} />
       <input placeholder={`Search`} />
+      <p>{`Items: ${ok}`}</p>
     </div>
   );
 }

@@ -57,7 +57,7 @@ const pluginDiagnostics = (file: string) =>
 
 describe("no-literal-ui-text plugin", () => {
   it("flags hard-coded JSX text and string props", { timeout: 30_000 }, () => {
-    expect(pluginDiagnostics("flagged.tsx")).toHaveLength(14);
+    expect(pluginDiagnostics("flagged.tsx")).toHaveLength(15);
   });
 
   it("allows translated text, punctuation, and non-UI props", {

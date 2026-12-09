@@ -19,7 +19,7 @@ import {
 import { useIsCloudBrand } from "@/contexts/brand-context";
 import { setUserLocale } from "@/i18n/actions";
 import { isLocale, LOCALES, type Locale } from "@/i18n/locales";
-import { useEnabledLocales } from "./i18n-provider";
+import { useEnabledLocales, usePendingLocale } from "./i18n-provider";
 
 // Each language's name in its own language ("English", "Français"), built once
 // because Intl.DisplayNames is expensive to construct.
@@ -33,17 +33,25 @@ for (const locale of LOCALES) {
 
 function useLanguageChoice() {
   const locales = useEnabledLocales();
-  const current = useLocale();
+  const active = useLocale();
+  const [pending, setPending] = usePendingLocale();
   const router = useRouter();
   const t = useTranslations("userNav");
   const [, startTransition] = useTransition();
 
+  // Until the refresh lands, the last choice counts as the current one, so a
+  // newer choice made meanwhile is sent too. Server actions run one at a time,
+  // so the last choice is the cookie that sticks.
+  const current = pending ?? active;
+
   const choose = (value: string) => {
     if (!isLocale(value) || value === current) return;
+    setPending(value);
     startTransition(async () => {
       try {
         await setUserLocale(value);
       } catch {
+        setPending(null);
         toast.error(t("changeLanguageFailed"));
         return;
       }

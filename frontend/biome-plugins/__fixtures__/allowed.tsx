@@ -18,6 +18,10 @@ export function Allowed() {
       <span>{"-"}</span>
       <span>{x === "a" ? t("p") : t("q")}</span>
       <input placeholder={t("s")} title={x === "a" ? t("p") : t("q")} />
+      <span>{`${x}`}</span>
+      <span>{`${x} · ${items.length}`}</span>
+      <input title={`${x}-${items.length}`} />
+      <input placeholder={x === "a" ? `${x}` : `${items.length}`} />
     </div>
   );
 }
