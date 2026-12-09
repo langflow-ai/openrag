@@ -358,12 +358,13 @@ HTTP error responses raise typed exceptions, all extending `OpenRAGError`:
 | `ValidationError` | 400 |
 | `RateLimitError` | 429 |
 | `ServerError` | 5xx |
+| `OpenRAGError` (base class) | Any other 4xx, for example 408, 409, 413 or 422 |
 
 Some methods do not raise:
 
 - `client.knowledge_filters.get()` catches every error, including authentication and server errors, and returns `None`. A `None` result does not prove that the filter is missing.
 - `client.chat.delete()` returns `False` when the conversation is not found.
-- `client.documents.delete(filename)` returns `success=False` when the file is not found. With `filter_id`, HTTP error responses raise an `OpenRAGError` subclass, while connection failures and HTTP timeouts raise `httpx` exceptions (see below). In both cases, files deleted before the failure stay deleted.
+- `client.documents.delete(filename)` returns `success=False` when the file is not found. With `filter_id`, HTTP error responses raise `OpenRAGError` or one of its subclasses (see the table above), while connection failures and HTTP timeouts raise `httpx` exceptions (see below). In both cases, files deleted before the failure stay deleted.
 - `ingest()` and `wait_for_task()` return normally when the task fails. A task can also end as `"completed"` with some files failed, so check both `status` and `failed_files` (per-file detail is in `files`).
 
 Other exceptions, outside `OpenRAGError`:
