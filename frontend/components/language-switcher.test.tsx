@@ -79,6 +79,13 @@ describe("LanguageMenuButton failures and no-ops", () => {
       ),
     );
     expect(mockRouter.refresh).not.toHaveBeenCalled();
+
+    // The failed choice was the only one pending, so the menu shows the real
+    // locale again.
+    await user.click(screen.getByRole("button", { name: "Change language" }));
+    expect(
+      await screen.findByRole("menuitemradio", { name: "English" }),
+    ).toBeChecked();
   });
 
   it("applies a newer selection made while an earlier change is pending", async () => {
@@ -102,6 +109,36 @@ describe("LanguageMenuButton failures and no-ops", () => {
 
     expect(vi.mocked(setUserLocale).mock.calls).toEqual([["fr"], ["en"]]);
     await vi.waitFor(() => expect(mockRouter.refresh).toHaveBeenCalled());
+  });
+
+  it("keeps a newer pending choice when an older one for the same locale fails", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(toast, "error").mockImplementation(vi.fn());
+    let failFirst: (error: Error) => void = () => {};
+    vi.mocked(setUserLocale)
+      .mockReturnValueOnce(
+        new Promise((_, reject) => {
+          failFirst = reject;
+        }),
+      )
+      .mockReturnValue(new Promise(() => {}));
+    renderWithProviders(<LanguageMenuButton />, { i18n: both });
+
+    const trigger = screen.getByRole("button", { name: "Change language" });
+    const pick = async (name: string) => {
+      await user.click(trigger);
+      await user.click(await screen.findByRole("menuitemradio", { name }));
+    };
+    await pick("Français"); // A: fails below
+    await pick("English"); // B: pending
+    await pick("Français"); // C: pending, the latest choice
+
+    await act(async () => failFirst(new Error("boom")));
+
+    await user.click(trigger);
+    expect(
+      await screen.findByRole("menuitemradio", { name: "Français" }),
+    ).toBeChecked();
   });
 
   it("does nothing when re-selecting the current locale", async () => {
@@ -169,8 +206,8 @@ describe("usePendingLocale", () => {
       ),
     });
 
-    act(() => result.current[1]("fr"));
-    expect(result.current[0]).toBe("fr");
+    act(() => result.current[1]({ locale: "fr" }));
+    expect(result.current[0]).toEqual({ locale: "fr" });
 
     locale = "fr";
     rerender();

@@ -1,16 +1,29 @@
 "use client";
 
 import { NextIntlClientProvider } from "next-intl";
-import { createContext, type ReactNode, use, useState } from "react";
+import {
+  createContext,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+  use,
+  useState,
+} from "react";
 import type { Messages } from "@/i18n/load-messages";
 import { DEFAULT_LOCALE, type Locale } from "@/i18n/locales";
 
 const EnabledLocalesContext = createContext<Locale[]>([DEFAULT_LOCALE]);
 
-// The locale the user last chose while the page has not refreshed into it yet.
+/**
+ * One language choice. Each choice is a new object, and its identity is its
+ * ID: two choices of the same locale are still different choices.
+ */
+export type LocaleChoice = { locale: Locale };
+
+// The choice the user last made while the page has not refreshed into it yet.
 // Held here, above the menus, because menu content unmounts when it closes.
 const PendingLocaleContext = createContext<
-  [Locale | null, (locale: Locale | null) => void]
+  [LocaleChoice | null, Dispatch<SetStateAction<LocaleChoice | null>>]
 >([null, () => {}]);
 
 export function I18nProvider({
@@ -24,7 +37,7 @@ export function I18nProvider({
   enabledLocales: Locale[];
   children: ReactNode;
 }) {
-  const pending = useState<Locale | null>(null);
+  const pending = useState<LocaleChoice | null>(null);
   // A refresh delivered a locale, so the pending choice has landed (or been
   // superseded); stop overriding the real one.
   const [renderedLocale, setRenderedLocale] = useState(locale);

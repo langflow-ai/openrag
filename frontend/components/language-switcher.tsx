@@ -42,16 +42,18 @@ function useLanguageChoice() {
   // Until the refresh lands, the last choice counts as the current one, so a
   // newer choice made meanwhile is sent too. Server actions run one at a time,
   // so the last choice is the cookie that sticks.
-  const current = pending ?? active;
+  const current = pending?.locale ?? active;
 
   const choose = (value: string) => {
     if (!isLocale(value) || value === current) return;
-    setPending(value);
+    const choice = { locale: value };
+    setPending(choice);
     startTransition(async () => {
       try {
         await setUserLocale(value);
       } catch {
-        setPending(null);
+        // Only undo this choice; a newer one made meanwhile stays pending.
+        setPending((latest) => (latest === choice ? null : latest));
         toast.error(t("changeLanguageFailed"));
         return;
       }
