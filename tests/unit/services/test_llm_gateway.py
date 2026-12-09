@@ -1541,6 +1541,143 @@ def test_sanitise_messages_leaves_a_healthy_conversation_untouched():
     assert cleaned == messages
 
 
+def _tool_turn(content):
+    """An assistant tool call answered by a tool message carrying `content`."""
+    return [
+        {"role": "user", "content": "What are the unplayed PS5 titles?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "type": "function",
+                    "id": "call_1",
+                    "function": {"name": "search_documents", "arguments": '{"query": "PS5"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": content},
+    ]
+
+
+def test_sanitise_messages_sends_an_empty_tool_result_as_an_empty_json_list():
+    """A search matching nothing replays as `content: []`, which vLLM gpt-oss rejects.
+
+    It must not become `""`: gpt-oss reads an empty result as a tool that has
+    not answered yet and calls it again, so the turn ends with no answer.
+    """
+    from services import llm_gateway
+
+    messages = _tool_turn([])
+
+    cleaned, repairs = llm_gateway._sanitise_messages(messages)
+
+    assert cleaned[-1] == {"role": "tool", "tool_call_id": "call_1", "content": "[]"}
+    assert cleaned[-1]["content"] == llm_gateway.EMPTY_TOOL_RESULT_TEXT
+    assert cleaned[:-1] == messages[:-1]
+    # A valid shape rewritten for compatibility is not a malformed-call repair.
+    assert repairs == 0
+    # The caller's conversation is not edited in place.
+    assert messages[-1]["content"] == []
+
+
+def test_sanitise_messages_joins_text_parts_of_a_tool_result():
+    from services import llm_gateway
+
+    parts = [
+        {"type": "text", "text": "a"},
+        "b",
+        {"type": "text", "text": "c", "id": "block-1"},
+    ]
+
+    cleaned, repairs = llm_gateway._sanitise_messages(_tool_turn(parts))
+
+    assert cleaned[-1]["content"] == "abc"
+    assert repairs == 0
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": "x"}}],
+        [{"type": "text", "text": "a"}, 42],
+        [{"type": "text", "text": None}],
+        [{"type": "text", "text": "a", "cache_control": {"type": "ephemeral"}}],
+        [
+            {"type": "text", "text": "a"},
+            {"type": "text", "text": "b", "cache_control": {"type": "ephemeral"}},
+        ],
+    ],
+    ids=["image-part", "non-dict-part", "non-string-text", "cache-control", "mixed-cache-control"],
+)
+def test_sanitise_messages_leaves_a_tool_result_with_non_text_parts_unchanged(content):
+    """Joining would lose whatever is not text, so the provider gets it as sent."""
+    from services import llm_gateway
+
+    cleaned, repairs = llm_gateway._sanitise_messages(_tool_turn(content))
+
+    assert cleaned[-1]["content"] == content
+    assert repairs == 0
+
+
+@pytest.mark.parametrize("content", ["result", "", None, {"type": "text", "text": "a"}, 7])
+def test_tool_content_as_text_leaves_anything_but_a_list_alone(content):
+    from services import llm_gateway
+
+    assert llm_gateway._tool_content_as_text(content) is None
+
+
+def test_sanitise_messages_does_not_flatten_non_tool_messages():
+    """Only tool results are rewritten; user and assistant content parts are valid as sent."""
+    from services import llm_gateway
+
+    messages = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+
+    cleaned, repairs = llm_gateway._sanitise_messages(messages)
+
+    assert cleaned == messages
+    assert repairs == 0
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_sends_an_empty_tool_result_as_json_text_upstream(monkeypatch):
+    """Regression for the empty Knowledge filter on RHOAI gpt-oss: the fix must reach the wire."""
+    captured = {}
+
+    async def fake_acompletion(**kwargs):
+        captured.update(kwargs)
+        return {"id": "1", "choices": [{"message": {"role": "assistant", "content": "none"}}]}
+
+    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
+
+    await chat_completions(
+        {"model": "gpt-4o-mini", "messages": _tool_turn([])},
+        config=_config(),
+    )
+
+    assert captured["messages"][-1] == {"role": "tool", "tool_call_id": "call_1", "content": "[]"}
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_keeps_tool_result_cache_control_upstream(monkeypatch):
+    """A part's `cache_control` is an Anthropic prompt-cache breakpoint: it must reach LiteLLM."""
+    captured = {}
+
+    async def fake_acompletion(**kwargs):
+        captured.update(kwargs)
+        return {"id": "1", "choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
+    parts = [{"type": "text", "text": "hit", "cache_control": {"type": "ephemeral"}}]
+
+    await chat_completions(
+        {"model": "gpt-4o-mini", "messages": _tool_turn(parts)},
+        config=_config(),
+    )
+
+    assert captured["messages"][-1]["content"] == parts
+
+
 @pytest.mark.asyncio
 async def test_chat_completions_sends_the_sanitised_conversation_upstream(monkeypatch):
     """The repair has to reach the wire, not just exist as a helper."""
