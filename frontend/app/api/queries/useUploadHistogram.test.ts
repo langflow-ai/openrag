@@ -42,10 +42,30 @@ describe("useUploadHistogram", () => {
     expect(url.searchParams.getAll("mimetype")).toEqual(["application/pdf"]);
     expect(url.searchParams.getAll("owner")).toEqual(["u1", "u2"]);
     expect(url.searchParams.getAll("data_sources")).toEqual(["a.pdf"]);
+    expect(url.searchParams.has("filter_id")).toBe(false);
     expect(result.current.data).toEqual({
       total: 3,
       days: { "2024-06-01": 3 },
     });
+  });
+
+  it("scopes by the saved filter when one is given", async () => {
+    let capturedUrl: string | undefined;
+    const { result } = renderHook(
+      () => useUploadHistogram({ ...baseParams, filterId: "legal" }),
+      {
+        wrapper: createQueryWrapper({
+          handlers: [
+            http.get("/api/files/upload-histogram", ({ request }) => {
+              capturedUrl = request.url;
+              return HttpResponse.json({ total: 1, days: {} });
+            }),
+          ],
+        }),
+      },
+    );
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(new URL(capturedUrl!).searchParams.get("filter_id")).toBe("legal");
   });
 
   it("defaults missing fields", async () => {

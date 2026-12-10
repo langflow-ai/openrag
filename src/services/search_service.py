@@ -59,6 +59,8 @@ _SEARCH_FILTER_FIELDS = {
     "connector_types": "connector_type",
     "document_ids": "document_id",
     "web_source_ids": "web_source_id",
+    # Collection membership written by services.collection_membership.
+    "labels": "labels",
 }
 _MAPPING_COMPATIBLE_FILTER_FIELDS = {"web_source_id"}
 _CHUNK_SEARCH_EXCLUDED_RECORD_KINDS = {"web_source", "web_page_manifest"}

@@ -95,6 +95,7 @@ export function KnowledgeSearchInput({
   const suggestions = useSearchSuggestionsBox({
     query: inputValue,
     filters: suggestionFilters,
+    filterId: parsedFilterData?.filterId,
     scoreThreshold: parsedFilterData?.scoreThreshold,
     enabled: !controlled,
     onPickSuggestion: (text) => {

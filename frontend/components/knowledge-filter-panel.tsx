@@ -1,6 +1,6 @@
 "use client";
 
-import { RefreshCw, X } from "lucide-react";
+import { Library, RefreshCw, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useCreateFilter } from "@/app/api/mutations/useCreateFilter";
 import { useDeleteFilter } from "@/app/api/mutations/useDeleteFilter";
@@ -37,6 +37,7 @@ import type { FilterColor, IconKey } from "@/lib/filter-constants";
 import {
   extensionMimetypes,
   filterRestrictsChat,
+  isCollectionFilter,
 } from "@/lib/filter-normalization";
 import {
   applySelection,
@@ -231,7 +232,10 @@ export function KnowledgeFilterPanel() {
       created_before: dateDraft.createdBefore,
     }),
   };
-  const draftRestrictsChat = filterRestrictsChat(draftFilters);
+  // Membership isn't edited here, and the save leaves `labels` out so the
+  // server keeps the stored value. It still restricts chat, so count it.
+  const isCollection = isCollectionFilter(parsedFilterData.filters);
+  const draftRestrictsChat = isCollection || filterRestrictsChat(draftFilters);
 
   const indexedTypeLabels = new Map(
     (availableFacets.document_types || []).map((bucket) => [
@@ -443,6 +447,18 @@ export function KnowledgeFilterPanel() {
 
           {/* Filter Dropdowns */}
           <div className="space-y-4">
+            {isCollection && (
+              <div className="flex items-start gap-2 rounded-md border bg-muted/40 p-3 text-xs text-muted-foreground">
+                <Library className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <p>
+                  <span className="font-medium text-foreground">
+                    Collection.
+                  </span>{" "}
+                  This filter covers only documents added to this filter through
+                  the API. The conditions below narrow it further.
+                </p>
+              </div>
+            )}
             <div className="space-y-2">
               <MultiSelect
                 options={sourceOptions}

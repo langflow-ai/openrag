@@ -22,6 +22,8 @@ export interface NudgeQueryParams {
   filters?: NudgeFilters;
   limit?: number;
   scoreThreshold?: number;
+  /** Saved filter whose full scope (including collection membership) the server applies. */
+  filterId?: string;
 }
 
 export const useGetNudgesQuery = (
@@ -31,7 +33,7 @@ export const useGetNudgesQuery = (
     "queryKey" | "queryFn"
   >,
 ) => {
-  const { chatId, filters, limit, scoreThreshold } = params ?? {};
+  const { chatId, filters, limit, scoreThreshold, filterId } = params ?? {};
   const queryClient = useQueryClient();
   const { isOnboardingComplete } = useChat();
 
@@ -45,7 +47,7 @@ export const useGetNudgesQuery = (
 
   function cancel() {
     queryClient.removeQueries({
-      queryKey: ["nudges", chatId, filters, limit, scoreThreshold],
+      queryKey: ["nudges", chatId, filters, limit, scoreThreshold, filterId],
     });
   }
 
@@ -58,6 +60,7 @@ export const useGetNudgesQuery = (
         filters?: NudgeFilters;
         limit?: number;
         score_threshold?: number;
+        filter_id?: string;
       } = {};
 
       if (filters) {
@@ -65,6 +68,9 @@ export const useGetNudgesQuery = (
       }
       if (limit !== undefined) {
         requestBody.limit = limit;
+      }
+      if (filterId) {
+        requestBody.filter_id = filterId;
       }
       if (scoreThreshold !== undefined) {
         requestBody.score_threshold = scoreThreshold;
@@ -99,7 +105,7 @@ export const useGetNudgesQuery = (
 
   const { data, isLoading, isError, error, refetch, isFetching } = useQuery(
     {
-      queryKey: ["nudges", chatId, filters, limit, scoreThreshold],
+      queryKey: ["nudges", chatId, filters, limit, scoreThreshold, filterId],
       queryFn: getNudges,
       staleTime: 10000, // Consider data fresh for 10 seconds to prevent rapid refetching
       networkMode: "always", // Ensure requests can be cancelled

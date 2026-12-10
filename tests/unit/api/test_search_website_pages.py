@@ -360,3 +360,29 @@ async def test_website_rows_carry_the_manifest_indexed_time():
 
     assert _website_page_chunk(page)["indexed_time"] == "2026-10-08T10:00:00Z"
     assert _website_source_chunk(source, {})["indexed_time"] == "2026-10-07T09:00:00Z"
+
+
+@pytest.mark.asyncio
+async def test_website_page_search_keeps_only_collection_members(monkeypatch):
+    source = {"id": "source-1", "owner_id": "user-1"}
+    manifests = [
+        {"web_source_id": "source-1", "web_page_id": "page-in", "content_document_id": "doc-in"},
+        {"web_source_id": "source-1", "web_page_id": "page-out", "content_document_id": "doc-out"},
+    ]
+    monkeypatch.setattr(search_api, "get_source_manifest", AsyncMock(return_value=source))
+    monkeypatch.setattr(search_api, "list_page_manifests", AsyncMock(return_value=manifests))
+    search = AsyncMock(return_value={"results": [{"web_page_id": "page-in"}]})
+    search_service = type("SearchService", (), {"search": search})()
+
+    result = await _website_page_search_result(
+        SearchBody(
+            query="*",
+            filters={"web_source_ids": ["source-1"], "labels": ["collection:legal"]},
+            resultMode="website_pages",
+        ),
+        type("User", (), {"user_id": "user-1", "jwt_token": None})(),
+        search_service,
+    )
+
+    assert [row["document_id"] for row in result["results"]] == ["doc-in"]
+    assert search.await_args.kwargs["filters"]["labels"] == ["collection:legal"]

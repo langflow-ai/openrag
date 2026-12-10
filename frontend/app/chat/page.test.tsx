@@ -14,6 +14,7 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
 import { useState } from "react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "@/lib/api-client";
 import { authPresets, makeUser, withAuth } from "@/test-utils/fixtures/auth";
@@ -527,6 +528,64 @@ describe("ChatPage — coverage for diff-flagged lines", () => {
     });
   });
 
+  describe("deleted conversation filter", () => {
+    const deleted = {
+      id: "f1",
+      name: "Legal",
+      description: "",
+      query_data: JSON.stringify({ filters: { labels: ["collection:f1"] } }),
+      owner: "me",
+      created_at: "",
+      updated_at: "1",
+    };
+
+    it("clears the filter and tells the user when it was deleted", async () => {
+      vi.useRealTimers();
+      const info = vi.spyOn(toast, "info");
+      chatFilterState.conversationFilter = deleted;
+      renderWithProviders(<ProtectedChatPage />, {
+        providers: ["auth"],
+        auth: authPresets.noAuthMode,
+        handlers: [
+          http.get("/api/knowledge-filter/f1", () =>
+            HttpResponse.json(
+              { success: false, error: "Knowledge filter not found" },
+              { status: 404 },
+            ),
+          ),
+        ],
+      });
+
+      await waitFor(() =>
+        expect(chatFilterState.setConversationFilter).toHaveBeenCalledWith(
+          null,
+        ),
+      );
+      expect(info).toHaveBeenCalledWith(expect.stringContaining('"Legal"'));
+      info.mockRestore();
+    });
+
+    it("keeps the filter when the lookup fails for another reason", async () => {
+      vi.useRealTimers();
+      let fetched = false;
+      chatFilterState.conversationFilter = deleted;
+      renderWithProviders(<ProtectedChatPage />, {
+        providers: ["auth"],
+        auth: authPresets.noAuthMode,
+        handlers: [
+          http.get("/api/knowledge-filter/f1", () => {
+            fetched = true;
+            return new HttpResponse(null, { status: 500 });
+          }),
+        ],
+      });
+
+      await waitFor(() => expect(fetched).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(chatFilterState.setConversationFilter).not.toHaveBeenCalled();
+    });
+  });
+
   describe("switching conversations", () => {
     it("clears the loading state after the render, not during it", () => {
       // `loading` belongs to ChatProvider, so the setter must update a parent
@@ -616,6 +675,60 @@ describe("ChatPage — coverage for diff-flagged lines", () => {
 
       expect(sendStreamingMessageMock).not.toHaveBeenCalled();
       expect(chatFilterState.setLoading).toHaveBeenLastCalledWith(false);
+    });
+
+    it("sends without the filter when it is cleared while the send loads it", async () => {
+      vi.useRealTimers();
+      let releaseFilter: () => void = () => {};
+      const filterHeld = new Promise<void>((resolve) => {
+        releaseFilter = resolve;
+      });
+      const filter = {
+        id: "f1",
+        name: "held",
+        description: "",
+        query_data: JSON.stringify({ filters: { data_sources: ["a.txt"] } }),
+        owner: "me",
+        created_at: "",
+        updated_at: "1",
+      };
+      const changed = {
+        ...filter,
+        query_data: JSON.stringify({ filters: { data_sources: ["b.txt"] } }),
+      };
+      chatFilterState.conversationFilter = filter;
+      const { rerender } = renderWithProviders(<ProtectedChatPage />, {
+        providers: ["auth"],
+        auth: authPresets.noAuthMode,
+        handlers: [
+          http.get("/api/knowledge-filter/f1", async () => {
+            await filterHeld;
+            return HttpResponse.json({ success: true, filter: changed });
+          }),
+        ],
+      });
+
+      fireEvent.change(await screen.findByRole("textbox"), {
+        target: { value: "what is in the file?" },
+      });
+      await act(async () => {
+        void chatCallbacks.onSubmit?.({ preventDefault() {} });
+      });
+
+      chatFilterState.conversationFilter = null;
+      rerender(<ProtectedChatPage />);
+      await act(async () => {
+        releaseFilter();
+      });
+
+      await waitFor(() => expect(sendStreamingMessageMock).toHaveBeenCalled());
+      const sent = sendStreamingMessageMock.mock.calls.at(-1)?.[0];
+      expect(sent.filter_id).toBeUndefined();
+      expect(sent.filters).toBeUndefined();
+      // The cleared filter is not put back.
+      expect(chatFilterState.setConversationFilter).not.toHaveBeenCalledWith(
+        changed,
+      );
     });
   });
 });

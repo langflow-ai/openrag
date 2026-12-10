@@ -49,6 +49,24 @@ describe("useListFiles", () => {
     );
   });
 
+  it("sends filter_id when a saved filter scopes the list", async () => {
+    let capturedUrl: string | undefined;
+    server.use(
+      http.get("/api/files", ({ request }) => {
+        capturedUrl = request.url;
+        return HttpResponse.json(makeFileResponse());
+      }),
+    );
+
+    const { result } = renderHook(() => useListFiles({ filterId: "legal" }), {
+      wrapper: createQueryWrapper(),
+    });
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(new URL(capturedUrl!).searchParams.get("filter_id")).toBe("legal");
+  });
+
   it("sends created_before param when createdBefore is provided", async () => {
     let capturedUrl: string | undefined;
     server.use(

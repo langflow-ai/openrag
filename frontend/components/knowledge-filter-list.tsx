@@ -10,6 +10,7 @@ import {
   type IconKey,
   iconKeyToComponent,
 } from "@/lib/filter-constants";
+import { isCollectionFilter } from "@/lib/filter-normalization";
 import { cn } from "@/lib/utils";
 import { filterAccentClasses } from "./knowledge-filter-panel";
 
@@ -29,6 +30,25 @@ interface ParsedQueryData {
 interface KnowledgeFilterListProps {
   selectedFilter: KnowledgeFilter | null;
   onFilterSelect: (filter: KnowledgeFilter | null) => void;
+}
+
+/**
+ * The scope summary on a filter's row: its source limit, and whether it is
+ * limited to the documents added to it (a collection filter).
+ */
+export function filterScopeBadge(
+  queryData: string,
+  activeSourceCount?: number,
+): string {
+  const filters = JSON.parse(queryData).filters ?? {};
+  const dataSources: string[] = filters.data_sources ?? ["*"];
+  const allSources = dataSources[0] === "*";
+  const count = activeSourceCount ?? dataSources.length;
+  const sources = `${count} ${count === 1 ? "source" : "sources"}`;
+  if (isCollectionFilter(filters)) {
+    return allSources ? "Collection" : `Collection · ${sources}`;
+  }
+  return allSources ? "All sources" : sources;
 }
 
 const parseQueryData = (queryData: string): ParsedQueryData => {
@@ -150,16 +170,10 @@ export function KnowledgeFilterList({
                         )}
                       </div>
                       <span className="text-xs bg-muted text-muted-foreground px-1 py-0.5 rounded-sm group-hover:bg-background group-[.active]:bg-background transition-colors">
-                        {(() => {
-                          const dataSources = parseQueryData(filter.query_data)
-                            .filters.data_sources;
-                          if (dataSources[0] === "*") return "All sources";
-                          const count =
-                            filter.active_source_count ?? dataSources.length;
-                          return `${count} ${
-                            count === 1 ? "source" : "sources"
-                          }`;
-                        })()}
+                        {filterScopeBadge(
+                          filter.query_data,
+                          filter.active_source_count,
+                        )}
                       </span>
                     </div>
                   </div>

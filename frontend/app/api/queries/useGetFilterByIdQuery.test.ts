@@ -1,7 +1,7 @@
 import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
 import { server } from "@/test-utils/msw/server";
-import { latestSavedFilter } from "./useGetFilterByIdQuery";
+import { latestSavedFilter, lookupFilterById } from "./useGetFilterByIdQuery";
 
 const stale = {
   id: "f1",
@@ -12,6 +12,36 @@ const stale = {
   created_at: "",
   updated_at: "1",
 };
+
+describe("lookupFilterById", () => {
+  it("reports a filter the server doesn't have as missing", async () => {
+    server.use(
+      http.get("/api/knowledge-filter/f1", () =>
+        HttpResponse.json(
+          { success: false, error: "Knowledge filter not found" },
+          { status: 404 },
+        ),
+      ),
+    );
+    await expect(lookupFilterById("f1")).resolves.toEqual({
+      filter: null,
+      missing: true,
+    });
+  });
+
+  it("does not call a failed lookup missing", async () => {
+    server.use(
+      http.get(
+        "/api/knowledge-filter/f1",
+        () => new HttpResponse(null, { status: 500 }),
+      ),
+    );
+    await expect(lookupFilterById("f1")).resolves.toEqual({
+      filter: null,
+      missing: false,
+    });
+  });
+});
 
 describe("latestSavedFilter", () => {
   it("returns null when no filter is selected", async () => {

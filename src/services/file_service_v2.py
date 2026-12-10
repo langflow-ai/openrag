@@ -106,6 +106,7 @@ class FileServiceV2:
         data_sources: list[str] | None = None,
         created_after: str | None = None,
         created_before: str | None = None,
+        labels: list[str] | None = None,
     ) -> dict[str, Any]:
         """
         List files with server-side pagination via composite aggregation.
@@ -130,6 +131,7 @@ class FileServiceV2:
             data_sources,
             created_after,
             created_before,
+            labels=labels,
         )
         total, is_approximate = await self._get_file_count(opensearch_client, query)
 
@@ -212,11 +214,12 @@ class FileServiceV2:
         mimetype: list[str] | None = None,
         owner: list[str] | None = None,
         data_sources: list[str] | None = None,
+        labels: list[str] | None = None,
     ) -> dict[str, Any]:
         """Distinct files (filename + document_id, like the file list) per calendar day (in *time_zone*) within [start, end], plus the all-time total."""
         opensearch_client = self.session_manager.get_user_opensearch_client(user_id, jwt_token)
         query = self._build_filter_query(
-            user_id, connector_type, mimetype, owner, None, data_sources
+            user_id, connector_type, mimetype, owner, None, data_sources, labels=labels
         )
         # The window is a filter sub-agg rather than part of the query so the
         # same request also yields the all-time total.
@@ -353,8 +356,13 @@ class FileServiceV2:
         data_sources: list[str] | None = None,
         created_after: str | None = None,
         created_before: str | None = None,
+        labels: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Build the bool query (filters, filename search, date range) for file views."""
+        """Build the bool query (filters, filename search, date range) for file views.
+
+        ``labels`` restricts to chunks carrying any of those labels, such as the
+        ``collection:<filter id>`` membership a collection filter scopes by.
+        """
 
         def _effective_values(values: str | list[str] | None) -> list[str]:
             if values is None:
@@ -399,6 +407,15 @@ class FileServiceV2:
                 {"term": {"filename": effective_sources[0]}}
                 if len(effective_sources) == 1
                 else {"terms": {"filename": effective_sources}}
+            )
+            filter_clauses.append(clause)
+
+        effective_labels = _effective_values(labels)
+        if effective_labels:
+            clause = (
+                {"term": {"labels": effective_labels[0]}}
+                if len(effective_labels) == 1
+                else {"terms": {"labels": effective_labels}}
             )
             filter_clauses.append(clause)
 
