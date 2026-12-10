@@ -475,7 +475,10 @@ hx sh -c 'for f in old new; do printf "%s: %s bytes, %s lines, hash %s\n" $f $(w
 
 ## 7. Check, rotate, verify (on the copy)
 
+The block runs the three tools, then prints one `NEXT:` line that tells you where to go. If `verify` reports `No ciphertext found`, it also checks the copy for encrypted values the tools might have missed. That check is read-only and prints counts and file names only.
+
 ```bash
+L=$TOOLS/step7.log
 hx env DATA="$DATA" CFG="$CFG" TENANT="$TENANT" sh -c '
 set -e
 W=/tmp/work; M=/tmp/migration
@@ -483,14 +486,55 @@ C="--data-dir $W/data --config-dir $W/config --sqlite $W/data/openrag.db --sourc
 echo "### 1 check (old key, read-only)"; python3 $M/rotate_encryption_key.py check $C --old-key-file $W/keys/old --new-key-file $W/keys/new
 echo "### 2 apply-to-copy";              python3 $M/rotate_encryption_key.py apply-to-copy $C --original-data-dir "$DATA" --original-config-dir "$CFG" --old-key-file $W/keys/old --new-key-file $W/keys/new
 echo "### 3 verify (new key only)";      env -u OPENRAG_ENCRYPTION_KEY python3 $M/rotate_encryption_key.py verify $C --key-file $W/keys/new
-'
+' 2>&1 | tee "$L"
+if grep -q '^verify succeeded' "$L" && ! grep -q 'No ciphertext found' "$L"; then
+  echo 'NEXT: rotation passed. Compare the counts against the pass criteria below, then go to "Promote the rotated files".'
+elif grep -q '^check succeeded' "$L" && grep -q '^apply-to-copy succeeded' "$L" && grep -q '^verify failed: No ciphertext found' "$L"; then
+  echo "### 4 look for encrypted values the tools did not find"
+  hx python3 - <<'PY'
+import os, sqlite3
+c = sqlite3.connect("file:/tmp/work/data/openrag.db?mode=ro", uri=True)
+tabs = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
+fields = {"users": ["email", "display_name"],
+          "user_preferences": ["agent_system_prompt_override", "provider_overrides", "preferences_json"],
+          "workspace_config": ["value"],
+          "snapshot_sources": ["access_key_enc", "secret_key_enc"]}
+found = 0
+for t, cols in fields.items():
+    if t not in tabs:
+        print(t, "table missing")
+        continue
+    n = c.execute(f"select count(*) from {t}").fetchone()[0]
+    for col in cols:
+        nn = c.execute(f"select count(*) from {t} where {col} is not null and {col} != ''").fetchone()[0]
+        env = c.execute(f"select count(*) from {t} where {col} like '%ciphertext%'").fetchone()[0]
+        found += env
+        print(f"{t}.{col}: rows={n} non-empty={nn} with-ciphertext={env}")
+files = [os.path.join(r, f) for r, _, fs in os.walk("/tmp/work") if "/keys" not in r for f in fs if f != "openrag.db"]
+enc = sorted(p for p in files if "ciphertext" in open(p, errors="ignore").read())
+print("files with ciphertext in the copy:", enc or "none")
+if found or enc:
+    print("NEXT: STOP. Encrypted data or files exist that were not rotated. Do not promote or switch the key; delete the helper pod and scale the backend back to 1.")
+else:
+    print('NEXT: nothing is encrypted. Skip "Promote the rotated files". Go to "Switch the backend to the new key", then "Restart and smoke test".')
+PY
+else
+  echo 'NEXT: STOP. A tool failed. Read the output and see "If it fails" below.'
+fi
 ```
 
-**Pass criteria**
+**Where to go, by the last `NEXT:` line**
+
+- `NEXT: rotation passed.` Check the pass criteria below, then go to **Promote the rotated files**.
+- `NEXT: nothing is encrypted.` The tools found no encrypted value, so `apply-to-copy` changed nothing and `verify` had nothing to test the new key against. This happens on a tenant where nobody has signed in yet and no provider key, OAuth secret, or connector was saved while a key was set. Skip **Promote the rotated files**; the copy is identical to the original, and its `verify` would fail the same way. Go straight to **Switch the backend to the new key**, then **Restart and smoke test**. Keep the old key until the smoke test passes. If the restarted backend logs decrypt errors, put the old key back with `put_key` and restart.
+- `NEXT: STOP.` Do not promote or switch the key. If encrypted data was found that the tools did not rotate, delete the helper pod and scale the backend back to `1`; nothing has changed yet. If a tool failed, see **If it fails**.
+
+If you do not need the new key now, you can stop after any outcome the same way: delete the helper pod and scale the backend back to `1`.
+
+**Pass criteria** (for `NEXT: rotation passed.`)
 
 - All three commands print `succeeded`.
 - The counts in `check` and `verify` are identical. Compare them with what you expect: users, workspace settings, OAuth caches (plus `absent OAuth cache paths` for any missing cache), and connector secrets.
-- No `No ciphertext found` line.
 
 **If it fails**
 
@@ -500,7 +544,7 @@ echo "### 3 verify (new key only)";      env -u OPENRAG_ENCRYPTION_KEY python3 $
 
 ## 8. Promote the rotated files
 
-The backend stays stopped. Each file is staged under a temporary name and then renamed over the original.
+The backend stays stopped. Each file is staged under a temporary name and then renamed over the original. Skip this section if **Check, rotate, verify** printed `NEXT: nothing is encrypted.`
 
 ```bash
 rot promote
