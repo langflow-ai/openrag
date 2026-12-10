@@ -1,6 +1,7 @@
 "use client";
 
 import { ChevronDown, Search, Star } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { useMemo, useState } from "react";
 import type { File as KnowledgeFile } from "@/app/api/queries/useGetSearchQuery";
 import {
@@ -25,7 +26,8 @@ interface Entry {
   /** Tooltip text: the identifiers behind the display name. */
   detail: string;
   tone: "user" | "group";
-  note?: string;
+  /** A group granted through another group (shown inside its parent). */
+  nestedGroup?: boolean;
   /** A group member who is also granted access on the document itself. */
   alsoDirect?: boolean;
 }
@@ -55,22 +57,23 @@ type AccessView =
  * access is enforced from allowed_users / allowed_principals, not labels.
  */
 export function DocumentAccess({ file }: { file: Access | undefined }) {
+  const t = useTranslations("documentAccess");
   // Groups can list thousands of members; rebuild only when the file changes.
   const access = useMemo(() => buildAccess(file), [file]);
   if (!access.grouped) {
     return (
       <>
-        <EntryList title="Allowed users" entries={access.users} />
-        <EntryList title="Allowed principals" entries={access.principals} />
-        <EntryList title="Allowed groups" entries={access.groups} />
+        <EntryList title={t("allowedUsers")} entries={access.users} />
+        <EntryList title={t("allowedPrincipals")} entries={access.principals} />
+        <EntryList title={t("allowedGroups")} entries={access.groups} />
       </>
     );
   }
   return (
     <>
-      <EntryList title="Direct access" entries={access.direct} />
+      <EntryList title={t("directAccess")} entries={access.direct} />
       {access.groups.length > 0 && (
-        <Row title="Groups">
+        <Row title={t("groups")}>
           <div className="space-y-1">
             {access.groups.map(({ group, members }) => (
               <GroupRow key={group.key} group={group} members={members} />
@@ -152,7 +155,7 @@ function buildAccess(file: Access | undefined): AccessView {
       direct.push(entry);
     }
     const member = isGroup
-      ? { ...entry, note: "nested group" }
+      ? { ...entry, nestedGroup: true }
       : { ...entry, alsoDirect: label.direct === true };
     for (const group of label.via ?? []) {
       const members = membersByGroup.get(group);
@@ -178,6 +181,7 @@ function buildAccess(file: Access | undefined): AccessView {
 }
 
 function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
+  const t = useTranslations("documentAccess");
   const [query, setQuery] = useState("");
   if (members.length === 0) {
     // Zero members is ambiguous: an empty group, a directory group the source
@@ -191,13 +195,10 @@ function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
               tabIndex={0}
               className="ml-auto shrink-0 rounded-full border px-2 text-xs text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
             >
-              no members listed
+              {t("noMembersListed")}
             </span>
           </TooltipTrigger>
-          <TooltipContent>
-            No members were recorded for this group. It may be empty, or the
-            source may not share its members.
-          </TooltipContent>
+          <TooltipContent>{t("noMembersListedDetail")}</TooltipContent>
         </Tooltip>
       </div>
     );
@@ -226,7 +227,9 @@ function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
             >
               {members.length}
             </span>
-            <span className="sr-only">{members.length} members</span>
+            <span className="sr-only">
+              {t("memberCount", { count: members.length })}
+            </span>
           </CollapsibleTrigger>
         </TooltipTrigger>
         <TooltipContent>{group.detail}</TooltipContent>
@@ -238,8 +241,8 @@ function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
             icon={<Search className="h-4 w-4" />}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder={`Search ${members.length} members`}
-            aria-label={`Search members of ${group.name}`}
+            placeholder={t("searchMembers", { count: members.length })}
+            aria-label={t("searchMembersOf", { group: group.name })}
             className="mb-1"
             inputClassName="h-8 text-xs"
           />
@@ -248,9 +251,9 @@ function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
           {shown.map((member) => (
             <li key={member.key} className="flex items-center gap-2">
               <EntryLine entry={member} />
-              {member.note && (
+              {member.nestedGroup && (
                 <span className="ml-auto shrink-0 text-xs text-muted-foreground">
-                  {member.note}
+                  {t("nestedGroup")}
                 </span>
               )}
               {member.alsoDirect && (
@@ -259,19 +262,21 @@ function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
                     <span
                       role="img"
                       tabIndex={0}
-                      aria-label="Also has direct access"
+                      aria-label={t("alsoDirect")}
                       className="ml-auto shrink-0 rounded-sm text-amber-700 dark:text-amber-500 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <Star aria-hidden className="h-3.5 w-3.5 fill-current" />
                     </span>
                   </TooltipTrigger>
-                  <TooltipContent>Also has direct access</TooltipContent>
+                  <TooltipContent>{t("alsoDirect")}</TooltipContent>
                 </Tooltip>
               )}
             </li>
           ))}
           {shown.length === 0 && (
-            <li className="py-1 text-xs text-muted-foreground">No match</li>
+            <li className="py-1 text-xs text-muted-foreground">
+              {t("noMatch")}
+            </li>
           )}
         </ul>
       </CollapsibleContent>
