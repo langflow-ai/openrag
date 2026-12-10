@@ -726,6 +726,17 @@ def test_principal_labels_merge_direct_and_group_access():
     ]
 
 
+def test_principal_label_via_accepts_a_single_group_string():
+    from utils.group_acl import acl_principal_label, unique_acl_principal_labels
+
+    label = acl_principal_label("u:sp:t:bob", kind="user", provider="sp", via="g:sp:t:members")
+    assert label["via"] == ["g:sp:t:members"]
+    stored = {"principal": "u:sp:t:bob", "via": "g:sp:t:members"}
+    assert unique_acl_principal_labels([stored])[0]["via"] == ["g:sp:t:members"]
+    stored_tuple = {"principal": "u:sp:t:bob", "via": ("g:sp:t:members",)}
+    assert unique_acl_principal_labels([stored_tuple])[0]["via"] == ["g:sp:t:members"]
+
+
 @pytest.mark.asyncio
 async def test_connector_service_mints_plain_jwt_when_session_user_is_missing(
     monkeypatch,
