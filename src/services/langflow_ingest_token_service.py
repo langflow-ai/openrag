@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import datetime
+import json
 import time
 import uuid
+import zlib
 from typing import Any
 
 import jwt
@@ -18,6 +21,21 @@ from services.document_index_writer import DocumentIndexContext
 from utils.logging_config import get_logger
 
 logger = get_logger(__name__)
+
+
+def _pack_context(context: dict[str, Any]) -> str:
+    """zlib + base64url: the token travels in HTTP headers (Langflow global
+    variable, then ``Authorization``), and h11 rejects header blocks over
+    16 KiB. ACL lists repeat long principal prefixes, so they compress well."""
+    raw = json.dumps(context, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(zlib.compress(raw, 9)).decode("ascii")
+
+
+def _unpack_context(packed: str) -> Any:
+    try:
+        return json.loads(zlib.decompress(base64.urlsafe_b64decode(packed)))
+    except (ValueError, zlib.error) as e:
+        raise ValueError("Langflow ingest token has an unreadable context") from e
 
 
 def _resolve_default_signing_config() -> tuple[Any, Any, str]:
@@ -97,7 +115,7 @@ class LangflowIngestTokenService:
             "jti": jti,
             "iat": now,
             "exp": now + self.ttl_seconds,
-            "ctx": self._context_to_payload(context),
+            "ctz": _pack_context(self._context_to_payload(context)),
         }
         return jwt.encode(payload, self._signing_key, algorithm=self.algorithm)
 
@@ -126,7 +144,10 @@ class LangflowIngestTokenService:
         if self._revoked_jtis.get(jti) or self._finalized_jtis.get(jti):
             raise ValueError("Langflow ingest token has already been consumed")
 
-        ctx_payload = payload.get("ctx")
+        packed = payload.get("ctz")
+        # "ctx" is the uncompressed claim of tokens minted before "ctz"; still
+        # read so ingests in flight across an upgrade finish.
+        ctx_payload = _unpack_context(packed) if isinstance(packed, str) else payload.get("ctx")
         if not isinstance(ctx_payload, dict):
             raise ValueError("Langflow ingest token is missing context")
 
