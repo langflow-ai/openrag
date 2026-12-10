@@ -1338,20 +1338,6 @@ class AppClients:
                 pool_maxsize=OPENSEARCH_POOL_MAXSIZE,
             )
 
-        # Initialize patched OpenAI client if API key is available
-        # This allows the app to start even if OPENAI_API_KEY is not set yet
-        # (e.g., when it will be provided during onboarding)
-        # The property will handle lazy initialization with probe when first accessed
-        openai_key = os.getenv("OPENAI_API_KEY")
-        if openai_key:
-            logger.info(
-                "OpenAI API key found in environment - will be initialized lazily on first use with HTTP/2 probe"
-            )
-        else:
-            logger.info(
-                "OpenAI API key not found in environment - will be initialized on first use if needed"
-            )
-
         # Initialize docling-serve HTTP client for document conversion
         self._create_docling_http_client()
 
