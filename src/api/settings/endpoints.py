@@ -1246,9 +1246,6 @@ async def update_settings(
             # Real traffic re-raises it if the new setup fails the same way.
             provider_error_log.clear()
 
-        # Refresh patched client immediately so subsequent requests pick up latest config.
-        await clients.refresh_patched_client()
-
         if reenabled_langflow:
             if request is not None and hasattr(request.app.state, "services"):
                 from app.lifespan import ensure_langflow_maintenance_tasks
@@ -1838,9 +1835,6 @@ async def onboarding(
         else:
             await TelemetryClient.send_event(Category.ONBOARDING, MessageId.ORB_ONBOARD_FAILED)
             return JSONResponse({"error": "Failed to save configuration"}, status_code=500)
-
-        # Refresh cached patched client so latest credentials take effect immediately
-        await clients.refresh_patched_client()
 
         # Create OpenRAG Docs knowledge filter if sample data was ingested
         # Only create on embedding step to avoid duplicates (both LLM and embedding cards submit with sample_data)

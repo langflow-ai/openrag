@@ -44,9 +44,6 @@ async def test_update_settings_retains_background_task_reference(monkeypatch):
     fake_task = _FakeTask()
     post_save_mock = AsyncMock()
 
-    async def _noop_refresh():
-        return None
-
     def _fake_create_task(coro):
         # We only need to validate scheduling behavior in this unit test.
         coro.close()
@@ -57,12 +54,6 @@ async def test_update_settings_retains_background_task_reference(monkeypatch):
         settings_api.config_manager,
         "save_config_file",
         lambda updated_config: True,
-        raising=True,
-    )
-    monkeypatch.setattr(
-        settings_api.clients,
-        "refresh_patched_client",
-        _noop_refresh,
         raising=True,
     )
     monkeypatch.setattr(settings_api.TelemetryClient, "send_event", AsyncMock(), raising=True)
@@ -94,9 +85,6 @@ async def test_provider_removal_triggers_mcp_server_update(monkeypatch):
     post_save_mock = AsyncMock()
     fake_task = _FakeTask()
 
-    async def _noop_refresh():
-        return None
-
     def _fake_create_task(coro):
         coro.close()
         return fake_task
@@ -106,12 +94,6 @@ async def test_provider_removal_triggers_mcp_server_update(monkeypatch):
         settings_api.config_manager,
         "save_config_file",
         lambda updated_config: True,
-        raising=True,
-    )
-    monkeypatch.setattr(
-        settings_api.clients,
-        "refresh_patched_client",
-        _noop_refresh,
         raising=True,
     )
     monkeypatch.setattr(settings_api.TelemetryClient, "send_event", AsyncMock(), raising=True)

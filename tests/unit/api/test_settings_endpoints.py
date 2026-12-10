@@ -144,7 +144,6 @@ async def test_settings_master_disable_langflow_is_persisted_without_syncing_lan
         "api.settings.endpoints.config_manager.save_config_file",
         lambda updated: saved_configs.append(updated) or True,
     )
-    monkeypatch.setattr("api.settings.endpoints.clients.refresh_patched_client", noop)
     monkeypatch.setattr("api.settings.endpoints.TelemetryClient.send_event", noop)
 
     response = await update_settings(
@@ -175,7 +174,6 @@ async def test_settings_changed_while_langflow_disabled_are_marked_for_sync(monk
         "api.settings.endpoints.config_manager.save_config_file",
         lambda updated: saved_configs.append(updated) or True,
     )
-    monkeypatch.setattr("api.settings.endpoints.clients.refresh_patched_client", noop)
     monkeypatch.setattr("api.settings.endpoints.TelemetryClient.send_event", noop)
 
     response = await update_settings(
@@ -215,7 +213,6 @@ async def test_reenabling_langflow_initializes_before_saving(monkeypatch):
         "api.settings.endpoints.config_manager.save_config_file",
         lambda updated: saved_configs.append(updated) or True,
     )
-    monkeypatch.setattr("api.settings.endpoints.clients.refresh_patched_client", noop)
     monkeypatch.setattr("api.settings.endpoints.TelemetryClient.send_event", noop)
     monkeypatch.setattr("services.startup_orchestrator.initialize_langflow_services", initialize)
 
@@ -314,7 +311,6 @@ async def _vlm_gate_response(config, provider: str):
     with (
         patch("api.settings.endpoints.get_openrag_config", return_value=config),
         patch("api.settings.endpoints.config_manager.save_config_file", return_value=True),
-        patch("api.settings.endpoints.clients.refresh_patched_client", new_callable=AsyncMock),
     ):
         return await update_settings(
             body=body,
@@ -431,7 +427,6 @@ async def test_update_settings_vlm_azure_configured():
         patch(
             "api.settings.endpoints.config_manager.save_config_file", return_value=True
         ) as mock_save,
-        patch("api.settings.endpoints.clients.refresh_patched_client", new_callable=AsyncMock),
     ):
         response = await update_settings(
             body=body,
@@ -592,7 +587,6 @@ async def test_update_settings_saves_the_auth_method_it_validated_for_a_mixed_ca
         patch("api.settings.endpoints.get_openrag_config", return_value=config),
         patch("api.settings.endpoints.validate_provider_setup", new_callable=AsyncMock) as validate,
         patch("api.settings.endpoints.config_manager.save_config_file", return_value=True) as save,
-        patch("api.settings.endpoints.clients.refresh_patched_client", new_callable=AsyncMock),
     ):
         response = await update_settings(
             body=body,
@@ -833,10 +827,6 @@ async def test_update_settings_persists_case_insensitive_removal_only_request():
             "api.settings.endpoints.config_manager.save_config_file",
             return_value=True,
         ) as save,
-        patch(
-            "api.settings.endpoints.clients.refresh_patched_client",
-            new_callable=AsyncMock,
-        ),
     ):
         response = await update_settings(
             body=body,
@@ -1129,10 +1119,6 @@ async def test_onboarding_caps_chunk_size_for_watsonx_onprem_embeddings():
             return_value=True,
         ) as save_config,
         patch(
-            "api.settings.endpoints.clients.refresh_patched_client",
-            new_callable=AsyncMock,
-        ),
-        patch(
             "api.settings.endpoints.clients.create_index_admin_opensearch_client",
             return_value=MagicMock(),
         ),
@@ -1168,7 +1154,6 @@ async def _save_settings(body: SettingsUpdateBody) -> None:
         patch("api.settings.endpoints.get_openrag_config", return_value=config),
         patch("api.settings.endpoints.validate_provider_setup", new_callable=AsyncMock),
         patch("api.settings.endpoints.config_manager.save_config_file", return_value=True),
-        patch("api.settings.endpoints.clients.refresh_patched_client", new_callable=AsyncMock),
         patch(
             "api.settings.endpoints._run_async_post_save_langflow_updates",
             new_callable=AsyncMock,

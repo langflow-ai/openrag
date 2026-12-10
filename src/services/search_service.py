@@ -6,8 +6,6 @@ import re
 from collections import Counter
 from typing import Any
 
-from agentd.tool_decorator import tool
-
 from auth_context import get_auth_context
 from config.embedding_constants import get_declared_default_embedding_model
 from config.settings import clients, get_embedding_model, get_index_name, get_openrag_config
@@ -420,14 +418,13 @@ def _record_search_response(span: Span, response: dict[str, Any]) -> None:
 
 def register_search_service(service: "SearchService") -> None:
     """
-    Explicitly register the active search service for the @tool wrapper.
+    Explicitly register the active search service for the module-level tool wrappers.
     This prevents stale instance risks and test interference.
     """
     global _global_search_service
     _global_search_service = service
 
 
-@tool
 async def search_tool(query: str, embedding_model: str = None) -> dict[str, Any]:
     """
     Use this tool to search for documents relevant to the query.
@@ -447,7 +444,6 @@ async def search_tool(query: str, embedding_model: str = None) -> dict[str, Any]
     return await _global_search_service.search_tool(query, embedding_model=embedding_model)
 
 
-@tool
 async def raw_search_tool(query: str | dict[str, Any]) -> dict[str, Any]:
     """Run a raw OpenSearch DSL query using the caller's access-controlled client."""
     if not _global_search_service:
