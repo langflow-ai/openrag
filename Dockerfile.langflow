@@ -8,18 +8,9 @@ FROM langflowai/langflow:base-1.13.4
 RUN pip install --no-cache-dir uv
 
 USER root
-# Langflow 1.13.4 supplies the fixed lxml, OS, and Python dependencies. Its
-# bundled npm still contains an older nested undici, so replace that package
-# directly; installing a newer npm is unnecessary and would downgrade
-# ip-address below the fixed version supplied by the base image.
-RUN mkdir -p /tmp/npm-patches \
-    && npm pack --pack-destination /tmp/npm-patches undici@8.12.2 \
-    && rm -rf /usr/local/lib/node_modules/npm/node_modules/undici \
-    && mkdir -p /usr/local/lib/node_modules/npm/node_modules/undici \
-    && tar -xzf /tmp/npm-patches/undici-8.12.2.tgz --strip-components=1 \
-        -C /usr/local/lib/node_modules/npm/node_modules/undici \
-    && rm -rf /tmp/npm-patches \
-    && npm cache clean --force \
+# npm is not needed by this runtime image. Remove it and its bundled tar and
+# undici dependencies; tar 8 is incompatible with the base image's npm.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
     && mkdir -p /app/langflow-data \
     && chmod 0777 /app/langflow-data
 USER 1000
@@ -29,6 +20,7 @@ RUN pip install --no-cache-dir \
     torch==2.13.0 \
     torchvision==0.28.0 \
     "transformers>=5.10.1,<6.0.0" \
+    "filelock>=4.3.0" \
     "docling-core<3.0.0" \
     openai \
     langchain-openai \
