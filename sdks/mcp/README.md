@@ -6,7 +6,7 @@ OpenRAG ships a built-in [Model Context Protocol (MCP)](https://modelcontextprot
 
 Any MCP client that supports URL-based server configs, such as [Cursor](https://docs.cursor.com/context/model-context-protocol), [Claude Desktop](https://modelcontextprotocol.io/quickstart/user), and the MCP SDK, can connect directly to this endpoint.
 
-There is no subprocess to spawn and nothing extra to install. Your client connects over HTTP using the same OpenRAG API key you use for the REST API. Document ingestion, task tracking, and knowledge filter tools are available directly.
+There is no subprocess to spawn and nothing extra to install. Your client connects over HTTP using the same OpenRAG API key you use for the REST API. Search, chat, task tracking, document deletion, and knowledge filter tools are available directly. To ingest documents, use the REST API or an SDK.
 
 ## Prerequisites
 
@@ -16,7 +16,9 @@ In addition to a running OpenRAG instance, you need an OpenRAG API key and your 
 
 You need an OpenRAG API key (prefixed by `orag_`). You can create an OpenRAG API key in **Settings → API Keys**.
 
-Pass your OpenRAG API key on every request using the `X-API-Key` or `Authorization: Bearer` headers.
+Pass your OpenRAG API key on every request in the `X-API-Key` header.
+
+Do not use the `Authorization` header: the MCP server drops it before calling the API, so neither `Authorization: Bearer orag_...` nor a JWT reaches OpenRAG. JWTs and web UI session tokens are not supported MCP credentials.
 
 The same key works for both the REST API and MCP, and it is forwarded transparently to the underlying endpoints.
 
@@ -99,7 +101,7 @@ For more information, see [MCP integration with IBM Bob](https://www.ibm.com/thi
 
 ## Available tools
 
-All tools are auto-exposed from the `/v1/` API, and they are available immediately after connecting:
+Tools are auto-exposed from the `/v1` API (and the `/v2/files` routes), and they are available immediately after connecting:
 
 | Tool | Description |
 | ---- | ----------- |
@@ -108,17 +110,26 @@ All tools are auto-exposed from the `/v1/` API, and they are available immediate
 | `openrag_get_chat` | Get a specific chat conversation by ID. |
 | `openrag_delete_chat` | Delete a chat conversation by ID. |
 | `openrag_search` | Semantic search over the knowledge base. Supports filters, score threshold, data sources. |
-| `openrag_ingest` | Ingest documents (files, URLs, text) into the knowledge base. Returns a `task_id`. |
 | `openrag_get_task_status` | Check the status of an ingestion task by `task_id`. |
-| `openrag_delete_document` | Delete a document from the knowledge base by filename. |
+| `openrag_get_task_status_enhanced` | Task status with per-file detail and errors. |
+| `openrag_list_tasks_enhanced` | List your ingestion tasks with per-file detail. Files that ingested normally are left out; use `openrag_get_task_status_enhanced` for a task's full file list. |
+| `openrag_get_all_files` | List ingested files (up to 500). |
+| `openrag_list_files_v2` | List ingested files with cursor pagination, filtering and sorting. |
+| `openrag_search_files_v2` | Search ingested files by file name. |
+| `openrag_delete_document` | Delete documents by filename, or by knowledge filter. With a filter, it deletes every filename in the filter's `data_sources` and ignores all other filter criteria, such as owners, document types and dates. Filters without concrete filenames, or whose `data_sources` list contains `"*"` (even alongside filenames), are rejected and nothing is deleted. |
 | `openrag_get_settings` | Get current OpenRAG configuration (LLM, embeddings, chunk settings, system prompt). |
 | `openrag_update_settings` | Update OpenRAG configuration. All fields are optional. |
 | `openrag_list_models` | List available models for a provider (`openai`, `anthropic`, `ollama`, `watsonx`). |
+| `openrag_model_catalog` | Get the model catalog. |
+| `openrag_model_providers` | List configured model providers. |
 | `openrag_create_knowledge_filter` | Create a knowledge filter to scope searches and chats. |
 | `openrag_search_knowledge_filters` | Search knowledge filters by name or criteria. |
 | `openrag_get_knowledge_filter` | Get a knowledge filter by ID. |
 | `openrag_update_knowledge_filter` | Update an existing knowledge filter. |
 | `openrag_delete_knowledge_filter` | Delete a knowledge filter by ID. |
+
+- **No ingestion over MCP.** MCP tools cannot carry file uploads. Ingest with the [REST API](https://github.com/langflow-ai/openrag/blob/main/sdks/API.md) or an SDK, then use MCP to search and chat.
+- **Allow a long timeout.** `openrag_chat` usually takes 15–30 seconds; set your client's request timeout to at least 60 seconds.
 
 ## License
 
