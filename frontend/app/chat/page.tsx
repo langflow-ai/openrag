@@ -40,8 +40,8 @@ import { resolveDisplayName } from "@/lib/user";
 import { cn } from "@/lib/utils";
 import { useGetConversationsQuery } from "../api/queries/useGetConversationsQuery";
 import {
-  getFilterById,
   latestSavedFilter,
+  lookupFilterById,
 } from "../api/queries/useGetFilterByIdQuery";
 import { useGetNudgesQuery } from "../api/queries/useGetNudgesQuery";
 import { useGetSettingsQuery } from "../api/queries/useGetSettingsQuery";
@@ -192,23 +192,28 @@ function ChatPage() {
     let requestId = 0;
     const refresh = () => {
       const refreshId = ++requestId;
-      void getFilterById(conversationFilterId).then((fresh) => {
-        const current = conversationFilterRef.current;
-        if (
-          cancelled ||
-          refreshId !== requestId ||
-          !fresh ||
-          current?.id !== fresh.id
-        ) {
-          return;
-        }
-        if (
-          fresh.query_data !== current.query_data ||
-          fresh.name !== current.name
-        ) {
-          setConversationFilterRef.current(fresh);
-        }
-      });
+      void lookupFilterById(conversationFilterId).then(
+        ({ filter: fresh, missing }) => {
+          const current = conversationFilterRef.current;
+          if (cancelled || refreshId !== requestId) return;
+          // The filter was deleted. Drop it so nudges and sends stop asking for
+          // it (the server rejects an unknown filter_id), and say why.
+          if (missing && current?.id === conversationFilterId) {
+            setConversationFilterRef.current(null);
+            toast.info(
+              `The filter "${current.name}" no longer exists, so this chat no longer uses it.`,
+            );
+            return;
+          }
+          if (!fresh || current?.id !== fresh.id) return;
+          if (
+            fresh.query_data !== current.query_data ||
+            fresh.name !== current.name
+          ) {
+            setConversationFilterRef.current(fresh);
+          }
+        },
+      );
     };
     refresh();
     const onFocus = () => refresh();

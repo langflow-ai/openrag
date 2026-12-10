@@ -182,6 +182,10 @@ class KnowledgeFilterService:
                 return {"success": False, "error": "Knowledge filter not found"}
 
         except Exception as e:
+            # opensearch-py raises NotFoundError for a missing document; report
+            # it as not found so the API answers 404, not 500.
+            if "NotFoundError" in type(e).__name__ or "not_found" in str(e):
+                return {"success": False, "error": "Knowledge filter not found"}
             return {"success": False, "error": str(e)}
 
     async def update_knowledge_filter(
