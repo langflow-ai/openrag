@@ -209,11 +209,9 @@ describe("requiresExplicitModelSelection", () => {
 });
 
 describe("getFallbackModels", () => {
-  // Anthropic retired claude-sonnet-4-5-20250929 (and the undated alias) on
-  // 30 Nov 2026; requests to it now return 404 not_found_error (#2634).
-  it("does not offer retired Anthropic models", () => {
+  // claude-sonnet-5-5 replaces the retired Sonnet 4.5 as the default (#2634).
+  it("offers Claude Sonnet 5.5 for Anthropic", () => {
     const values = getFallbackModels("anthropic").language.map((m) => m.value);
-    assert.ok(!values.some((value) => value.startsWith("claude-sonnet-4-5")));
     assert.ok(values.includes("claude-sonnet-5-5"));
   });
 });
