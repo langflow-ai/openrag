@@ -1137,6 +1137,72 @@ def _finalise_tool_call(call: dict[str, Any]) -> bool:
     return True
 
 
+#: What an empty tool result (`content: []`) is sent as: the JSON of the empty
+#: list the tool returned. See `_tool_content_as_text`.
+EMPTY_TOOL_RESULT_TEXT = "[]"
+
+#: Keys on a tool result's content part that joining it into a string would
+#: lose, and that change what the provider does with the request: LiteLLM
+#: forwards a part's `cache_control` to Anthropic (and as a Bedrock
+#: `cachePoint`) as a prompt-cache breakpoint. A part carrying one keeps the
+#: whole result as sent. See `_tool_content_as_text`.
+_TOOL_PART_KEYS_NOT_TO_FLATTEN = frozenset({"cache_control"})
+
+
+def _part_keys_not_to_flatten(part: Any) -> bool:
+    """Whether a content part carries a key that flattening would drop."""
+    return isinstance(part, dict) and not _TOOL_PART_KEYS_NOT_TO_FLATTEN.isdisjoint(part)
+
+
+def _tool_content_as_text(content: Any) -> str | None:
+    """A tool result's array-of-text-parts `content` as one string, else None.
+
+    OpenAI lets a `tool` message carry `content` as a string or as an array of
+    text parts, and the two are equivalent. Clients do send the array form:
+    langchain-core keeps a tool's empty list return as `content: []`, which is
+    what a knowledge search that matches nothing produces. Some vLLM builds
+    serving gpt-oss (the Harmony prompt format) accept only the string form
+    there and reject the whole request with a pydantic error ("content.0 Input
+    should be a valid dictionary or instance of Content"). Joining the parts,
+    as LiteLLM's own `convert_content_list_to_str` does, makes the request
+    acceptable everywhere without changing what it says.
+
+    An empty list becomes `"[]"`, not `""`. It is a tool that returned an empty
+    list: langchain-core sends any other list a tool returns as its JSON text
+    (a search with hits arrives as `'[{"text": ...}]'`) and only keeps `[]` as a
+    list because it reads as zero content blocks. `"[]"` is the same JSON, so
+    an empty search looks like a search with no hits. `""` reads as no answer
+    at all: gpt-oss takes it as a tool that has not replied yet and calls the
+    tool again, and the streamed turn then ends with nothing to show.
+
+    None means "leave it as it is": the content is already a string, is not a
+    list, or holds something other than text, which joining would lose. A
+    text part carrying `cache_control` counts as such: it marks a prompt-cache
+    breakpoint that LiteLLM forwards to Anthropic and Bedrock, and a string has
+    nowhere to keep it. This holds for every provider, so the gateway stays
+    free of provider branches; a provider without prompt caching ignores it.
+    """
+    if not isinstance(content, list):
+        return None
+    if not content:
+        return EMPTY_TOOL_RESULT_TEXT
+    texts: list[str] = []
+    for part in content:
+        if _part_keys_not_to_flatten(part):
+            return None
+        if isinstance(part, str):
+            texts.append(part)
+        elif (
+            isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        ):
+            texts.append(part["text"])
+        else:
+            return None
+    return "".join(texts)
+
+
 def _sanitise_messages(messages: Any) -> tuple[list[Any], int]:
     """`messages` with unusable tool calls repaired or dropped, and a repair count.
 
@@ -1160,9 +1226,16 @@ def _sanitise_messages(messages: Any) -> tuple[list[Any], int]:
     is kept only when it answers a call kept on the assistant message just
     before it, and an assistant message left with neither tool calls nor
     content is dropped, since `content` is only optional beside `tool_calls`.
+
+    A tool result sent as an array of text parts is also rewritten as the
+    equivalent string (see `_tool_content_as_text`). That shape is valid, so it
+    is not counted as a repair; it is rewritten because some providers reject
+    it and fail the whole request.
     """
     cleaned: list[Any] = []
     repairs = 0
+    flattened = 0
+    flattened_empty = 0
     # Ids of the calls kept on the most recent assistant message: the only ones
     # a `tool` message may answer.
     live_ids: set[str] = set()
@@ -1174,6 +1247,23 @@ def _sanitise_messages(messages: Any) -> tuple[list[Any], int]:
             if message.get("tool_call_id") not in live_ids:
                 repairs += 1
                 continue
+            content = message.get("content")
+            text = _tool_content_as_text(content)
+            if text is not None:
+                # A copy: the caller's conversation is never edited in place.
+                message = {**message, "content": text}
+                flattened += 1
+                flattened_empty += not content
+            elif isinstance(content, list):
+                # Content itself is never logged: it may hold document text.
+                logger.debug(
+                    "Left a list-shaped tool result unchanged: flattening would lose "
+                    "non-text parts or part metadata",
+                    parts=len(content),
+                    cache_control_parts=sum(
+                        1 for part in content if _part_keys_not_to_flatten(part)
+                    ),
+                )
             cleaned.append(message)
             continue
         live_ids = set()
@@ -1220,6 +1310,12 @@ def _sanitise_messages(messages: Any) -> tuple[list[Any], int]:
                 # nothing to say, and no provider accepts it saying nothing.
                 continue
         cleaned.append(message)
+    if flattened:
+        logger.debug(
+            "Flattened list-shaped tool results to text for provider compatibility",
+            tool_messages=flattened,
+            empty=flattened_empty,
+        )
     return cleaned, repairs
 
 

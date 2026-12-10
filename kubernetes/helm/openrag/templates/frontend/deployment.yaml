@@ -56,6 +56,8 @@ spec:
               value: "{{ include "openrag.fullname" . }}-backend"
             - name: OPENRAG_FRONTEND_BASE_PATH
               value: {{ .Values.frontend.basePath | quote }}
+            - name: OPENRAG_UI_LOCALES
+              value: {{ .Values.frontend.uiLocales | quote }}
           volumeMounts:
             # The entrypoint copies and patches generated assets here so the
             # image itself remains usable with readOnlyRootFilesystem: true.
