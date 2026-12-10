@@ -1,3 +1,4 @@
+import { NextIntlClientProvider } from "next-intl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "@/test-utils/render";
 import { mockRouter } from "@/test-utils/router";
@@ -42,11 +43,24 @@ describe("TimeZoneSync", () => {
     expect(mockRouter.refresh).not.toHaveBeenCalled();
   });
 
-  it("does not refresh again when the server ignored the saved zone", () => {
+  it("refreshes when another tab already saved the zone", () => {
     document.cookie = `NEXT_TIMEZONE=${BROWSER_ZONE}; path=/`;
     renderWithProviders(<TimeZoneSync />, {
       i18n: { locale: "en", timeZone: "UTC" },
     });
-    expect(mockRouter.refresh).not.toHaveBeenCalled();
+    expect(mockRouter.refresh).toHaveBeenCalledOnce();
+  });
+
+  it("refreshes at most once per page load", () => {
+    // After the refresh the server still answers with a zone other than the
+    // browser's, as when it can't format the browser's zone.
+    const page = (zone: string) => (
+      <NextIntlClientProvider locale="en" timeZone={zone}>
+        <TimeZoneSync />
+      </NextIntlClientProvider>
+    );
+    const { rerender } = renderWithProviders(page("UTC"));
+    rerender(page("Etc/GMT+1"));
+    expect(mockRouter.refresh).toHaveBeenCalledOnce();
   });
 });

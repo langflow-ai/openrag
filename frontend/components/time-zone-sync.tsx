@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useTimeZone } from "next-intl";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { readBrowserCookie, writeBrowserCookie } from "@/i18n/browser-cookie";
 import { TIME_ZONE_COOKIE } from "@/i18n/time-zone";
 
@@ -16,14 +16,20 @@ import { TIME_ZONE_COOKIE } from "@/i18n/time-zone";
 export function TimeZoneSync() {
   const serverZone = useTimeZone();
   const router = useRouter();
+  // A refresh keeps this component mounted, so the flag allows one attempt per
+  // page load. If the server can't format the zone and answers with UTC again,
+  // it stays at one. The cookie can't serve as that guard: another tab may
+  // have just saved the same zone while this page still rendered in UTC.
+  const attempted = useRef(false);
 
   useEffect(() => {
+    if (attempted.current) return;
     const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (!browserZone || browserZone === serverZone) return;
-    // The cookie already holds this zone but the server still answered with
-    // another one, so it can't format this zone. Refreshing would loop.
-    if (readBrowserCookie(TIME_ZONE_COOKIE) === browserZone) return;
-    writeBrowserCookie(TIME_ZONE_COOKIE, browserZone);
+    attempted.current = true;
+    if (readBrowserCookie(TIME_ZONE_COOKIE) !== browserZone) {
+      writeBrowserCookie(TIME_ZONE_COOKIE, browserZone);
+    }
     router.refresh();
   }, [serverZone, router]);
 
