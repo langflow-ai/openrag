@@ -17,8 +17,8 @@ import { RequirePermission } from "@/components/require-permission";
 import { Button } from "@/components/ui/button";
 import { useIsCloudBrand } from "@/contexts/brand-context";
 import { useKnowledgeFilter } from "@/contexts/knowledge-filter-context";
+import { useLimitSearchInput } from "@/hooks/use-limit-search-input";
 import { trackButton } from "@/lib/analytics";
-import { limitSearchInput } from "@/lib/limit-search-input";
 import { cn } from "@/lib/utils";
 import { filterAccentClasses } from "./knowledge-filter-panel";
 import { SyncConfirmDialog } from "./sync-confirm-dialog";
@@ -45,6 +45,7 @@ export const KnowledgeSearchBar = ({
   onDeleteSelected,
 }: KnowledgeSearchBarProps) => {
   const isCloudBrand = useIsCloudBrand();
+  const limitSearchInput = useLimitSearchInput();
   const controlled = onSearch != null;
   const {
     selectedFilter,

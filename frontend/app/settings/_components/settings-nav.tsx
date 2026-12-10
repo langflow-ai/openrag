@@ -1,8 +1,8 @@
 "use client";
 
-// Reference pattern for converting components to next-intl: keys live in messages/en.json under settings.nav.
+// Reference pattern for converting components to next-intl: keys live in messages/en/settings.json under nav.
 // Use const t = useTranslations("settings.nav") then t(key). Keys are typed from
-// en.json, so a typo fails tsc.
+// the English messages, so a typo fails tsc.
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";

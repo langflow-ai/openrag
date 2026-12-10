@@ -37,7 +37,9 @@
  * or `await waitFor(...)`, never a bare `getBy…` on the first tick.
  *
  * `I18nProvider` with English messages is always applied; override with
- * `i18n: { locale, messages?, enabledLocales? }` (e.g. `await loadMessages("fr")`).
+ * `i18n: { locale, messages?, enabledLocales?, timeZone? }` (e.g.
+ * `await loadMessages("fr")`). The time zone defaults to UTC so date output
+ * doesn't depend on the machine running the tests.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type RenderOptions, render } from "@testing-library/react";
@@ -55,7 +57,7 @@ import { UnsavedChangesProvider } from "@/contexts/unsaved-changes-context";
 import type { Messages } from "@/i18n/load-messages";
 import type { Locale } from "@/i18n/locales";
 import type { Brand } from "@/lib/brand";
-import en from "@/messages/en.json";
+import en from "@/messages/en";
 import type { AuthScenario } from "@/test-utils/fixtures/auth";
 import { authHandlers } from "@/test-utils/msw/auth";
 import { server } from "@/test-utils/msw/server";
@@ -184,7 +186,12 @@ export interface ProviderOptions {
    * English with only `en` enabled. For a non-English locale pass
    * `messages: await loadMessages(locale)`.
    */
-  i18n?: { locale: Locale; messages?: Messages; enabledLocales?: Locale[] };
+  i18n?: {
+    locale: Locale;
+    messages?: Messages;
+    enabledLocales?: Locale[];
+    timeZone?: string;
+  };
 }
 
 interface RenderWithProvidersOptions
@@ -228,6 +235,7 @@ function buildWrapper(
         <I18nProvider
           locale={i18n.locale}
           messages={i18n.messages ?? en}
+          timeZone={i18n.timeZone ?? "UTC"}
           enabledLocales={i18n.enabledLocales ?? ["en"]}
         >
           {tree}
