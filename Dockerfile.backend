@@ -54,6 +54,34 @@ COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv,uid=0,gid=0 \
     uv sync --extra apm
 
+# SharePoint Server (NTLM) customer connector plug-in, preinstalled for CPD.
+# Installed is not enabled: the backend imports it only when
+# OPENRAG_CONNECTOR_PLUGINS names sharepoint_onprem (set by the deployment).
+# requirements.txt hash-pins only the packages uv.lock does not already install
+# (regenerate with `make sharepoint-onprem-requirements`). The package itself is
+# our own source, installed without dependencies. The final check proves every
+# requirement the plug-in and its new dependencies declare is met by the
+# installed (locked) versions. It is scoped to them on purpose: a whole-venv
+# `uv pip check` fails on uv.lock's deliberate filelock override (pyproject.toml).
+COPY customer_connectors/sharepoint_onprem/pyproject.toml \
+     customer_connectors/sharepoint_onprem/requirements.txt \
+     ./customer_connectors/sharepoint_onprem/
+COPY customer_connectors/sharepoint_onprem/src/ ./customer_connectors/sharepoint_onprem/src/
+RUN --mount=type=cache,target=/root/.cache/uv,uid=0,gid=0 \
+    uv pip install --python /app/.venv/bin/python --require-hashes --no-deps \
+        -r customer_connectors/sharepoint_onprem/requirements.txt \
+    && uv pip install --python /app/.venv/bin/python --no-deps \
+        ./customer_connectors/sharepoint_onprem \
+    && /app/.venv/bin/python -c "import requests_ntlm, spnego; \
+from importlib.metadata import distribution, version; \
+from packaging.requirements import Requirement; \
+reqs = [Requirement(r) for p in ('openrag-sharepoint-onprem', 'requests-ntlm', 'pyspnego') \
+        for r in distribution(p).requires or []]; \
+bad = [str(r) for r in reqs if (r.marker is None or r.marker.evaluate({'extra': ''})) \
+       and not r.specifier.contains(version(r.name), prereleases=True)]; \
+assert not bad, f'unsatisfied plug-in requirements: {bad}'" \
+    && rm -rf customer_connectors
+
 # Application (invalidates after deps only when src/flows change)
 COPY src/ ./src/
 COPY enhancements/ ./enhancements/
