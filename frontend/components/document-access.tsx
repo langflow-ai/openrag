@@ -166,12 +166,14 @@ function buildAccess(file: Access | undefined): AccessView {
     if (!byPrincipal.has(principal)) direct.push(named(principal, "user"));
   }
   // Top-level groups: granted on the file, not only nested inside another group.
-  const groups = [...groupIds]
-    .filter((group) => byPrincipal.get(group)?.direct !== false)
-    .map((group) => ({
+  const groups: { group: Entry; members: Entry[] }[] = [];
+  for (const group of groupIds) {
+    if (byPrincipal.get(group)?.direct === false) continue;
+    groups.push({
       group: named(group, "group"),
       members: membersByGroup.get(group) ?? [],
-    }));
+    });
+  }
   return { grouped: true, direct, groups };
 }
 
