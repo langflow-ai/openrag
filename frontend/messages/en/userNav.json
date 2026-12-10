@@ -1,0 +1,10 @@
+{
+  "signIn": "Sign In",
+  "version": "Version",
+  "versionValue": "v{version}",
+  "theme": "Theme",
+  "language": "Language",
+  "logout": "Logout",
+  "toggleTheme": "Toggle theme",
+  "changeLanguage": "Change language"
+}
