@@ -74,6 +74,21 @@ describe("LanguageMenuButton", () => {
     expect(mockRouter.refresh).toHaveBeenCalledTimes(2);
   });
 
+  it("refreshes when the saved choice hasn't reached the page yet", async () => {
+    const user = userEvent.setup();
+    // A refresh that never landed: the cookie says fr, the page is still en.
+    document.cookie = "NEXT_LOCALE=fr; path=/";
+    renderWithProviders(<LanguageMenuButton />, { i18n: both });
+
+    await user.click(screen.getByRole("button", { name: "Change language" }));
+    await user.click(
+      await screen.findByRole("menuitemradio", { name: "Français" }),
+    );
+
+    expect(document.cookie).toContain("NEXT_LOCALE=fr");
+    expect(mockRouter.refresh).toHaveBeenCalledOnce();
+  });
+
   it("does nothing when re-selecting the current locale", async () => {
     const user = userEvent.setup();
     renderWithProviders(<LanguageMenuButton />, { i18n: both });

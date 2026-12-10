@@ -48,10 +48,11 @@ function useLanguageChoice() {
   // that rewrites Host would reject. The server ignores a cookie that names a
   // locale not in OPENRAG_UI_LOCALES, so it needs no validation here.
   const choose = (value: string) => {
-    // Compare with the saved choice, not `current`: until the refresh lands,
-    // useLocale() still reports the old locale, and a newer choice must win.
+    // Until the refresh lands, useLocale() still reports the old locale, so a
+    // newer choice must be compared with the saved one too. Skip only when
+    // both agree; a cookie the page hasn't caught up with still refreshes.
     const saved = readLocaleCookie() ?? current;
-    if (!isLocale(value) || value === saved) return;
+    if (!isLocale(value) || (value === saved && value === current)) return;
     document.cookie = `${LOCALE_COOKIE}=${value}; path=/; max-age=${LOCALE_COOKIE_MAX_AGE}; samesite=lax`;
     router.refresh();
   };
