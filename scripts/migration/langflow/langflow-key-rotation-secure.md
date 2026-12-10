@@ -174,12 +174,24 @@ Decryption using UTF-8 encoded API key failed. Error: InvalidToken(). Retrying d
 API key decryption failed after retry. This may indicate a corrupted key or SECRET_KEY mismatch. Primary error: InvalidToken(), Secondary error: InvalidToken()
 ```
 
-To finish such a rotation, run steps 2 to 6 again with these changes, and skip step 7 (the Secret already holds the new key):
+Langflow decrypts those values to an empty string. When OpenRAG patches its MCP servers, it writes the configuration back, so the `x-api-key` of the `lf-starter_project` server is stored as an empty string. The MCP decryption errors then stop, but the agent's MCP tools get `401 API key required for this project`. Re-encrypting cannot bring that value back; `--repair` restores it from the API key Langflow created together with the server.
 
-- Step 2: write the **old** key (the previous version in Secrets Manager, or the `secret_key.backup.*` file the earlier run wrote) to `$K/old`.
-- Step 3: write the **current** key (the one in `openrag-lf-env`) to `$K/new` instead of generating one.
+To finish such a rotation:
 
-Values already under the new key are left as they are, so the run re-encrypts only the values the earlier run skipped. The dry run must report `Failed: 0` for every step. A value Langflow rewrote after the earlier rotation holds whatever was written then; restore it from the database backup if it is wrong.
+1. Scale the OpenRAG backend deployment to 0, so it does not patch the MCP servers while you work: `kubectl -n <TENANT_NAMESPACE> scale deployment <OPENRAG_BACKEND_DEPLOYMENT> --replicas=0`.
+2. In the Langflow pod, copy the database with SQLite's backup API, which also captures the WAL:
+   ```
+   python3 -c "import sqlite3; sqlite3.connect('/app/data/langflow.db').backup(sqlite3.connect('/app/data/langflow.db.before-repair'))"
+   ```
+3. Run steps 2 to 6 again with these changes, and skip step 7 (the Secret already holds the new key):
+   - Step 2: write the **old** key (the previous version in Secrets Manager, or the `secret_key.backup.*` file the earlier run wrote) to `$K/old`.
+   - Step 3: write the **current** key (the one in `openrag-lf-env`) to `$K/new` instead of generating one.
+   - Steps 5 and 6: add `--repair` to the command.
+4. Restart Langflow (step 9), then scale the OpenRAG backend back up.
+
+Values already under the new key are left as they are, so the run re-encrypts only the values the earlier run skipped. The dry run must report `Failed: 0` for every step and `Needs a manual fix: 0` in the repair step.
+
+The repair writes a key only when exactly one active API key of the server's owner is named `MCP Project <project> - default` or `MCP Project <project> - <username>` and matches its stored hash. Langflow accepts any active key of the project owner on that project's MCP endpoint. If several keys match (Langflow creates a new one each time it regenerates the server, for example after an upgrade), the run lists the server under `ACTION NEEDED`; rerun with `--repair-use-newest`, or delete the server in Langflow and restart Langflow so it recreates the server with a new key, then revoke the old key. Secrets you typed into other MCP servers cannot be recovered and must be entered again.
 
 ## Rollback
 

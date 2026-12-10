@@ -25,6 +25,16 @@ with the same old and new keys finishes a rotation that skipped some fields.
 Run it with Langflow stopped and no background jobs queued or running: queued
 jobs' request overrides are encrypted under the key and are not rotated.
 
+--repair also restores the x-api-key of MCP servers whose value is empty. A
+rotation that skipped mcp_server left those values under the old key, Langflow
+decrypted them to "", and a client that wrote the config back (OpenRAG's MCP
+server patch does) stored the empty string. Langflow creates each project's MCP
+server together with an API key named "MCP Project <project> - default" or
+"MCP Project <project> - <username>", which still holds the value. The repair
+takes that key when exactly one active key of the server's owner matches by name
+and by api_key_hash, and writes it into every empty x-api-key slot. Anything else
+is listed for a manual fix.
+
 Usage:
     uv run python scripts/migrate_secret_key.py --help
     uv run python scripts/migrate_secret_key.py --dry-run
@@ -39,10 +49,12 @@ import json
 import os
 import platform
 import random
+import re
 import secrets
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
@@ -66,6 +78,9 @@ SENSITIVE_AUTH_FIELDS = ["oauth_client_secret", "api_key"]
 MCP_SECRET_CONFIG_MAPS = ("env", "headers")
 FERNET_VERSION_BYTE = 0x80
 FERNET_MIN_TOKEN_BYTES = 73  # version + timestamp + IV + one AES block + HMAC
+MCP_API_KEY_HEADER = "x-api-key"
+# Matches the project URLs Langflow writes into a project's MCP server config.
+MCP_PROJECT_URL = re.compile(r"/api/v1/mcp/project/([0-9a-fA-F-]{32,36})/")
 # Must match langflow.services.variable.constants.CREDENTIAL_TYPE
 CREDENTIAL_TYPE = "Credential"
 SSO_ENVELOPE_HEADER = "lf-sso:v1:hkdf-sha256-v1:aes-256-gcm"
@@ -371,6 +386,165 @@ def mcp_config_tokens(config: dict) -> list[str]:
     return [token for token in tokens if looks_like_fernet_token(token)]
 
 
+def mcp_api_key_slots(config: dict) -> list[tuple[str, str | int]]:
+    """Where an mcp_server.config entry keeps x-api-key: ("headers", name) or ("args", index)."""
+    slots: list[tuple[str, str | int]] = []
+    headers = config.get("headers")
+    if isinstance(headers, dict):
+        slots += [
+            ("headers", name)
+            for name in headers
+            if isinstance(name, str) and name.casefold() == MCP_API_KEY_HEADER
+        ]
+    args = config.get("args")
+    for position in mcp_header_arg_positions(args):
+        name = args[position - 1]
+        if isinstance(name, str) and name.casefold() == MCP_API_KEY_HEADER:
+            slots.append(("args", position))
+    return slots
+
+
+def mcp_project_id(config: dict) -> UUID | None:
+    """The Langflow project a server points at, read from its URL or proxy arguments."""
+    for value in [config.get("url"), *(config.get("args") or [])]:
+        if isinstance(value, str) and (match := MCP_PROJECT_URL.search(value)):
+            try:
+                return UUID(match.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+def as_uuid(value: object) -> UUID | None:
+    """Normalise ids: SQLite stores UUIDs as 32 hex characters, Postgres returns UUID objects."""
+    try:
+        return value if isinstance(value, UUID) else UUID(str(value))
+    except ValueError:
+        return None
+
+
+def as_utc(value: object) -> datetime | None:
+    """Read a timestamp column; SQLite returns naive ISO strings that Langflow wrote in UTC."""
+    if value is None:
+        return None
+    parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def mcp_server_api_keys(
+    api_keys: list, owner: UUID, names: set[str], old_key: str, new_key: str
+) -> list[tuple[datetime, str]]:
+    """Active, unexpired keys of the owner with one of the names, as (created_at, plaintext).
+
+    A key counts only if its stored value decrypts and, when Langflow stored a hash,
+    the hash matches the plaintext.
+    """
+    now = datetime.now(UTC)
+    found = []
+    for user_id, name, stored, stored_hash, is_active, expires_at, created_at in api_keys:
+        if as_uuid(user_id) != owner or name not in names or not is_active or not stored:
+            continue
+        expiry = as_utc(expires_at)
+        if expiry is not None and expiry <= now:
+            continue
+        plaintext = stored
+        if looks_like_fernet_token(stored):
+            plaintext = None
+            for key in (new_key, old_key):
+                try:
+                    plaintext = decrypt_with_key(stored, key)
+                    break
+                except InvalidToken:
+                    continue
+            if plaintext is None:
+                continue
+        if stored_hash and hashlib.sha256(plaintext.encode()).hexdigest() != stored_hash:
+            continue
+        found.append((as_utc(created_at) or datetime.min.replace(tzinfo=UTC), plaintext))
+    return found
+
+
+def repair_mcp_api_keys(
+    conn, old_key: str, new_key: str, *, dry_run: bool, use_newest: bool
+) -> tuple[int, list[str]]:
+    """Restore empty x-api-key values in mcp_server.config from the matching API key.
+
+    Returns:
+        Tuple of (repaired_server_count, manual_fixes) where manual_fixes describes
+        each server that has an empty x-api-key the repair could not fill.
+    """
+    if not inspect(conn).has_table("mcp_server"):
+        return 0, []
+    folders = conn.execute(text("SELECT id, name, user_id FROM folder")).fetchall()
+    usernames = {
+        as_uuid(user_id): username
+        for user_id, username in conn.execute(text('SELECT id, username FROM "user"'))
+    }
+    api_keys = conn.execute(
+        text(
+            "SELECT user_id, name, api_key, api_key_hash, is_active, expires_at, created_at FROM apikey"
+        )
+    ).fetchall()
+    servers = conn.execute(
+        text("SELECT id, user_id, name, config FROM mcp_server WHERE config IS NOT NULL")
+    ).fetchall()
+
+    repaired, manual = 0, []
+    for server_id, server_user_id, server_name, raw_config in servers:
+        try:
+            config = raw_config if isinstance(raw_config, dict) else json.loads(raw_config)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(config, dict):
+            continue
+        empty_slots = [
+            (place, where)
+            for place, where in mcp_api_key_slots(config)
+            if config[place][where] == ""
+        ]
+        if not empty_slots:
+            continue
+
+        owner = as_uuid(server_user_id)
+        project_id = mcp_project_id(config)
+        folder_name = next(
+            (
+                name
+                for folder_id, name, user_id in folders
+                if as_uuid(folder_id) == project_id and as_uuid(user_id) == owner
+            ),
+            None,
+        )
+        if folder_name is None:
+            manual.append(f"'{server_name}': no project of its owner matches the server URL")
+            continue
+        names = {
+            f"MCP Project {folder_name} - default",
+            f"MCP Project {folder_name} - {usernames.get(owner)}",
+        }
+        candidates = mcp_server_api_keys(api_keys, owner, names, old_key, new_key)
+        if not candidates:
+            manual.append(f"'{server_name}': no active API key named {' or '.join(sorted(names))}")
+            continue
+        if len(candidates) > 1 and not use_newest:
+            manual.append(
+                f"'{server_name}': {len(candidates)} API keys match; rerun with --repair-use-newest to use the newest"
+            )
+            continue
+        plaintext = max(candidates)[1]
+        for place, where in empty_slots:
+            config[place][where] = encrypt_with_key(plaintext, new_key)
+        if not dry_run:
+            conn.execute(
+                text("UPDATE mcp_server SET config = :val WHERE id = :id"),
+                {"val": json.dumps(config), "id": server_id},
+            )
+        slots = ", ".join(f"{place}[{where}]" for place, where in empty_slots)
+        print(f"   {'Would repair' if dry_run else 'Repaired'} '{server_name}': {slots}")
+        repaired += 1
+    return repaired, manual
+
+
 def verify_migration(conn, new_key: str) -> tuple[int, int]:
     """Verify migrated data can be decrypted with the new key.
 
@@ -520,6 +694,8 @@ def migrate(
     new_key: str | None = None,
     *,
     dry_run: bool = False,
+    repair: bool = False,
+    repair_use_newest: bool = False,
 ):
     """Run the secret key migration.
 
@@ -529,6 +705,8 @@ def migrate(
         old_key: Current secret key. If None, reads from config_dir/secret_key.
         new_key: New secret key. If None, generates a secure random key.
         dry_run: If True, simulates migration without making changes.
+        repair: If True, restores empty MCP server x-api-key values (see module docstring).
+        repair_use_newest: With repair, use the newest key when several match.
 
     The migration runs as an atomic transaction - either all database changes
     succeed or none are applied. Key files are only modified after successful
@@ -778,9 +956,22 @@ def migrate(
             conn.rollback()
             sys.exit(1)
 
+        repaired, manual_fixes = 0, []
+        if repair:
+            print(f"\n{step}. Repairing empty MCP server API keys...")
+            step += 1
+            repaired, manual_fixes = repair_mcp_api_keys(
+                conn, old_key, new_key, dry_run=dry_run, use_newest=repair_use_newest
+            )
+            for fix in manual_fixes:
+                print(f"   Needs a manual fix: {fix}")
+            print(
+                f"   {'Would repair' if dry_run else 'Repaired'}: {repaired}, Needs a manual fix: {len(manual_fixes)}"
+            )
+
         # Verify migrated data can be decrypted with new key.
         # Skipped on dry run: nothing was written, so the DB still holds old-key ciphertext.
-        if total_migrated > 0 and not dry_run:
+        if total_migrated + repaired > 0 and not dry_run:
             print(f"\n{step}. Verifying migration...")
             verified, verify_failed = verify_migration(conn, new_key)
             if verify_failed > 0:
@@ -824,6 +1015,15 @@ def migrate(
         print("1. Start Langflow and verify everything works")
         print("2. Users must log in again (JWT sessions invalidated)")
         print("3. Once verified, you may delete the backup key file")
+
+    if manual_fixes:
+        print(f"\nACTION NEEDED: {len(manual_fixes)} MCP server(s) still have an empty x-api-key:")
+        for fix in manual_fixes:
+            print(f"  - {fix}")
+        print("Give each one a working API key in Langflow. For a project's own server, delete the")
+        print(
+            "server and restart Langflow, which recreates it with a new key; then revoke the old key."
+        )
 
     if total_failed > 0:
         print(f"\nWarning: {total_failed} items could not be migrated.")
@@ -886,6 +1086,16 @@ Examples:
         metavar="KEY",
         help="New secret key (default: auto-generated)",
     )
+    parser.add_argument(
+        "--repair",
+        action="store_true",
+        help="Restore empty MCP server x-api-key values from the matching Langflow API key",
+    )
+    parser.add_argument(
+        "--repair-use-newest",
+        action="store_true",
+        help="With --repair, use the newest key when several API keys match a server",
+    )
 
     args = parser.parse_args()
 
@@ -903,6 +1113,8 @@ Examples:
         old_key=args.old_key,
         new_key=args.new_key,
         dry_run=args.dry_run,
+        repair=args.repair or args.repair_use_newest,
+        repair_use_newest=args.repair_use_newest,
     )
 
 
