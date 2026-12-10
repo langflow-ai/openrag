@@ -764,10 +764,23 @@ function ChatPage() {
     },
   );
 
-  const resolveSendScope = async (generation: number) => {
+  const resolveSendScope = async (
+    generation: number,
+  ): Promise<{
+    filter: KnowledgeFilterData | null;
+    processedFilters: ReturnType<typeof buildSearchPayloadFilters>;
+    limit: number;
+    scoreThreshold: number;
+  } | null> => {
     const current = conversationFilterRef.current;
     const filter = await latestSavedFilter(current);
     if (generation !== sendGenerationRef.current) return null;
+    // The selection changed while the filter loaded (cleared by the user, or
+    // dropped because it was deleted). Send with the selection as it is now,
+    // and don't put the old filter back.
+    if (conversationFilterRef.current?.id !== current?.id) {
+      return resolveSendScope(generation);
+    }
     if (
       filter &&
       current &&

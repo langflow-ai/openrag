@@ -676,5 +676,59 @@ describe("ChatPage — coverage for diff-flagged lines", () => {
       expect(sendStreamingMessageMock).not.toHaveBeenCalled();
       expect(chatFilterState.setLoading).toHaveBeenLastCalledWith(false);
     });
+
+    it("sends without the filter when it is cleared while the send loads it", async () => {
+      vi.useRealTimers();
+      let releaseFilter: () => void = () => {};
+      const filterHeld = new Promise<void>((resolve) => {
+        releaseFilter = resolve;
+      });
+      const filter = {
+        id: "f1",
+        name: "held",
+        description: "",
+        query_data: JSON.stringify({ filters: { data_sources: ["a.txt"] } }),
+        owner: "me",
+        created_at: "",
+        updated_at: "1",
+      };
+      const changed = {
+        ...filter,
+        query_data: JSON.stringify({ filters: { data_sources: ["b.txt"] } }),
+      };
+      chatFilterState.conversationFilter = filter;
+      const { rerender } = renderWithProviders(<ProtectedChatPage />, {
+        providers: ["auth"],
+        auth: authPresets.noAuthMode,
+        handlers: [
+          http.get("/api/knowledge-filter/f1", async () => {
+            await filterHeld;
+            return HttpResponse.json({ success: true, filter: changed });
+          }),
+        ],
+      });
+
+      fireEvent.change(await screen.findByRole("textbox"), {
+        target: { value: "what is in the file?" },
+      });
+      await act(async () => {
+        void chatCallbacks.onSubmit?.({ preventDefault() {} });
+      });
+
+      chatFilterState.conversationFilter = null;
+      rerender(<ProtectedChatPage />);
+      await act(async () => {
+        releaseFilter();
+      });
+
+      await waitFor(() => expect(sendStreamingMessageMock).toHaveBeenCalled());
+      const sent = sendStreamingMessageMock.mock.calls.at(-1)?.[0];
+      expect(sent.filter_id).toBeUndefined();
+      expect(sent.filters).toBeUndefined();
+      // The cleared filter is not put back.
+      expect(chatFilterState.setConversationFilter).not.toHaveBeenCalledWith(
+        changed,
+      );
+    });
   });
 });

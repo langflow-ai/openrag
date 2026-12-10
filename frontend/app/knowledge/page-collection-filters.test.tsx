@@ -12,6 +12,7 @@
 
 import { act, fireEvent } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
+import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useKnowledgeFilter } from "@/contexts/knowledge-filter-context";
 import { authPresets } from "@/test-utils/fixtures/auth";
@@ -94,11 +95,12 @@ async function click(el: HTMLElement) {
   });
 }
 
-async function renderPage() {
+async function renderPage(extra?: ReactNode) {
   setMockLocation({ pathname: "/knowledge" });
   renderWithProviders(
     <>
       <Controls />
+      {extra}
       <ProtectedSearchPage />
     </>,
     {
@@ -178,6 +180,33 @@ describe("Knowledge page with two collection filters", () => {
     const scoped = requests.filter((r) => r.filterId === "legal");
     expect(scoped.length).toBeGreaterThan(0);
     expect(scoped.every((r) => r.endpoint === "files")).toBe(true);
+  });
+
+  it("keeps an ordinary saved filter on search, which maps child pages to their website", async () => {
+    let selectOrdinary: () => void = () => {};
+    function OrdinaryControl() {
+      const { setSelectedFilter } = useKnowledgeFilter();
+      selectOrdinary = () =>
+        setSelectedFilter({
+          ...LEGAL,
+          id: "docs-pages",
+          query_data: JSON.stringify({
+            query: "",
+            filters: {
+              data_sources: ["guide-page"],
+              document_types: ["*"],
+              owners: ["*"],
+              connector_types: ["*"],
+            },
+          }),
+        });
+      return null;
+    }
+    await renderPage(<OrdinaryControl />);
+    await act(async () => selectOrdinary());
+
+    await waitFor(() => expect(last().filterId).toBe("docs-pages"));
+    expect(last().endpoint).toBe("search");
   });
 
   it("never asks for the other collection while one is selected", async () => {

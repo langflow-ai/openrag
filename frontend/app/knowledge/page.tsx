@@ -68,7 +68,10 @@ import { WebsitePagesView } from "@/components/website-pages-view";
 import { useIsCloudBrand } from "@/contexts/brand-context";
 import { getConnectorDescriptor } from "@/lib/connectors/registry";
 import { formatFileSize } from "@/lib/file-format";
-import { buildSearchPayloadFilters } from "@/lib/filter-normalization";
+import {
+  buildSearchPayloadFilters,
+  isCollectionFilter,
+} from "@/lib/filter-normalization";
 import {
   buildKnowledgeTableRows,
   getKnowledgeFileIdentity,
@@ -594,12 +597,16 @@ function SearchPage() {
         includeDates: false,
       }) !== undefined
     : false;
-  // With no search text, the paginated file list serves the table. A saved
-  // filter goes there too: /files applies its whole scope from `filter_id`,
-  // while chunk search would cap a large filter at 10,000 chunks.
+  // With no search text, the paginated file list serves the table. A
+  // collection goes there too: /files applies its whole scope from
+  // `filter_id`, while chunk search would cap it at 10,000 chunks. Other
+  // filters stay on search, which shows a website source when a filter names
+  // one of its child pages; /files lists no child pages.
   const isWildcardQuery =
     (effectiveSearchText === "" || effectiveSearchText === "*") &&
-    (!hasActiveFilters || Boolean(parsedFilterData?.filterId));
+    (!hasActiveFilters ||
+      (Boolean(parsedFilterData?.filterId) &&
+        isCollectionFilter(parsedFilterData?.filters)));
   const filterPageResetKey = buildFilterPageResetKey(parsedFilterData);
 
   // Retrieval uses the effective UTC bounds as-is; `dateRange` is display-only.
