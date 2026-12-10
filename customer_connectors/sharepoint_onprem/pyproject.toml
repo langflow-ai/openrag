@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openrag-sharepoint-onprem"
-version = "0.1.0"
+version = "0.2.0"
 description = "SharePoint Server (NTLM) connector for OpenRAG"
 requires-python = ">=3.11"
 dependencies = ["requests>=2.31,<3", "requests-ntlm>=1.3,<2"]
