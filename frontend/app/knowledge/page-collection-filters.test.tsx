@@ -157,7 +157,9 @@ describe("Knowledge page with two collection filters", () => {
     await click(screen.getByRole("button", { name: "select-legal" }));
     await waitFor(() => expect(last().filterId).toBe("legal"));
     expect(await screen.findByText("nda.pdf")).toBeInTheDocument();
-    expect(screen.queryByText("launch-plan.pdf")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByText("launch-plan.pdf")).not.toBeInTheDocument(),
+    );
 
     await click(screen.getByRole("button", { name: "select-marketing" }));
     await waitFor(() => expect(last().filterId).toBe("marketing"));
@@ -165,6 +167,17 @@ describe("Knowledge page with two collection filters", () => {
     await waitFor(() =>
       expect(screen.queryByText("nda.pdf")).not.toBeInTheDocument(),
     );
+  });
+
+  it("lists a collection through the paginated file list, not chunk search", async () => {
+    await renderPage();
+    await click(screen.getByRole("button", { name: "select-legal" }));
+    await waitFor(() => expect(last().filterId).toBe("legal"));
+    await screen.findByText("nda.pdf");
+
+    const scoped = requests.filter((r) => r.filterId === "legal");
+    expect(scoped.length).toBeGreaterThan(0);
+    expect(scoped.every((r) => r.endpoint === "files")).toBe(true);
   });
 
   it("never asks for the other collection while one is selected", async () => {

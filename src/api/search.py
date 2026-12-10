@@ -194,6 +194,26 @@ async def _website_page_search_result(
         if query and query != "*"
         else all_pages
     )
+    labels = body.filters.get("labels")
+    if labels and search_service is not None:
+        # Manifests don't carry labels. Keep only pages with a chunk in the
+        # collection; a page with no chunks can't be a member.
+        members = await search_service.search(
+            "*",
+            user_id=user.user_id,
+            jwt_token=user.jwt_token,
+            filters=body.filters,
+            limit=_MAX_KNOWLEDGE_SOURCE_CANDIDATES,
+            score_threshold=0,
+            result_mode="chunks",
+        )
+        member_ids = {
+            str(hit["web_page_id"]) for hit in members.get("results", []) if hit.get("web_page_id")
+        }
+        all_pages = [page for page in all_pages if str(page.get("web_page_id")) in member_ids]
+        matching_pages = [
+            page for page in matching_pages if str(page.get("web_page_id")) in member_ids
+        ]
     pages_by_id = {str(page["web_page_id"]): page for page in all_pages if page.get("web_page_id")}
     results_by_page_id = {
         str(page["web_page_id"]): _website_page_chunk(page)

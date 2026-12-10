@@ -215,6 +215,22 @@ async def test_get_knowledge_filter_reports_a_missing_document_as_not_found():
 
 
 @pytest.mark.asyncio
+async def test_get_knowledge_filter_reports_rejected_credentials():
+    from utils.opensearch_utils import AUTH_ERROR_MESSAGE
+
+    async def get(*, index, id):
+        raise RuntimeError("AuthenticationException(401, 'Unauthorized')")
+
+    class SessionManager:
+        def get_user_opensearch_client(self, user_id, jwt_token):
+            return SimpleNamespace(get=get)
+
+    result = await KnowledgeFilterService(SessionManager()).get_knowledge_filter("f1", user_id="u1")
+
+    assert result == {"success": False, "error": AUTH_ERROR_MESSAGE}
+
+
+@pytest.mark.asyncio
 async def test_get_knowledge_filter_keeps_other_errors():
     async def get(*, index, id):
         raise RuntimeError("connection refused")

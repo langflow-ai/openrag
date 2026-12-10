@@ -93,6 +93,51 @@ async def test_unknown_filter_is_rejected():
     assert err.value.status_code == 404
 
 
+class _RejectedCredentials:
+    async def get_knowledge_filter(self, filter_id, user_id=None, jwt_token=None):
+        from utils.opensearch_utils import AUTH_ERROR_MESSAGE
+
+        return {"success": False, "error": AUTH_ERROR_MESSAGE}
+
+
+@pytest.mark.asyncio
+async def test_rejected_credentials_are_a_401_not_a_missing_filter():
+    with pytest.raises(HTTPException) as err:
+        await apply_saved_filter("legal", {}, _RejectedCredentials(), USER)
+    assert err.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_list_files_answers_401_when_the_filter_lookup_is_unauthenticated():
+    from api.files import list_files
+
+    file_service = MagicMock()
+    file_service.list_files = AsyncMock()
+
+    with pytest.raises(HTTPException) as err:
+        await list_files(
+            page=1,
+            page_size=25,
+            sort_by="filename",
+            sort_order="asc",
+            connector_type=None,
+            mimetype=None,
+            owner=None,
+            search=None,
+            after_key=None,
+            data_sources=None,
+            created_after=None,
+            created_before=None,
+            filter_id="legal",
+            file_service=file_service,
+            knowledge_filter_service=_RejectedCredentials(),
+            user=USER,
+        )
+
+    assert err.value.status_code == 401
+    file_service.list_files.assert_not_awaited()
+
+
 # --- the endpoints -------------------------------------------------------------
 
 

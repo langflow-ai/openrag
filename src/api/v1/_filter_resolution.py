@@ -54,12 +54,17 @@ async def resolve_filter_id(
     """Resolve `filter_id` -> `{"filters": {...}, "limit": int, "score_threshold": float}`.
 
     Raises HTTPException(404) if the filter does not exist or is not accessible to
-    the calling user.
+    the calling user, and HTTPException(401) if OpenSearch rejected the caller's
+    credentials, so the client can sign in again.
     """
     result = await knowledge_filter_service.get_knowledge_filter(
         filter_id, user_id=user_id, jwt_token=jwt_token
     )
     if not result.get("success"):
+        from utils.opensearch_utils import AUTH_ERROR_MESSAGE, is_opensearch_auth_error
+
+        if is_opensearch_auth_error(result.get("error") or ""):
+            raise HTTPException(status_code=401, detail={"error": AUTH_ERROR_MESSAGE})
         raise HTTPException(
             status_code=404,
             detail={"error": f"Filter {filter_id} not found"},
