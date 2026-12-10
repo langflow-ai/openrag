@@ -55,6 +55,25 @@ describe("LanguageMenuButton", () => {
     expect(mockRouter.refresh).toHaveBeenCalledOnce();
   });
 
+  it("saves a newer choice made before the refresh lands", async () => {
+    const user = userEvent.setup();
+    // The refresh never re-renders with fr, so useLocale() stays "en".
+    renderWithProviders(<LanguageMenuButton />, { i18n: both });
+
+    const trigger = screen.getByRole("button", { name: "Change language" });
+    await user.click(trigger);
+    await user.click(
+      await screen.findByRole("menuitemradio", { name: "Français" }),
+    );
+    await user.click(trigger);
+    await user.click(
+      await screen.findByRole("menuitemradio", { name: "English" }),
+    );
+
+    expect(document.cookie).toContain("NEXT_LOCALE=en");
+    expect(mockRouter.refresh).toHaveBeenCalledTimes(2);
+  });
+
   it("does nothing when re-selecting the current locale", async () => {
     const user = userEvent.setup();
     renderWithProviders(<LanguageMenuButton />, { i18n: both });

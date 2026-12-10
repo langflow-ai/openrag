@@ -31,6 +31,14 @@ for (const locale of LOCALES) {
 // One year, in seconds.
 const LOCALE_COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
 
+function readLocaleCookie(): string | undefined {
+  const prefix = `${LOCALE_COOKIE}=`;
+  return document.cookie
+    .split("; ")
+    .find((c) => c.startsWith(prefix))
+    ?.slice(prefix.length);
+}
+
 function useLanguageChoice() {
   const locales = useEnabledLocales();
   const current = useLocale();
@@ -40,7 +48,10 @@ function useLanguageChoice() {
   // that rewrites Host would reject. The server ignores a cookie that names a
   // locale not in OPENRAG_UI_LOCALES, so it needs no validation here.
   const choose = (value: string) => {
-    if (!isLocale(value) || value === current) return;
+    // Compare with the saved choice, not `current`: until the refresh lands,
+    // useLocale() still reports the old locale, and a newer choice must win.
+    const saved = readLocaleCookie() ?? current;
+    if (!isLocale(value) || value === saved) return;
     document.cookie = `${LOCALE_COOKIE}=${value}; path=/; max-age=${LOCALE_COOKIE_MAX_AGE}; samesite=lax`;
     router.refresh();
   };
