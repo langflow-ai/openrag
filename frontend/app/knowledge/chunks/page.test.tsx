@@ -16,7 +16,7 @@ import type { ChunkResult } from "@/app/api/queries/useGetSearchQuery";
 import { authPresets } from "@/test-utils/fixtures/auth";
 import { server } from "@/test-utils/msw/server";
 import { renderWithProviders, waitFor } from "@/test-utils/render";
-import { setMockLocation } from "@/test-utils/router";
+import { mockRouter, setMockLocation } from "@/test-utils/router";
 import ProtectedChunksPage from "./page";
 
 function chunk(overrides: Partial<ChunkResult> = {}): ChunkResult {
@@ -58,7 +58,7 @@ describe("ChunksPage — highlight wiring", () => {
     });
 
     await waitFor(() => expect(calls.length).toBeGreaterThanOrEqual(1));
-    expect(calls.every((c) => c.query === "*")).toBe(true);
+    expect(calls.every((call) => call.query === "*")).toBe(true);
   });
 
   it("fires a second request with the search query when ?q= is present", async () => {
@@ -75,10 +75,9 @@ describe("ChunksPage — highlight wiring", () => {
       auth: authPresets.admin,
     });
 
-    // Two requests: wildcard (all chunks) + the search query (highlights).
     await waitFor(() => expect(calls.length).toBeGreaterThanOrEqual(2));
-    expect(calls.some((c) => c.query === "*")).toBe(true);
-    expect(calls.some((c) => c.query === "brown fox")).toBe(true);
+    expect(calls.some((call) => call.query === "*")).toBe(true);
+    expect(calls.some((call) => call.query === "brown fox")).toBe(true);
   });
 
   it("fires both wildcard and search requests when only some chunks match the search query", async () => {
@@ -101,7 +100,6 @@ describe("ChunksPage — highlight wiring", () => {
             warnings: [],
           });
         }
-        // Only c1 matches the search query — c2 must still survive in the merged result.
         return HttpResponse.json({
           results: [
             chunk({
@@ -120,7 +118,6 @@ describe("ChunksPage — highlight wiring", () => {
       auth: authPresets.admin,
     });
 
-    // Two requests must be fired: wildcard (full chunk list) + "fox" (highlights only).
     await waitFor(() => expect(queriesSeen.length).toBeGreaterThanOrEqual(2));
     expect(queriesSeen).toContain("*");
     expect(queriesSeen).toContain("fox");
@@ -167,11 +164,11 @@ describe("ChunksPage — highlight wiring", () => {
 });
 
 /**
- * Serve a minimal /api/search response carrying per-chunk access-control
- * fields. The query aggregates these onto the File object, making them visible
- * in the detail panel when chunkCount > 0.
+ * A minimal /api/search response carrying per-chunk access-control fields.
+ * The query aggregates these onto the File object, making them visible in the
+ * detail panel when chunkCount > 0.
  */
-function serveFile(chunkOverrides: Partial<ChunkResult>) {
+function searchHandler(chunkOverrides: Partial<ChunkResult>) {
   const baseChunk: ChunkResult = {
     filename: "access-test.pdf",
     mimetype: "application/pdf",
@@ -180,14 +177,16 @@ function serveFile(chunkOverrides: Partial<ChunkResult>) {
     score: 1,
     chunk_id: "c1",
   };
-  server.use(
-    http.post("/api/search", () =>
-      HttpResponse.json({
-        results: [{ ...baseChunk, ...chunkOverrides }],
-        warnings: [],
-      }),
-    ),
+  return http.post("/api/search", () =>
+    HttpResponse.json({
+      results: [{ ...baseChunk, ...chunkOverrides }],
+      warnings: [],
+    }),
   );
+}
+
+function serveFile(chunkOverrides: Partial<ChunkResult>) {
+  server.use(searchHandler(chunkOverrides));
 }
 
 describe("ChunksPage — access-control sections", () => {
@@ -271,20 +270,28 @@ describe("ChunksPage — access-control sections", () => {
     expect(screen.queryByText("u:spserver:farm:alice")).toBeNull();
   });
 
-  it("groups members under the group that granted them when labels say how", async () => {
+  const members = "g:sp:farm:members";
+  const finance = "g:sp:farm:finance";
+  // Alice: direct and via Members; Bob: via Members only; Carol: a label with
+  // no direct/via (written before grants were recorded); finance: an AD group
+  // with no listed members.
+  const serveGroupedFile = () => {
     setMockLocation({
       pathname: "/knowledge/chunks",
       searchParams: { filename: "access-test.pdf" },
     });
-    const members = "g:sp:farm:members";
-    const finance = "g:sp:farm:finance";
-    serveFile({
+    const handler = searchHandler({
       filename: "access-test.pdf",
-      allowed_users: ["alice@corp.example", "bob@corp.example"],
+      allowed_users: [
+        "alice@corp.example",
+        "bob@corp.example",
+        "carol@corp.example",
+      ],
       allowed_groups: [members, finance],
       allowed_principals: [
         "u:sp:farm:alice",
         "u:sp:farm:bob",
+        "u:sp:farm:carol",
         members,
         finance,
       ],
@@ -293,6 +300,7 @@ describe("ChunksPage — access-control sections", () => {
           principal: members,
           kind: "group",
           display_name: "Alpha Members",
+          external_id: "7",
           direct: true,
         },
         {
@@ -317,20 +325,32 @@ describe("ChunksPage — access-control sections", () => {
           direct: false,
           via: [members],
         },
+        {
+          principal: "u:sp:farm:carol",
+          kind: "user",
+          display_name: "Carol",
+          email: "carol@corp.example",
+        },
       ],
     });
-
     renderWithProviders(<ProtectedChunksPage />, {
       providers: ["tooltip", "auth", "knowledgeFilter"],
       auth: authPresets.admin,
+      handlers: [handler],
     });
+  };
+
+  it("groups members under the group that granted them when labels say how", async () => {
+    serveGroupedFile();
 
     await screen.findByText("Direct access", {}, { timeout: 5000 });
     expect(screen.queryByText("Allowed principals")).toBeNull();
-    // Only Alice is granted directly; Bob appears once the group is expanded.
+    // Alice is granted directly; Bob appears once the group is expanded.
     expect(screen.getByText("Alice")).toBeTruthy();
     expect(screen.queryByText("Bob")).toBeNull();
-    expect(screen.getByText("not listed")).toBeTruthy(); // AD group, no members
+    // A label without direct/via is still access, so Carol stays listed.
+    expect(screen.getByText("Carol")).toBeTruthy();
+    expect(screen.getByText("no members listed")).toBeTruthy();
 
     await userEvent.click(
       screen.getByRole("button", { name: /Alpha Members/ }),

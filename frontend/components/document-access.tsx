@@ -1,11 +1,8 @@
 "use client";
 
 import { ChevronDown, Search, Star } from "lucide-react";
-import { useState } from "react";
-import type {
-  File as KnowledgeFile,
-  PrincipalLabel,
-} from "@/app/api/queries/useGetSearchQuery";
+import { useMemo, useState } from "react";
+import type { File as KnowledgeFile } from "@/app/api/queries/useGetSearchQuery";
 import {
   Collapsible,
   CollapsibleContent,
@@ -41,6 +38,14 @@ type Access = Pick<
   | "allowed_principal_labels"
 >;
 
+type AccessView =
+  | { grouped: false; users: Entry[]; principals: Entry[]; groups: Entry[] }
+  | {
+      grouped: true;
+      direct: Entry[];
+      groups: { group: Entry; members: Entry[] }[];
+    };
+
 /**
  * Who can read a document, for the Document Details list.
  *
@@ -50,6 +55,34 @@ type Access = Pick<
  * access is enforced from allowed_users / allowed_principals, not labels.
  */
 export function DocumentAccess({ file }: { file: Access | undefined }) {
+  // Groups can list thousands of members; rebuild only when the file changes.
+  const access = useMemo(() => buildAccess(file), [file]);
+  if (!access.grouped) {
+    return (
+      <>
+        <EntryList title="Allowed users" entries={access.users} />
+        <EntryList title="Allowed principals" entries={access.principals} />
+        <EntryList title="Allowed groups" entries={access.groups} />
+      </>
+    );
+  }
+  return (
+    <>
+      <EntryList title="Direct access" entries={access.direct} />
+      {access.groups.length > 0 && (
+        <Row title="Groups">
+          <div className="space-y-1">
+            {access.groups.map(({ group, members }) => (
+              <GroupRow key={group.key} group={group} members={members} />
+            ))}
+          </div>
+        </Row>
+      )}
+    </>
+  );
+}
+
+function buildAccess(file: Access | undefined): AccessView {
   const labels = file?.allowed_principal_labels ?? [];
   const byPrincipal = new Map(labels.map((label) => [label.principal, label]));
   // allowed_users holds e-mails or connector logins; labels carry both.
@@ -95,88 +128,73 @@ export function DocumentAccess({ file }: { file: Access | undefined }) {
     (label) => label.direct !== undefined || (label.via?.length ?? 0) > 0,
   );
   if (!recordsGrants) {
-    return (
-      <>
-        <EntryList title="Allowed users" entries={[...users.values()]} />
-        <EntryList
-          title="Allowed principals"
-          entries={userPrincipals.map((p) => named(p, "user"))}
-        />
-        <EntryList
-          title="Allowed groups"
-          entries={[...groupIds].map((g) => named(g, "group"))}
-        />
-      </>
-    );
+    return {
+      grouped: false,
+      users: [...users.values()],
+      principals: userPrincipals.map((p) => named(p, "user")),
+      groups: [...groupIds].map((g) => named(g, "group")),
+    };
   }
 
-  const asEntry = (label: PrincipalLabel, note?: string): Entry => ({
-    ...named(label.principal, label.kind === "group" ? "group" : "user"),
-    note,
-  });
-  const direct = [
-    ...labels
-      // A user label without direct/via says nothing about how access was
-      // granted; it is still access, so it is listed here, not dropped.
-      .filter(
-        (label) =>
-          label.kind !== "group" &&
-          (label.direct || (label.direct === undefined && !label.via?.length)),
-      )
-      .map((label) => asEntry(label)),
-    // Values no label explains are still access: show them as they are.
-    ...unlabelledUsers,
-    ...userPrincipals
-      .filter((principal) => !byPrincipal.has(principal))
-      .map((principal) => named(principal, "user")),
-  ];
-  const membersOf = (group: string) =>
-    labels
-      .filter((label) => label.via?.includes(group))
-      .map((label) =>
-        label.kind === "group"
-          ? asEntry(label, "AD group")
-          : { ...asEntry(label), alsoDirect: label.direct === true },
-      );
+  const direct: Entry[] = [];
+  // One pass over the labels: a member is listed under every group it came
+  // through.
+  const membersByGroup = new Map<string, Entry[]>();
+  for (const label of labels) {
+    const isGroup = label.kind === "group";
+    const entry = named(label.principal, isGroup ? "group" : "user");
+    // A user label without direct/via says nothing about how access was
+    // granted; it is still access, so it is listed here, not dropped.
+    if (
+      !isGroup &&
+      (label.direct || (label.direct === undefined && !label.via?.length))
+    ) {
+      direct.push(entry);
+    }
+    const member = isGroup
+      ? { ...entry, note: "nested group" }
+      : { ...entry, alsoDirect: label.direct === true };
+    for (const group of label.via ?? []) {
+      const members = membersByGroup.get(group);
+      if (members) members.push(member);
+      else membersByGroup.set(group, [member]);
+    }
+  }
+  // Values no label explains are still access: show them as they are.
+  direct.push(...unlabelledUsers);
+  for (const principal of userPrincipals) {
+    if (!byPrincipal.has(principal)) direct.push(named(principal, "user"));
+  }
   // Top-level groups: granted on the file, not only nested inside another group.
   const groups = [...groupIds]
     .filter((group) => byPrincipal.get(group)?.direct !== false)
     .map((group) => ({
       group: named(group, "group"),
-      members: membersOf(group),
+      members: membersByGroup.get(group) ?? [],
     }));
-
-  return (
-    <>
-      <EntryList title="Direct access" entries={direct} />
-      {groups.length > 0 && (
-        <Row title="Groups">
-          <div className="space-y-1">
-            {groups.map(({ group, members }) => (
-              <GroupRow key={group.key} group={group} members={members} />
-            ))}
-          </div>
-        </Row>
-      )}
-    </>
-  );
+  return { grouped: true, direct, groups };
 }
 
 function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
   const [query, setQuery] = useState("");
   if (members.length === 0) {
+    // Zero members is ambiguous: an empty group, a directory group the source
+    // cannot expand, or a group whose membership is hidden.
     return (
       <div className="flex items-center gap-2 py-1 pl-5">
         <EntryLine entry={group} />
         <Tooltip>
           <TooltipTrigger asChild>
-            <span className="ml-auto shrink-0 rounded-full border px-2 text-xs text-muted-foreground">
-              not listed
+            <span
+              tabIndex={0}
+              className="ml-auto shrink-0 rounded-full border px-2 text-xs text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              no members listed
             </span>
           </TooltipTrigger>
           <TooltipContent>
-            The source does not list this group's members (for example an AD
-            group in SharePoint Server).
+            No members were recorded for this group. It may be empty, or the
+            source may not share its members.
           </TooltipContent>
         </Tooltip>
       </div>
@@ -201,17 +219,19 @@ function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
             />
             <EntryLine entry={group} focusable={false} />
             <span
+              aria-hidden
               className="ml-auto shrink-0 rounded-full border px-2 text-xs text-muted-foreground"
-              aria-label={`${members.length} members`}
             >
               {members.length}
             </span>
+            <span className="sr-only">{members.length} members</span>
           </CollapsibleTrigger>
         </TooltipTrigger>
         <TooltipContent>{group.detail}</TooltipContent>
       </Tooltip>
       <CollapsibleContent className="pl-5 pt-1">
-        {members.length > SEARCH_THRESHOLD && (
+        {/* Kept while a query is set, so a filter can always be cleared. */}
+        {(members.length > SEARCH_THRESHOLD || query) && (
           <Input
             icon={<Search className="h-4 w-4" />}
             value={query}
@@ -289,7 +309,18 @@ function EntryList({ title, entries }: { title: string; entries: Entry[] }) {
   );
 }
 
-function EntryLine({ entry }: { entry: Entry }) {
+/**
+ * Avatar and name. `focusable` (default) makes the name a keyboard tooltip
+ * trigger for its identifiers; pass false inside an interactive parent, which
+ * then owns focus and the tooltip.
+ */
+function EntryLine({
+  entry,
+  focusable = true,
+}: {
+  entry: Entry;
+  focusable?: boolean;
+}) {
   return (
     <>
       <span
@@ -302,12 +333,21 @@ function EntryLine({ entry }: { entry: Entry }) {
       >
         {entry.name.charAt(0).toUpperCase()}
       </span>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span className="min-w-0 truncate text-sm">{entry.name}</span>
-        </TooltipTrigger>
-        <TooltipContent>{entry.detail}</TooltipContent>
-      </Tooltip>
+      {focusable ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span
+              tabIndex={0}
+              className="min-w-0 truncate text-sm rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {entry.name}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>{entry.detail}</TooltipContent>
+        </Tooltip>
+      ) : (
+        <span className="min-w-0 truncate text-sm">{entry.name}</span>
+      )}
     </>
   );
 }
