@@ -551,7 +551,7 @@ If the Operator reverts this patch on its next reconcile, the backend would rest
 
 ```bash
 kubectl -n $NS delete pod $H                 # releases the volume and wipes /tmp/work, including the key files
-kubectl -n $NS scale deploy/$DEP --replicas=$REPLICAS
+kubectl -n $NS scale deploy/$DEP --replicas=1
 kubectl -n $NS rollout status deploy/$DEP --timeout=300s
 P=$(kubectl -n $NS get pod -l "$SEL" -o name | head -1)
 kubectl -n $NS logs $P -c backend --tail=5000 | grep -iE 'Failed to decrypt|unreadable|Cannot decrypt|Skipping stored connection' || echo "no decrypt errors"
