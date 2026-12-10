@@ -407,15 +407,29 @@ Define `hx` and `rot` again in every new terminal (the two function lines above)
 
 **5.1 Snapshot the volume.** Take a snapshot of the PVC `$PVC` with your usual tooling, now that writers are stopped.
 
-**5.2 Copy the files to your workstation.** Run from a private directory:
+**5.2 Copy the files to your workstation.** `kubectl exec` can drop the end of a binary stream and still exit 0, so the tar is built inside the helper first and the download is retried until its checksum matches. Run from a private directory:
 
 ```bash
 mkdir -p ~/openrag-rotation-$NS-$STAMP && chmod 700 ~/openrag-rotation-$NS-$STAMP && cd ~/openrag-rotation-$NS-$STAMP
-rot tar > pre-rotation.tar
-tar -tvf pre-rotation.tar
+rm -f pre-rotation.tar
+hx env DATA="$DATA" CFG="$CFG" sh -c 'python3 /tmp/rot.py tar > /tmp/pre-rotation.tar'
+SUM=$(hx sha256sum /tmp/pre-rotation.tar | cut -d' ' -f1); echo "pod checksum: $SUM"
+OK=no
+for i in 1 2 3 4 5; do
+  hx cat /tmp/pre-rotation.tar > pre-rotation.tar
+  if [ "$(shasum -a 256 pre-rotation.tar | cut -d' ' -f1)" = "$SUM" ]; then OK=yes; echo "download ok on try $i"; break; fi
+  echo "try $i: checksum mismatch, retrying"
+done
+[ "$OK" = yes ] && tar -tvf pre-rotation.tar || echo "STOP: download incomplete after 5 tries"
 ```
 
-The file list must contain `openrag.db`, every OAuth cache from the inventory, and `connections.json` if the inventory found one. Stop if one is missing. Store the tar with the old key.
+Go on to step 5.3 only when the output shows all of these:
+
+- `download ok on try N` (any `N` from 1 to 5). `try N: checksum mismatch, retrying` lines before it are fine.
+- A `tar -tvf` listing with no `tar:` error lines, such as `Truncated input file`.
+- In that listing: `openrag.db` with the same size as in step 4's inventory, every OAuth cache from the inventory, and `connections.json` if the inventory found one.
+
+If the output ends with `STOP: download incomplete after 5 tries`, or any of the above is missing, stop and do not go on. Store the tar with the old key.
 
 **5.3 Make an on-volume copy** (SQLite backup API for the database; refuses to overwrite):
 
