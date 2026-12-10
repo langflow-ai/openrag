@@ -1,0 +1,13 @@
+{
+  "settings": {
+    "nav": {
+      "connectors": "Connecteurs",
+      "providers": "Fournisseurs",
+      "ingestion": "Ingestion",
+      "agent": "Agent",
+      "advanced": "Avancé",
+      "apiKeys": "Clés d'API",
+      "connectorAccess": "Paramètres des connecteurs"
+    }
+  }
+}

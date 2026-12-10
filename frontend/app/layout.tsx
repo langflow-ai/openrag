@@ -1,7 +1,9 @@
 import type { Metadata } from "next";
 import { Chivo, IBM_Plex_Sans, Inter, JetBrains_Mono } from "next/font/google";
+import { getLocale, getMessages } from "next-intl/server";
 import "./globals.css";
 import { Analytics } from "@/components/analytics-provider";
+import { I18nProvider } from "@/components/i18n-provider";
 import { LayoutWrapper } from "@/components/layout-wrapper";
 import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "@/components/ui/sonner";
@@ -14,6 +16,7 @@ import { KnowledgeFilterProvider } from "@/contexts/knowledge-filter-context";
 import { SidebarOverlayProvider } from "@/contexts/sidebar-overlay-context";
 import { TaskProvider } from "@/contexts/task-context";
 import { UnsavedChangesProvider } from "@/contexts/unsaved-changes-context";
+import { getEnabledLocales } from "@/i18n/locales";
 import Providers from "./providers";
 
 const inter = Inter({
@@ -41,46 +44,55 @@ export const metadata: Metadata = {
   title: "OpenRAG",
   description: "Open source RAG (Retrieval Augmented Generation) system",
 };
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  const locale = await getLocale();
+  const messages = await getMessages();
+
   return (
-    <html lang="en" suppressHydrationWarning>
+    <html lang={locale} suppressHydrationWarning>
       <body
         className={`${inter.variable} ${jetbrainsMono.variable} ${chivo.variable} ${ibmPlexSans.variable} antialiased overflow-hidden bg-white dark:bg-black`}
       >
-        <ThemeProvider
-          attribute="class"
-          defaultTheme="dark"
-          enableSystem
-          disableTransitionOnChange
+        <I18nProvider
+          locale={locale}
+          messages={messages}
+          enabledLocales={getEnabledLocales()}
         >
-          <Providers>
-            <TooltipProvider>
-              <AuthProvider>
-                <Analytics />
-                <BrandProvider>
-                  <TaskProvider>
-                    <KnowledgeFilterProvider>
-                      <ConsoleStatusProvider>
-                        <ChatProvider>
-                          <UnsavedChangesProvider>
-                            <SidebarOverlayProvider>
-                              <LayoutWrapper>{children}</LayoutWrapper>
-                            </SidebarOverlayProvider>
-                          </UnsavedChangesProvider>
-                        </ChatProvider>
-                      </ConsoleStatusProvider>
-                    </KnowledgeFilterProvider>
-                  </TaskProvider>
-                </BrandProvider>
-              </AuthProvider>
-            </TooltipProvider>
-          </Providers>
-        </ThemeProvider>
-        <Toaster />
+          <ThemeProvider
+            attribute="class"
+            defaultTheme="dark"
+            enableSystem
+            disableTransitionOnChange
+          >
+            <Providers>
+              <TooltipProvider>
+                <AuthProvider>
+                  <Analytics />
+                  <BrandProvider>
+                    <TaskProvider>
+                      <KnowledgeFilterProvider>
+                        <ConsoleStatusProvider>
+                          <ChatProvider>
+                            <UnsavedChangesProvider>
+                              <SidebarOverlayProvider>
+                                <LayoutWrapper>{children}</LayoutWrapper>
+                              </SidebarOverlayProvider>
+                            </UnsavedChangesProvider>
+                          </ChatProvider>
+                        </ConsoleStatusProvider>
+                      </KnowledgeFilterProvider>
+                    </TaskProvider>
+                  </BrandProvider>
+                </AuthProvider>
+              </TooltipProvider>
+            </Providers>
+          </ThemeProvider>
+          <Toaster />
+        </I18nProvider>
       </body>
     </html>
   );

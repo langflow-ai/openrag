@@ -1,0 +1,62 @@
+language js
+
+// A string literal with a letter in it, or a template literal whose literal
+// chunks (not its ${...} expressions) contain a letter.
+pattern ui_string() {
+  or {
+    JsStringLiteralExpression() as $lit where { $lit <: r"(?s).*[A-Za-z].*" },
+    JsTemplateExpression() as $tpl where {
+      $tpl <: contains JsTemplateChunkElement() as $chunk where {
+        $chunk <: r"(?s).*[A-Za-z].*"
+      }
+    }
+  }
+}
+
+any {
+  JsxText() as $t where {
+    $t <: r"(?s).*[A-Za-z].*",
+    register_diagnostic(span=$t, message="Hard-coded UI text. Use t() from next-intl.")
+  },
+  JsxAttribute(name=$n, initializer=$v) where {
+    $n <: r"placeholder|title|label|aria-label|alt",
+    $v <: contains JsxString() as $s where { $s <: r"(?s).*[A-Za-z].*" },
+    register_diagnostic(span=$v, message="Hard-coded UI text in a prop. Use t() from next-intl.")
+  },
+  JsxExpressionChild(expression=$s1) where {
+    $s1 <: ui_string(),
+    register_diagnostic(span=$s1, message="Hard-coded UI text in a JSX expression. Use t() from next-intl.")
+  },
+  JsxExpressionChild(expression=JsConditionalExpression(consequent=$s2)) where {
+    $s2 <: ui_string(),
+    register_diagnostic(span=$s2, message="Hard-coded UI text in a JSX expression. Use t() from next-intl.")
+  },
+  JsxExpressionChild(expression=JsConditionalExpression(alternate=$s3)) where {
+    $s3 <: ui_string(),
+    register_diagnostic(span=$s3, message="Hard-coded UI text in a JSX expression. Use t() from next-intl.")
+  },
+  JsxExpressionChild(expression=JsLogicalExpression(right=$s4)) where {
+    $s4 <: ui_string(),
+    register_diagnostic(span=$s4, message="Hard-coded UI text in a JSX expression. Use t() from next-intl.")
+  },
+  JsxAttribute(name=$n5, initializer=JsxAttributeInitializerClause(value=JsxExpressionAttributeValue(expression=$s5))) where {
+    $n5 <: r"placeholder|title|label|aria-label|alt",
+    $s5 <: ui_string(),
+    register_diagnostic(span=$s5, message="Hard-coded UI text in a prop. Use t() from next-intl.")
+  },
+  JsxAttribute(name=$n6, initializer=JsxAttributeInitializerClause(value=JsxExpressionAttributeValue(expression=JsConditionalExpression(consequent=$s6)))) where {
+    $n6 <: r"placeholder|title|label|aria-label|alt",
+    $s6 <: ui_string(),
+    register_diagnostic(span=$s6, message="Hard-coded UI text in a prop. Use t() from next-intl.")
+  },
+  JsxAttribute(name=$n7, initializer=JsxAttributeInitializerClause(value=JsxExpressionAttributeValue(expression=JsConditionalExpression(alternate=$s7)))) where {
+    $n7 <: r"placeholder|title|label|aria-label|alt",
+    $s7 <: ui_string(),
+    register_diagnostic(span=$s7, message="Hard-coded UI text in a prop. Use t() from next-intl.")
+  },
+  JsxAttribute(name=$n8, initializer=JsxAttributeInitializerClause(value=JsxExpressionAttributeValue(expression=JsLogicalExpression(right=$s8)))) where {
+    $n8 <: r"placeholder|title|label|aria-label|alt",
+    $s8 <: ui_string(),
+    register_diagnostic(span=$s8, message="Hard-coded UI text in a prop. Use t() from next-intl.")
+  }
+}

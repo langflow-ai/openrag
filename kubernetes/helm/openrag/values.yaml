@@ -445,6 +445,10 @@ frontend:
   # /openrag-fe). Applied when each frontend pod starts; no image rebuild.
   basePath: ""
 
+  # Comma-separated UI languages offered in the language switcher (en, fr).
+  # English is always available.
+  uiLocales: "en"
+
   image:
     repository: langflowai/openrag-frontend
     tag: ""                               # Uses global.imageTag if empty
