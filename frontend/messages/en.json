@@ -19,7 +19,6 @@
     "language": "Language",
     "logout": "Logout",
     "toggleTheme": "Toggle theme",
-    "changeLanguage": "Change language",
-    "changeLanguageFailed": "Couldn't change the language. Try again."
+    "changeLanguage": "Change language"
   }
 }

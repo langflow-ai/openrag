@@ -87,6 +87,9 @@ Design notes and phased rollout: `local/plans/frontend-testing-foundation.md`.
 
 The frontend uses `next-intl` with no URL locale prefix; the locale comes from the `NEXT_LOCALE` cookie.
 
+- The root layout reads that cookie and `Accept-Language` on the server, so every page renders per request instead of being prerendered. This is deliberate: it gives the first paint the right language without a flash of English. Don't make the layout static again without moving locale detection to the client.
+- The language switcher writes the cookie from the browser and calls `router.refresh()`. Don't replace it with a server action: Next.js rejects server actions when a proxy rewrites `Host` without forwarding `X-Forwarded-Host`. `i18n/request.ts` ignores a cookie that names a locale not in `OPENRAG_UI_LOCALES`.
+
 - Add user-visible strings to `frontend/messages/en.json`, under a namespace per feature (`settings.nav`, `userNav`, …). `en.json` is the source of truth.
 - Read them with `useTranslations("namespace")` in client components and `getTranslations` in server components. Do not hard-code UI text in JSX.
 - `app/settings/_components/settings-nav.tsx` is the reference conversion; copy its pattern. In tests, pass `i18n: { locale, messages, enabledLocales }` to `renderWithProviders`.

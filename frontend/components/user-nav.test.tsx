@@ -7,8 +7,6 @@ import { authPresets } from "@/test-utils/fixtures/auth";
 import { renderWithProviders } from "@/test-utils/render";
 import { UserNav } from "./user-nav";
 
-vi.mock("@/i18n/actions", () => ({ setUserLocale: vi.fn() }));
-
 const themeState = vi.hoisted(() => ({
   theme: "light" as string,
   setTheme: vi.fn(),

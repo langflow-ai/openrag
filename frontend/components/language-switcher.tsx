@@ -3,8 +3,6 @@
 import { Globe } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
-import { useTransition } from "react";
-import { toast } from "sonner";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -17,9 +15,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useIsCloudBrand } from "@/contexts/brand-context";
-import { setUserLocale } from "@/i18n/actions";
-import { isLocale, LOCALES, type Locale } from "@/i18n/locales";
-import { useEnabledLocales, usePendingLocale } from "./i18n-provider";
+import { isLocale, LOCALE_COOKIE, LOCALES, type Locale } from "@/i18n/locales";
+import { useEnabledLocales } from "./i18n-provider";
 
 // Each language's name in its own language ("English", "Français"), built once
 // because Intl.DisplayNames is expensive to construct.
@@ -31,34 +28,21 @@ for (const locale of LOCALES) {
     name.charAt(0).toLocaleUpperCase(locale) + name.slice(1);
 }
 
+// One year, in seconds.
+const LOCALE_COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
+
 function useLanguageChoice() {
   const locales = useEnabledLocales();
-  const active = useLocale();
-  const [pending, setPending] = usePendingLocale();
+  const current = useLocale();
   const router = useRouter();
-  const t = useTranslations("userNav");
-  const [, startTransition] = useTransition();
 
-  // Until the refresh lands, the last choice counts as the current one, so a
-  // newer choice made meanwhile is sent too. Server actions run one at a time,
-  // so the last choice is the cookie that sticks.
-  const current = pending?.locale ?? active;
-
+  // Written in the browser rather than through a server action, which a proxy
+  // that rewrites Host would reject. The server ignores a cookie that names a
+  // locale not in OPENRAG_UI_LOCALES, so it needs no validation here.
   const choose = (value: string) => {
     if (!isLocale(value) || value === current) return;
-    const choice = { locale: value };
-    setPending(choice);
-    startTransition(async () => {
-      try {
-        await setUserLocale(value);
-      } catch {
-        // Only undo this choice; a newer one made meanwhile stays pending.
-        setPending((latest) => (latest === choice ? null : latest));
-        toast.error(t("changeLanguageFailed"));
-        return;
-      }
-      router.refresh();
-    });
+    document.cookie = `${LOCALE_COOKIE}=${value}; path=/; max-age=${LOCALE_COOKIE_MAX_AGE}; samesite=lax`;
+    router.refresh();
   };
 
   return { locales, current, choose };
