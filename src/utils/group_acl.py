@@ -132,6 +132,8 @@ def acl_principal_label(
             label[key] = value_text
     if direct is not None:
         label["direct"] = bool(direct)
+    if isinstance(via, str):
+        via = (via,)
     via_values = unique_acl_principals(via or ())
     if via_values:
         label["via"] = via_values
@@ -161,7 +163,9 @@ def unique_acl_principal_labels(labels: Iterable[object]) -> list[dict[str, Any]
         if isinstance(raw_label.get("direct"), bool):
             label["direct"] = raw_label["direct"]
         via = raw_label.get("via")
-        via_values = unique_acl_principals(via if isinstance(via, list) else ())
+        if isinstance(via, str):
+            via = (via,)
+        via_values = unique_acl_principals(via if isinstance(via, (list, tuple)) else ())
         if via_values:
             label["via"] = via_values
 
