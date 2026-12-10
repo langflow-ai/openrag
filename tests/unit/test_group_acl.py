@@ -649,6 +649,95 @@ async def test_opensearch_init_adds_missing_acl_keyword_mappings():
 
 
 @pytest.mark.asyncio
+async def test_opensearch_init_adds_missing_label_sub_fields_to_existing_object():
+    from config.settings import ACL_PRINCIPAL_LABELS_MAPPING
+    from utils.opensearch_init import _ensure_field_mappings
+
+    class Indices:
+        def __init__(self):
+            self.put_mapping_calls = []
+
+        async def get_mapping(self, index):
+            legacy = {
+                name: spec
+                for name, spec in ACL_PRINCIPAL_LABELS_MAPPING["properties"].items()
+                if name not in ("direct", "via")
+            }
+            return {
+                index: {
+                    "mappings": {"properties": {"allowed_principal_labels": {"properties": legacy}}}
+                }
+            }
+
+        async def put_mapping(self, **kwargs):
+            self.put_mapping_calls.append(kwargs)
+
+    class OpenSearchClient:
+        indices = Indices()
+
+    client = OpenSearchClient()
+    await _ensure_field_mappings(
+        client, "documents", {"allowed_principal_labels": ACL_PRINCIPAL_LABELS_MAPPING}
+    )
+
+    assert client.indices.put_mapping_calls == [
+        {
+            "index": "documents",
+            "body": {
+                "properties": {
+                    "allowed_principal_labels": {
+                        "properties": {
+                            "direct": {"type": "boolean"},
+                            "via": {"type": "keyword"},
+                        }
+                    }
+                }
+            },
+        }
+    ]
+
+
+def test_principal_labels_merge_direct_and_group_access():
+    from utils.group_acl import acl_principal_label, unique_acl_principal_labels
+
+    def label(**access):
+        return acl_principal_label("u:sp:t:alice", kind="user", provider="sp", **access)
+
+    merged = unique_acl_principal_labels(
+        [
+            label(direct=False, via=["g:sp:t:members"]),
+            label(direct=True),
+            label(direct=False, via=["g:sp:t:visitors", "g:sp:t:members"]),
+        ]
+    )
+
+    assert merged == [
+        {
+            "principal": "u:sp:t:alice",
+            "kind": "user",
+            "provider": "sp",
+            "direct": True,
+            "via": ["g:sp:t:members", "g:sp:t:visitors"],
+        }
+    ]
+    # Labels without the new fields (other connectors) are unchanged.
+    assert unique_acl_principal_labels([label()]) == [
+        {"principal": "u:sp:t:alice", "kind": "user", "provider": "sp"}
+    ]
+
+
+def test_principal_label_via_accepts_a_single_group_string():
+    from utils.group_acl import acl_principal_label, unique_acl_principal_labels
+
+    label = acl_principal_label("u:sp:t:bob", kind="user", provider="sp", via="g:sp:t:members")
+    assert label["via"] == ["g:sp:t:members"]
+    stored = {"principal": "u:sp:t:bob", "via": "g:sp:t:members"}
+    assert unique_acl_principal_labels([stored])[0]["via"] == ["g:sp:t:members"]
+    stored_tuple = {"principal": "u:sp:t:bob", "via": ("g:sp:t:members",)}
+    assert unique_acl_principal_labels([stored_tuple])[0]["via"] == ["g:sp:t:members"]
+
+
+@pytest.mark.asyncio
 async def test_connector_service_mints_plain_jwt_when_session_user_is_missing(
     monkeypatch,
 ):

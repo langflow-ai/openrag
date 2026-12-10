@@ -16,6 +16,8 @@
 
 The package entry point is `openrag.connectors.v1:sharepoint_onprem`, exports `SharePointOnPremConnector` and declares dependencies `requests>=2.31,<3` and `requests-ntlm>=1.3,<2`. Build and install a hash-pinned offline wheelhouse using the parent [customer connector guide](../README.md). The built-in Graph connector remains unchanged; do not modify OpenRAG's `src/connectors/registry.py` for this wheel.
 
+Version 0.2.0 records whether each reader was granted directly or through a SharePoint group, and needs an OpenRAG backend whose `utils.group_acl.acl_principal_label` accepts `direct` and `via` ([#2649](https://github.com/langflow-ai/openrag/pull/2649)). On an older backend every file fails at ingest with a `TypeError`; build the derived image from the same OpenRAG tree as the wheel.
+
 ## Local development (explicit opt-in)
 
 `make backend` starts the stock backend: it does not install or enable customer wheels, so `make frontend` alone cannot add this card to Settings → Connectors. After stopping the existing host backend, use the dedicated target from the repository root:
