@@ -1,6 +1,7 @@
 "use client";
 
 import { ChevronsUpDown, LogOut, Moon, Sun, User } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { useTheme } from "next-themes";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
@@ -16,9 +17,11 @@ import { useUnsavedChangesGuard } from "@/contexts/unsaved-changes-context";
 import { apiClient } from "@/lib/api-client";
 import { withFrontendBasePath } from "@/lib/frontend-base-path";
 import { cn } from "@/lib/utils";
+import { LanguageMenuButton, LanguageSubmenu } from "./language-switcher";
 import ThemeButtons from "./theme-switcher-buttons";
 
 export function UserNav() {
+  const t = useTranslations("userNav");
   const isCloudBrand = useIsCloudBrand();
   const {
     user,
@@ -52,27 +55,31 @@ export function UserNav() {
   // In no-auth mode, show a simple theme switcher instead of auth UI
   if (isNoAuthMode) {
     return (
-      <button
-        type="button"
-        onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-        className="flex justify-center items-center gap-2 h-8 w-8 mr-2 rounded-md  hover:bg-muted rounded-lg "
-      >
-        {theme === "dark" ? (
-          <Sun
-            size={16}
-            className={
-              isCloudBrand ? "text-foreground" : "text-muted-foreground"
-            }
-          />
-        ) : (
-          <Moon
-            size={16}
-            className={
-              isCloudBrand ? "text-foreground" : "text-muted-foreground"
-            }
-          />
-        )}
-      </button>
+      <div className="flex items-center mr-2">
+        <button
+          type="button"
+          aria-label={t("toggleTheme")}
+          onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+          className="flex justify-center items-center gap-2 h-8 w-8 rounded-md  hover:bg-muted rounded-lg "
+        >
+          {theme === "dark" ? (
+            <Sun
+              size={16}
+              className={
+                isCloudBrand ? "text-foreground" : "text-muted-foreground"
+              }
+            />
+          ) : (
+            <Moon
+              size={16}
+              className={
+                isCloudBrand ? "text-foreground" : "text-muted-foreground"
+              }
+            />
+          )}
+        </button>
+        <LanguageMenuButton />
+      </div>
     );
   }
 
@@ -83,7 +90,7 @@ export function UserNav() {
         onClick={login}
         className="flex items-center gap-2 h-7 px-3 mr-2 rounded-md bg-primary hover:bg-primary/90 text-primary-foreground text-mmd line-height-[16px]"
       >
-        Sign In
+        {t("signIn")}
       </button>
     );
   }
@@ -133,19 +140,20 @@ export function UserNav() {
         {version && (
           <>
             <div className="flex items-center justify-between pl-3 pr-2 h-9">
-              <span className="text-sm">Version</span>
+              <span className="text-sm">{t("version")}</span>
               <p className="text-xs leading-none text-muted-foreground">
-                v{version}
+                {t("versionValue", { version })}
               </p>
             </div>
             <DropdownMenuSeparator className="m-0" />
           </>
         )}
         <div className="flex items-center justify-between pl-3 pr-2 h-9">
-          <span className="text-sm">Theme</span>
+          <span className="text-sm">{t("theme")}</span>
           <ThemeButtons />
         </div>
         <DropdownMenuSeparator className="m-0" />
+        <LanguageSubmenu />
         <button
           type="button"
           onClick={() => {
@@ -161,7 +169,7 @@ export function UserNav() {
               isCloudBrand ? "text-foreground" : "text-muted-foreground",
             )}
           />
-          <span className="text-sm">Logout</span>
+          <span className="text-sm">{t("logout")}</span>
         </button>
       </DropdownMenuContent>
     </DropdownMenu>

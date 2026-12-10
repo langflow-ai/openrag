@@ -1,5 +1,6 @@
 import { HttpResponse, http } from "msw";
 import { describe, expect, it, vi } from "vitest";
+import { loadMessages } from "@/i18n/load-messages";
 import { authPresets } from "@/test-utils/fixtures/auth";
 import { makeSettings } from "@/test-utils/fixtures/settings";
 import { renderWithProviders, screen, waitFor } from "@/test-utils/render";
@@ -45,6 +46,22 @@ describe("SettingsNav", () => {
 
     expect(
       await screen.findByRole("tab", { name: "Advanced" }),
+    ).toBeInTheDocument();
+  });
+
+  it("renders tab labels in the active language", async () => {
+    renderWithProviders(<SettingsNav />, {
+      providers: ["auth"],
+      auth: authPresets.admin,
+      i18n: {
+        locale: "fr",
+        messages: await loadMessages("fr"),
+        enabledLocales: ["en", "fr"],
+      },
+    });
+
+    expect(
+      await screen.findByRole("tab", { name: "Connecteurs" }),
     ).toBeInTheDocument();
   });
 });

@@ -1,6 +1,7 @@
 import dotenv from "dotenv";
 import type { NextConfig } from "next";
 import { PHASE_DEVELOPMENT_SERVER } from "next/constants";
+import createNextIntlPlugin from "next-intl/plugin";
 import path from "path";
 
 // Keep this config self-contained: next start evaluates next.config.ts from
@@ -106,4 +107,7 @@ const createNextConfig = (phase: string): NextConfig => {
   };
 };
 
-export default createNextConfig;
+const withNextIntl = createNextIntlPlugin("./i18n/request.ts");
+
+export default (phase: string): NextConfig =>
+  withNextIntl(createNextConfig(phase));
