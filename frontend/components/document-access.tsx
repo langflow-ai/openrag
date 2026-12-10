@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronDown, Search } from "lucide-react";
+import { ChevronDown, Search, Star } from "lucide-react";
 import { useState } from "react";
 import type {
   File as KnowledgeFile,
@@ -29,6 +29,8 @@ interface Entry {
   detail: string;
   tone: "user" | "group";
   note?: string;
+  /** A group member who is also granted access on the document itself. */
+  alsoDirect?: boolean;
 }
 
 type Access = Pick<
@@ -132,14 +134,9 @@ export function DocumentAccess({ file }: { file: Access | undefined }) {
     labels
       .filter((label) => label.via?.includes(group))
       .map((label) =>
-        asEntry(
-          label,
-          label.kind === "group"
-            ? "AD group"
-            : label.direct
-              ? "also direct"
-              : undefined,
-        ),
+        label.kind === "group"
+          ? asEntry(label, "AD group")
+          : { ...asEntry(label), alsoDirect: label.direct === true },
       );
   // Top-level groups: granted on the file, not only nested inside another group.
   const groups = [...groupIds]
@@ -233,6 +230,21 @@ function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {
                 <span className="ml-auto shrink-0 text-xs text-muted-foreground">
                   {member.note}
                 </span>
+              )}
+              {member.alsoDirect && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span
+                      role="img"
+                      tabIndex={0}
+                      aria-label="Also has direct access"
+                      className="ml-auto shrink-0 rounded-sm text-amber-700 dark:text-amber-500 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <Star aria-hidden className="h-3.5 w-3.5 fill-current" />
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>Also has direct access</TooltipContent>
+                </Tooltip>
               )}
             </li>
           ))}

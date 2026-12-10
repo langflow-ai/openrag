@@ -336,7 +336,10 @@ describe("ChunksPage — access-control sections", () => {
       screen.getByRole("button", { name: /Alpha Members/ }),
     );
     expect(await screen.findByText("Bob")).toBeTruthy();
-    expect(screen.getByText("also direct")).toBeTruthy();
+    expect(
+      screen.getByRole("img", { name: "Also has direct access" }),
+    ).toBeTruthy();
+    expect(screen.queryByText("also direct")).toBeNull();
   });
 
   it("expands a group and explains a memberless group from the keyboard", async () => {
