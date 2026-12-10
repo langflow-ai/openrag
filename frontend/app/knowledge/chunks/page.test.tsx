@@ -218,11 +218,11 @@ describe("ChunksPage — URL child pages", () => {
 });
 
 /**
- * Serve a minimal /api/search response carrying per-chunk access-control
- * fields. The query aggregates these onto the File object, making them visible
- * in the detail panel when chunkCount > 0.
+ * A minimal /api/search response carrying per-chunk access-control fields.
+ * The query aggregates these onto the File object, making them visible in the
+ * detail panel when chunkCount > 0.
  */
-function serveFile(chunkOverrides: Partial<ChunkResult>) {
+function searchHandler(chunkOverrides: Partial<ChunkResult>) {
   const baseChunk: ChunkResult = {
     filename: "access-test.pdf",
     mimetype: "application/pdf",
@@ -231,14 +231,16 @@ function serveFile(chunkOverrides: Partial<ChunkResult>) {
     score: 1,
     chunk_id: "c1",
   };
-  server.use(
-    http.post("/api/search", () =>
-      HttpResponse.json({
-        results: [{ ...baseChunk, ...chunkOverrides }],
-        warnings: [],
-      }),
-    ),
+  return http.post("/api/search", () =>
+    HttpResponse.json({
+      results: [{ ...baseChunk, ...chunkOverrides }],
+      warnings: [],
+    }),
   );
+}
+
+function serveFile(chunkOverrides: Partial<ChunkResult>) {
+  server.use(searchHandler(chunkOverrides));
 }
 
 describe("ChunksPage — access-control sections", () => {
@@ -332,7 +334,7 @@ describe("ChunksPage — access-control sections", () => {
       pathname: "/knowledge/chunks",
       searchParams: { filename: "access-test.pdf" },
     });
-    serveFile({
+    const handler = searchHandler({
       filename: "access-test.pdf",
       allowed_users: [
         "alice@corp.example",
@@ -388,6 +390,7 @@ describe("ChunksPage — access-control sections", () => {
     renderWithProviders(<ProtectedChunksPage />, {
       providers: ["tooltip", "auth", "knowledgeFilter"],
       auth: authPresets.admin,
+      handlers: [handler],
     });
   };
 
