@@ -664,3 +664,78 @@ describe("KnowledgeFilterPanel chat scope", () => {
     ).not.toBeInTheDocument();
   });
 });
+
+describe("KnowledgeFilterPanel collection filter", () => {
+  function collection() {
+    return {
+      id: "f1",
+      name: "Legal",
+      description: "",
+      owner: "user-1",
+      created_at: "",
+      updated_at: "",
+      query_data: JSON.stringify({
+        query: "",
+        filters: {
+          data_sources: ["*"],
+          document_types: ["*"],
+          owners: ["*"],
+          connector_types: ["*"],
+          labels: ["collection:f1"],
+        },
+        limit: 10,
+        scoreThreshold: 0,
+        color: "zinc",
+        icon: "filter",
+      }),
+    };
+  }
+
+  function CollectionHarness() {
+    const { setSelectedFilter } = useKnowledgeFilter();
+    // biome-ignore lint/correctness/useExhaustiveDependencies: select once on mount
+    useEffect(() => {
+      setSelectedFilter(collection());
+    }, []);
+    return <KnowledgeFilterPanel />;
+  }
+
+  async function renderCollection() {
+    putBody = undefined;
+    renderWithProviders(<CollectionHarness />, {
+      providers: ["auth", "knowledgeFilter"],
+      auth,
+      handlers: [
+        http.post("/api/search", () => HttpResponse.json({ aggregations: {} })),
+        http.put("/api/knowledge-filter/f1", async ({ request }) => {
+          putBody = (await request.json()) as { queryData?: string };
+          return HttpResponse.json({ success: true, filter: collection() });
+        }),
+      ],
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /update filter/i }),
+      ).toBeEnabled(),
+    );
+  }
+
+  it("says the filter only covers documents added to it", async () => {
+    await renderCollection();
+    expect(
+      screen.getByText(/only documents added to this filter/i),
+    ).toBeInTheDocument();
+    // Membership restricts chat, so the "not applied in chat" hint is wrong here.
+    expect(screen.queryByText(/not applied in chat/i)).not.toBeInTheDocument();
+  });
+
+  it("saves without asking how to scope chat", async () => {
+    await renderCollection();
+    await click(screen.getByRole("button", { name: /update filter/i }));
+
+    await waitFor(() => expect(putBody).toBeDefined());
+    expect(
+      screen.queryByRole("heading", { name: /won't apply in chat/i }),
+    ).not.toBeInTheDocument();
+  });
+});

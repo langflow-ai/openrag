@@ -9,10 +9,14 @@ an API key instead of the session cookie.
 
 from fastapi import Depends, Query
 
-from api.files import CREATED_AFTER_DESCRIPTION, CREATED_BEFORE_DESCRIPTION
+from api.files import CREATED_AFTER_DESCRIPTION, CREATED_BEFORE_DESCRIPTION, FILTER_ID_DESCRIPTION
 from api.files import list_files as _internal_list_files
 from api.files import search_files as _internal_search_files
-from dependencies import get_file_service_v2, require_api_key_permission
+from dependencies import (
+    get_file_service_v2,
+    get_knowledge_filter_service,
+    require_api_key_permission,
+)
 from session_manager import User
 
 
@@ -33,7 +37,9 @@ async def list_files(
     data_sources: list[str] | None = Query(None, description="Filename whitelist (repeatable)"),
     created_after: str | None = Query(None, description=CREATED_AFTER_DESCRIPTION),
     created_before: str | None = Query(None, description=CREATED_BEFORE_DESCRIPTION),
+    filter_id: str | None = Query(None, description=FILTER_ID_DESCRIPTION),
     file_service=Depends(get_file_service_v2),
+    knowledge_filter_service=Depends(get_knowledge_filter_service),
     user: User = Depends(require_api_key_permission("knowledge:read:own")),
 ):
     """List all ingested files (API-key auth). GET /v2/files"""
@@ -50,7 +56,9 @@ async def list_files(
         data_sources=data_sources,
         created_after=created_after,
         created_before=created_before,
+        filter_id=filter_id,
         file_service=file_service,
+        knowledge_filter_service=knowledge_filter_service,
         user=user,
     )
 

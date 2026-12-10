@@ -1,0 +1,15 @@
+{
+  "allowedUsers": "Allowed users",
+  "allowedPrincipals": "Allowed principals",
+  "allowedGroups": "Allowed groups",
+  "directAccess": "Direct access",
+  "groups": "Groups",
+  "noMembersListed": "no members listed",
+  "noMembersListedDetail": "No members were recorded for this group. It may be empty, or the source may not share its members.",
+  "memberCount": "{count, plural, one {# member} other {# members}}",
+  "searchMembers": "Search {count, plural, one {# member} other {# members}}",
+  "searchMembersOf": "Search members of {group}",
+  "nestedGroup": "nested group",
+  "alsoDirect": "Also has direct access",
+  "noMatch": "No match"
+}

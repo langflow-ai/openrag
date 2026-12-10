@@ -191,3 +191,54 @@ async def test_search_knowledge_filters_dedups_shared_filenames_in_one_query(mon
     assert admin_client.search_calls[0]["query"]["terms"]["filename"] == ["shared.pdf"]
     assert result["filters"][0]["active_source_count"] == 1
     assert result["filters"][1]["active_source_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_get_knowledge_filter_reports_a_missing_document_as_not_found():
+    from opensearchpy.exceptions import NotFoundError
+
+    from api.knowledge_filter import _error_response
+
+    async def get(*, index, id):
+        raise NotFoundError(404, "not_found", {"_id": id, "found": False})
+
+    class SessionManager:
+        def get_user_opensearch_client(self, user_id, jwt_token):
+            return SimpleNamespace(get=get)
+
+    result = await KnowledgeFilterService(SessionManager()).get_knowledge_filter(
+        "deleted", user_id="u1"
+    )
+
+    assert result == {"success": False, "error": "Knowledge filter not found"}
+    assert _error_response(result).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_get_knowledge_filter_reports_rejected_credentials():
+    from utils.opensearch_utils import AUTH_ERROR_MESSAGE
+
+    async def get(*, index, id):
+        raise RuntimeError("AuthenticationException(401, 'Unauthorized')")
+
+    class SessionManager:
+        def get_user_opensearch_client(self, user_id, jwt_token):
+            return SimpleNamespace(get=get)
+
+    result = await KnowledgeFilterService(SessionManager()).get_knowledge_filter("f1", user_id="u1")
+
+    assert result == {"success": False, "error": AUTH_ERROR_MESSAGE}
+
+
+@pytest.mark.asyncio
+async def test_get_knowledge_filter_keeps_other_errors():
+    async def get(*, index, id):
+        raise RuntimeError("connection refused")
+
+    class SessionManager:
+        def get_user_opensearch_client(self, user_id, jwt_token):
+            return SimpleNamespace(get=get)
+
+    result = await KnowledgeFilterService(SessionManager()).get_knowledge_filter("f1", user_id="u1")
+
+    assert result == {"success": False, "error": "connection refused"}

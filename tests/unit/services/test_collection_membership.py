@@ -140,10 +140,103 @@ def test_normalize_filter_ids_drops_blanks_and_duplicates():
 _RBAC = SimpleNamespace(has_permission=AsyncMock(return_value=True))
 
 
+@pytest.fixture
+def collections_flag(monkeypatch):
+    """Turn OPENRAG_FILTER_COLLECTIONS_ENABLED on or off for one test."""
+
+    def _set(enabled: bool):
+        monkeypatch.setenv("OPENRAG_FILTER_COLLECTIONS_ENABLED", "true" if enabled else "false")
+
+    return _set
+
+
+def _router_kwargs(task_service, *, filter_ids, files=None, filter_service=None):
+    return dict(
+        request=Mock(),
+        file=files if files is not None else [MagicMock()],
+        session_id=None,
+        existing_task_id=None,
+        rejected_files=None,
+        settings_json=None,
+        tweaks_json=None,
+        replace_duplicates="true",
+        create_filter="false",
+        preview="false",
+        filter_ids=filter_ids,
+        document_service=Mock(),
+        langflow_file_service=Mock(),
+        session_manager=Mock(),
+        task_service=task_service,
+        user=USER,
+        rbac=_RBAC,
+        knowledge_filter_service=filter_service or _FilterService(set()),
+    )
+
+
+def test_collections_flag_defaults_to_off(monkeypatch):
+    from config.settings import is_filter_collections_flag_enabled
+
+    monkeypatch.delenv("OPENRAG_FILTER_COLLECTIONS_ENABLED", raising=False)
+    assert is_filter_collections_flag_enabled() is False
+    monkeypatch.setenv("OPENRAG_FILTER_COLLECTIONS_ENABLED", "true")
+    assert is_filter_collections_flag_enabled() is True
+
+
 @pytest.mark.asyncio
-async def test_router_rejects_unknown_filter_before_creating_a_task(monkeypatch):
+async def test_router_rejects_filter_ids_while_collections_flag_is_off(
+    monkeypatch, collections_flag
+):
     from api import router
 
+    collections_flag(False)
+    _allow(monkeypatch, True)
+    task_service = MagicMock()
+    task_service.create_upload_task = AsyncMock()
+    task_service.create_langflow_upload_task = AsyncMock()
+    filter_service = _FilterService({"f1"})
+
+    response = await router.upload_ingest_router(
+        **_router_kwargs(task_service, filter_ids=["f1"], filter_service=filter_service)
+    )
+
+    assert response.status_code == 400
+    body = json.loads(response.body)
+    assert "OPENRAG_FILTER_COLLECTIONS_ENABLED" in body["error"]
+    assert filter_service.calls == []
+    task_service.create_upload_task.assert_not_awaited()
+    task_service.create_langflow_upload_task.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_router_ignores_collections_flag_without_filter_ids(monkeypatch, collections_flag):
+    from api import router
+
+    collections_flag(False)
+    _allow(monkeypatch, True)
+    monkeypatch.setattr(
+        router,
+        "get_openrag_config",
+        lambda: SimpleNamespace(knowledge=SimpleNamespace(disable_ingest_with_langflow=True)),
+    )
+    monkeypatch.setattr("api.documents._ensure_index_exists", AsyncMock())
+    monkeypatch.setattr(router, "read_upload_within_limit", AsyncMock(return_value=b"hi"))
+    task_service = MagicMock()
+    task_service.create_upload_task = AsyncMock(return_value="t1")
+    upload = MagicMock(filename="a.txt", content_type="text/plain")
+
+    response = await router.upload_ingest_router(
+        **_router_kwargs(task_service, filter_ids=None, files=[upload])
+    )
+
+    assert response.status_code == 202
+    task_service.create_upload_task.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_router_rejects_unknown_filter_before_creating_a_task(monkeypatch, collections_flag):
+    from api import router
+
+    collections_flag(True)
     _allow(monkeypatch, True)
     task_service = MagicMock()
     task_service.create_upload_task = AsyncMock()
@@ -177,9 +270,12 @@ async def test_router_rejects_unknown_filter_before_creating_a_task(monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("disable_langflow", [True, False])
-async def test_router_forwards_filter_ids_on_both_ingest_paths(monkeypatch, disable_langflow):
+async def test_router_forwards_filter_ids_on_both_ingest_paths(
+    monkeypatch, disable_langflow, collections_flag
+):
     from api import router
 
+    collections_flag(True)
     _allow(monkeypatch, True)
     monkeypatch.setattr(
         router,
@@ -876,3 +972,78 @@ def test_search_and_chat_clauses_match_on_the_labels_field():
     filters = {"labels": ["collection:f1"]}
     assert {"term": {"labels": "collection:f1"}} in _build_search_filter_clauses(filters)
     assert {"term": {"labels": "collection:f1"}} in build_filter_clauses(filters)
+
+
+# --- editing a collection filter keeps its membership ------------------------
+
+
+def _update_service(existing_filters: dict):
+    service = MagicMock()
+    service.get_knowledge_filter = AsyncMock(
+        return_value={
+            "success": True,
+            "filter": {
+                "id": "f1",
+                "name": "Legal",
+                "description": "",
+                "query_data": json.dumps({"query": "", "filters": existing_filters}),
+                "owner": "user-1",
+                "created_at": "2026-11-01T00:00:00+00:00",
+            },
+        }
+    )
+    service.delete_knowledge_filter = AsyncMock(return_value={"success": True})
+    service.create_knowledge_filter = AsyncMock(
+        side_effect=lambda doc, **_: {"success": True, "filter": doc}
+    )
+    return service
+
+
+async def _update(service, query_data):
+    from api.knowledge_filter import UpdateFilterBody, update_knowledge_filter
+
+    response = await update_knowledge_filter(
+        "f1",
+        UpdateFilterBody(name="Legal docs", queryData=query_data),
+        knowledge_filter_service=service,
+        session_manager=MagicMock(),
+        user=USER,
+    )
+    assert response.status_code == 200
+    saved = service.create_knowledge_filter.await_args.args[0]
+    return json.loads(saved["query_data"])["filters"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_string", [False, True])
+async def test_update_without_labels_keeps_the_saved_membership(as_string):
+    """The filter panel only knows four dimensions; saving it must not erase labels."""
+    service = _update_service({"data_sources": ["*"], "labels": ["collection:f1"]})
+    query_data = {
+        "query": "",
+        "filters": {"data_sources": ["*"], "owners": ["alice"]},
+        "color": "red",
+    }
+
+    filters = await _update(service, json.dumps(query_data) if as_string else query_data)
+
+    assert filters["labels"] == ["collection:f1"]
+    assert filters["owners"] == ["alice"]
+
+
+@pytest.mark.asyncio
+async def test_update_with_explicit_labels_replaces_the_saved_ones():
+    service = _update_service({"labels": ["collection:f1"]})
+
+    filters = await _update(service, {"filters": {"labels": []}})
+
+    assert "labels" not in filters
+
+
+@pytest.mark.asyncio
+async def test_update_without_query_data_keeps_the_saved_membership():
+    service = _update_service({"labels": ["collection:f1"]})
+
+    filters = await _update(service, None)
+
+    assert filters["labels"] == ["collection:f1"]

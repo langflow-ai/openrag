@@ -16,7 +16,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from dependencies import get_file_service_v2, require_permission
+from api.v1._filter_resolution import apply_saved_filter
+from dependencies import get_file_service_v2, get_knowledge_filter_service, require_permission
 from session_manager import User
 from utils.logging_config import get_logger
 
@@ -109,6 +110,13 @@ def _parse_after_key(after_key: str | None) -> dict | None:
     return parsed
 
 
+FILTER_ID_DESCRIPTION = (
+    "Saved knowledge filter to scope by. Its conditions, including collection "
+    "membership, replace connector_type, mimetype, owner and data_sources; the "
+    "date bounds still come from this request."
+)
+
+
 async def list_files(
     page: int = Query(
         1, ge=1, description="Page number (for display only; navigation uses after_key cursor)"
@@ -126,12 +134,23 @@ async def list_files(
     data_sources: list[str] | None = Query(None, description="Filename whitelist (repeatable)"),
     created_after: str | None = Query(None, description=CREATED_AFTER_DESCRIPTION),
     created_before: str | None = Query(None, description=CREATED_BEFORE_DESCRIPTION),
+    filter_id: str | None = Query(None, description=FILTER_ID_DESCRIPTION),
     file_service=Depends(get_file_service_v2),
+    knowledge_filter_service=Depends(get_knowledge_filter_service),
     user: User = Depends(require_permission("knowledge:read:own")),
 ):
     """List ingested files with composite-aggregation pagination, filtering, and sorting."""
     _validate_date_range(created_after, created_before)
     parsed_after_key = _parse_after_key(after_key)
+    labels = None
+    # isinstance: direct callers (the /v2 wrapper, tests) may pass the Query default.
+    if isinstance(filter_id, str) and filter_id:
+        scope = await apply_saved_filter(filter_id, {}, knowledge_filter_service, user)
+        connector_type = scope.get("connector_types")
+        mimetype = scope.get("document_types")
+        owner = scope.get("owners")
+        data_sources = scope.get("data_sources")
+        labels = scope.get("labels")
 
     try:
         result = await file_service.list_files(
@@ -149,6 +168,7 @@ async def list_files(
             data_sources=data_sources,
             created_after=created_after,
             created_before=created_before,
+            labels=labels,
         )
         return JSONResponse(result)
     except Exception as e:
@@ -221,7 +241,9 @@ async def upload_histogram(
     mimetype: list[str] | None = Query(None, description="Filter by MIME type (repeatable)"),
     owner: list[str] | None = Query(None, description="Filter by owner (repeatable)"),
     data_sources: list[str] | None = Query(None, description="Filename whitelist (repeatable)"),
+    filter_id: str | None = Query(None, description=FILTER_ID_DESCRIPTION),
     file_service=Depends(get_file_service_v2),
+    knowledge_filter_service=Depends(get_knowledge_filter_service),
     user: User = Depends(require_permission("knowledge:read:own")),
 ):
     """Count distinct uploaded files per calendar day, plus the all-time total."""
@@ -231,6 +253,16 @@ async def upload_histogram(
         ZoneInfo(tz)
     except (ZoneInfoNotFoundError, ValueError) as err:
         raise HTTPException(status_code=422, detail="tz must be an IANA time zone") from err
+
+    labels = None
+    # Same scoping as list_files, so the counts match the rows it returns.
+    if isinstance(filter_id, str) and filter_id:
+        scope = await apply_saved_filter(filter_id, {}, knowledge_filter_service, user)
+        connector_type = scope.get("connector_types")
+        mimetype = scope.get("document_types")
+        owner = scope.get("owners")
+        data_sources = scope.get("data_sources")
+        labels = scope.get("labels")
 
     try:
         result = await file_service.upload_histogram(
@@ -243,6 +275,7 @@ async def upload_histogram(
             mimetype=mimetype,
             owner=owner,
             data_sources=data_sources,
+            labels=labels,
         )
         return JSONResponse(result)
     except Exception as e:

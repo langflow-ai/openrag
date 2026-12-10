@@ -75,15 +75,28 @@ async def _ensure_field_mappings(
     index_name: str,
     field_mappings: dict[str, dict],
 ) -> None:
-    """Add missing explicit mappings to an existing index."""
+    """Add missing explicit mappings to an existing index.
+
+    For an object field that already exists, only its missing sub-properties
+    are added (OpenSearch accepts new sub-fields on an existing object).
+    """
     try:
         current_mapping = await os_client.indices.get_mapping(index=index_name)
         properties = current_mapping.get(index_name, {}).get("mappings", {}).get("properties", {})
-        missing = {
-            field_name: mapping
-            for field_name, mapping in field_mappings.items()
-            if properties.get(field_name) is None
-        }
+        missing: dict[str, dict] = {}
+        for field_name, mapping in field_mappings.items():
+            existing = properties.get(field_name)
+            if existing is None:
+                missing[field_name] = mapping
+                continue
+            present = existing.get("properties", {})
+            new_sub = {
+                name: sub
+                for name, sub in mapping.get("properties", {}).items()
+                if name not in present
+            }
+            if new_sub:
+                missing[field_name] = {"properties": new_sub}
 
         if missing:
             await os_client.indices.put_mapping(

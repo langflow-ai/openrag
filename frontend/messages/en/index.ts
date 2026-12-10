@@ -5,6 +5,7 @@
 // loads whichever of their files exist and fills the rest from English.
 import chat from "./chat.json";
 import common from "./common.json";
+import documentAccess from "./documentAccess.json";
 import knowledge from "./knowledge.json";
 import models from "./models.json";
 import onboarding from "./onboarding.json";
@@ -15,6 +16,7 @@ import userNav from "./userNav.json";
 const en = {
   chat,
   common,
+  documentAccess,
   knowledge,
   models,
   onboarding,

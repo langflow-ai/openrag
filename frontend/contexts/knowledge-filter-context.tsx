@@ -13,6 +13,7 @@ import {
   type FilterColor,
   type IconKey,
 } from "@/lib/filter-constants";
+import { concreteLabels, isCollectionFilter } from "@/lib/filter-normalization";
 import {
   applySelection,
   type DateRangeContext,
@@ -46,7 +47,14 @@ export interface ParsedQueryData {
     created_before?: string;
     document_ids?: string[];
     web_source_ids?: string[];
+    /**
+     * Collection membership (`collection:<filter id>`), written by the API
+     * when documents are ingested into the filter. Read-only in the UI.
+     */
+    labels?: string[];
   };
+  /** The saved filter this data was parsed from; absent while creating one. */
+  filterId?: string;
   /** Calendar days + timezone the saved bounds were picked in (display only). */
   dateRangeContext?: DateRangeContext;
   limit: number;
@@ -162,7 +170,11 @@ export function KnowledgeFilterProvider({
             ...(saved.createdBefore && {
               created_before: saved.createdBefore,
             }),
+            ...(isCollectionFilter(raw.filters) && {
+              labels: concreteLabels(raw.filters.labels),
+            }),
           },
+          filterId: filter.id,
           ...(saved.context && { dateRangeContext: saved.context }),
           limit: raw.limit ?? 10,
           scoreThreshold: raw.scoreThreshold ?? 0,

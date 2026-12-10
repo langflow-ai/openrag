@@ -446,6 +446,19 @@ def is_ingest_preview_flag_enabled() -> bool:
     return raw in ("true", "1", "yes", "on")
 
 
+def is_filter_collections_flag_enabled() -> bool:
+    """Opt-in flag for adding documents to knowledge filters on ingest.
+
+    While off, ingest requests that carry ``filter_ids`` are rejected, so no new
+    collection filters are created. Saved filters that already have a ``labels``
+    condition keep scoping search and chat either way. Read per-call so test and
+    runtime overrides of ``OPENRAG_FILTER_COLLECTIONS_ENABLED`` take effect
+    without a restart.
+    """
+    raw = os.getenv("OPENRAG_FILTER_COLLECTIONS_ENABLED", "false").strip().lower()
+    return raw in ("true", "1", "yes", "on")
+
+
 def is_date_range_v2_flag_enabled() -> bool:
     """Raw opt-in flag for the date range v2 experience.
 
@@ -734,6 +747,10 @@ ACL_PRINCIPAL_LABELS_MAPPING = {
         "display_name": {"type": "keyword"},
         "email": {"type": "keyword"},
         "external_id": {"type": "keyword"},
+        # Display only (DLS never reads labels): whether the principal was
+        # granted directly, and the group principals access came through.
+        "direct": {"type": "boolean"},
+        "via": {"type": "keyword"},
     },
 }
 
