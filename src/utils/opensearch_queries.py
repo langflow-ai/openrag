@@ -120,6 +120,21 @@ def build_replace_filename_query(filename: str, owner: str) -> dict:
     }
 
 
+def build_any_owner_filename_query(filename: str, *, include_ownerless: bool) -> dict:
+    """Build a delete-scope query for a caller holding ``knowledge:delete:any``:
+    every chunk with this filename, whoever owns it.
+
+    Run with the caller's user-scoped client, so DLS still bounds it to what the
+    caller can see — another user's private document is in scope only when an
+    ACL already shares it with the caller. Ownerless chunks stay behind the
+    separate ``knowledge:delete:anonymous`` permission (``include_ownerless``).
+    """
+    filters = [build_filename_query(filename)]
+    if not include_ownerless:
+        filters.append({"exists": {"field": "owner"}})
+    return {"bool": {"filter": filters}}
+
+
 _PARTIAL_TIMESTAMP_RE = re.compile(
     r"^(?P<date>\d{4}-\d{2}-\d{2})"
     r"(?:T(?P<hm>\d{2}:\d{2})(?::(?P<s>\d{2})(?P<frac>\.\d{1,6})?)?)?"

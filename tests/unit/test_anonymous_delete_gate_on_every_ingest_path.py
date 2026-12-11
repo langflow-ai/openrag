@@ -260,8 +260,11 @@ async def test_upload_router_resolves_the_permission_for_both_pipelines(
         )
 
     assert response.status_code == 202
-    assert rbac.has_permission.await_args.args[1] == PERMISSION
+    checked = [call.args[1] for call in rbac.has_permission.await_args_list]
+    assert PERMISSION in checked
+    assert "knowledge:delete:any" in checked
     assert create_task.await_args.kwargs["allow_anonymous_delete"] is granted
+    assert create_task.await_args.kwargs["allow_any_delete"] is granted
 
 
 def test_over_http_the_permission_comes_from_rbac_and_never_from_the_caller(monkeypatch, tmp_path):
@@ -367,8 +370,11 @@ async def test_s3_bucket_upload_resolves_the_permission(granted, monkeypatch):
     )
 
     assert response.status_code == 201
-    assert rbac.has_permission.await_args.args[1] == PERMISSION
+    checked = [call.args[1] for call in rbac.has_permission.await_args_list]
+    assert PERMISSION in checked
+    assert "knowledge:delete:any" in checked
     assert built["allow_anonymous_delete"] is granted
+    assert built["allow_any_delete"] is granted
 
 
 @pytest.mark.asyncio

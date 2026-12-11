@@ -267,6 +267,9 @@ async def upload_bucket(
         allow_anonymous_delete=await has_effective_permission(
             request, user, rbac, "knowledge:delete:anonymous"
         ),
+        allow_any_delete=await has_effective_permission(
+            request, user, rbac, "knowledge:delete:any"
+        ),
     )
 
     task_id = await task_service.create_custom_task(task_user_id, keys, processor)

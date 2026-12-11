@@ -419,6 +419,7 @@ class TaskService:
         preview_mode: bool = False,
         *,
         allow_anonymous_delete: bool,
+        allow_any_delete: bool = False,
         existing_task_id: str | None = None,
         filter_ids: list[str] | None = None,
     ) -> str:
@@ -426,7 +427,8 @@ class TaskService:
 
         ``allow_anonymous_delete`` is the uploading user's resolved
         ``knowledge:delete:anonymous`` and has no default; see
-        ``TaskProcessor.delete_document_by_filename``.
+        ``TaskProcessor.delete_document_by_filename``, which also covers
+        ``allow_any_delete`` (``knowledge:delete:any``).
         """
         # Use default DocumentFileProcessor with user context
         from models.processors import DocumentFileProcessor
@@ -443,6 +445,7 @@ class TaskService:
             session_manager=self.session_manager,
             settings=settings,
             allow_anonymous_delete=allow_anonymous_delete,
+            allow_any_delete=allow_any_delete,
         )
         return await self.create_custom_task(
             user_id,
@@ -475,13 +478,15 @@ class TaskService:
         preview_mode: bool = False,
         *,
         allow_anonymous_delete: bool,
+        allow_any_delete: bool = False,
         filter_ids: list[str] | None = None,
     ) -> str:
         """Create a new upload task for Langflow file processing with upload and ingest.
 
         ``allow_anonymous_delete`` is the uploading user's resolved
         ``knowledge:delete:anonymous`` and has no default; see
-        ``TaskProcessor.delete_document_by_filename``.
+        ``TaskProcessor.delete_document_by_filename``, which also covers
+        ``allow_any_delete`` (``knowledge:delete:any``).
         """
         # Use LangflowFileProcessor with user context
         from models.processors import LangflowFileProcessor
@@ -501,6 +506,7 @@ class TaskService:
             docling_polling_service=self.docling_polling_service,
             preview_mode=preview_mode,
             allow_anonymous_delete=allow_anonymous_delete,
+            allow_any_delete=allow_any_delete,
         )
         return await self.create_custom_task(
             user_id,

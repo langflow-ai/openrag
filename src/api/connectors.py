@@ -1932,6 +1932,12 @@ async def connector_sync(
                 status_code=403,
             )
 
+        # Overwriting a same-named document another user owns, which an ACL
+        # shares with this user, deletes it for its owner.
+        allow_any_delete = await has_effective_permission(
+            request, user, rbac, "knowledge:delete:any"
+        )
+
         # Get all active connections for this connector type and user
         connections = await connector_service.connection_manager.list_connections(
             user_id=user.user_id, connector_type=connector_type
@@ -2044,6 +2050,7 @@ async def connector_sync(
                 preview_mode=preview_mode,
                 shared=body.shared,
                 allow_anonymous_delete=allow_anonymous_delete,
+                allow_any_delete=allow_any_delete,
             )
         elif body.sync_all or body.bucket_filter:
             # Full ingest: discover and ingest all files (or files from specific buckets).
@@ -2246,6 +2253,7 @@ async def connector_sync(
                             preview_mode=preview_mode,
                             shared=body.shared,
                             allow_anonymous_delete=allow_anonymous_delete,
+                            allow_any_delete=allow_any_delete,
                         )
                     )
             else:

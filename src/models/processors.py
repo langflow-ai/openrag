@@ -298,6 +298,7 @@ class TaskProcessor:
         shared: bool = False,
         claim_holder: str | None = None,
         file_task: FileTask | None = None,
+        allow_any_delete: bool = False,
     ) -> Literal["proceed", "skip", "skip_in_flight", "replaced"]:
         """Single duplicate-filename policy shared by every processor.
 
@@ -326,6 +327,7 @@ class TaskProcessor:
 
         ``allow_anonymous_delete`` is handed to ``delete_document_by_filename``
         and, like there, has no default: see that docstring.
+        ``allow_any_delete`` is handed down the same way.
 
         On replace, the filters the old chunks belonged to are merged into
         ``file_task.filter_ids`` before they are deleted, so the replacement
@@ -354,6 +356,7 @@ class TaskProcessor:
             owner_user_id=owner_user_id,
             shared=shared,
             allow_anonymous_delete=allow_anonymous_delete,
+            allow_any_delete=allow_any_delete,
         )
         if deleted == 0:
             logger.warning(
@@ -400,6 +403,7 @@ class TaskProcessor:
         shared: bool = False,
         *,
         allow_anonymous_delete: bool,
+        allow_any_delete: bool = False,
     ) -> int:
         """Delete all chunks of a document with the given filename from
         OpenSearch.  Returns the number of chunks deleted.
@@ -431,11 +435,24 @@ class TaskProcessor:
         holds the permission (connector_sync refuses one without it), but on
         the re-sync paths ``shared`` is inferred from what is indexed, and an
         inferred answer authorizes nothing: honouring it let a caller without
-        the permission replace a shared document simply by re-syncing it."""
+        the permission replace a shared document simply by re-syncing it.
+
+        ``allow_any_delete`` is the caller's resolved ``knowledge:delete:any``.
+        It widens the owned part of the scope from "owned by this user" to
+        "owned by anyone", so a document another user ingested and an ACL
+        shares with this one (a SharePoint or Drive file both can open) can be
+        overwritten. Without it the duplicate check finds that document — it
+        reads through the same DLS — but the delete matches none of its chunks,
+        and the overwrite the user confirmed is reported as a skip. Visibility
+        still bounds it: the candidates are collected with the caller's
+        user-scoped client. It defaults to False, the narrower scope, for the
+        paths that are not a user choosing to overwrite (re-syncs, system
+        ingestion)."""
         from config.settings import clients, get_index_name
         from utils.opensearch_delete import collect_visible_document_ids, delete_document_ids
         from utils.opensearch_queries import (
             build_anonymous_filename_query,
+            build_any_owner_filename_query,
             build_owned_filename_query,
             build_replace_filename_query,
         )
@@ -456,6 +473,13 @@ class TaskProcessor:
                         filename=filename,
                     )
                     return 0
+
+            elif allow_any_delete:
+
+                def build_query(fname, _owner):
+                    return build_any_owner_filename_query(
+                        fname, include_ownerless=allow_anonymous_delete
+                    )
 
             elif allow_anonymous_delete:
                 build_query = build_replace_filename_query
@@ -1013,6 +1037,7 @@ class DocumentFileProcessor(TaskProcessor):
         settings: dict | None = None,
         *,
         allow_anonymous_delete: bool,
+        allow_any_delete: bool = False,
     ):
         super().__init__(
             document_service,
@@ -1031,9 +1056,10 @@ class DocumentFileProcessor(TaskProcessor):
             document_service.session_manager if document_service else None
         )
         self.settings = settings
-        # The uploading user's resolved knowledge:delete:anonymous; see
-        # delete_document_by_filename.
+        # The uploading user's resolved knowledge:delete:anonymous and
+        # knowledge:delete:any; see delete_document_by_filename.
         self.allow_anonymous_delete = allow_anonymous_delete
+        self.allow_any_delete = allow_any_delete
         if self.session_manager is None:
             raise ValueError("session_manager is required for DocumentFileProcessor")
 
@@ -1061,6 +1087,7 @@ class DocumentFileProcessor(TaskProcessor):
                 owner_user_id=self.owner_user_id,
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
+                allow_any_delete=self.allow_any_delete,
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
@@ -1171,6 +1198,7 @@ class ConnectorFileProcessor(TaskProcessor):
         shared: bool | None = False,
         *,
         allow_anonymous_delete: bool,
+        allow_any_delete: bool = False,
         file_versions: dict[str, tuple[str | None, str | None]] | None = None,
     ):
         super().__init__(
@@ -1192,8 +1220,10 @@ class ConnectorFileProcessor(TaskProcessor):
         self.shared = shared
         # The syncing user's resolved knowledge:delete:anonymous, threaded down
         # to the replace path so an overwrite cannot delete a shared document
-        # the user is not allowed to delete.
+        # the user is not allowed to delete. knowledge:delete:any likewise, for
+        # a document another user owns.
         self.allow_anonymous_delete = allow_anonymous_delete
+        self.allow_any_delete = allow_any_delete
         # {file_id: (etag, modified_time)} as reported by the source listing.
         # Lets the failed-ingestion registry remember which version of a file
         # failed, so a file changed at the source is retried.
@@ -1531,6 +1561,7 @@ class ConnectorFileProcessor(TaskProcessor):
                 shared=shared,
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
+                allow_any_delete=self.allow_any_delete,
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
@@ -1831,6 +1862,7 @@ class S3FileProcessor(TaskProcessor):
         replace_duplicates: bool = False,
         *,
         allow_anonymous_delete: bool,
+        allow_any_delete: bool = False,
     ):
         import boto3
 
@@ -1846,9 +1878,10 @@ class S3FileProcessor(TaskProcessor):
         self.owner_name = owner_name
         self.owner_email = owner_email
         self.replace_duplicates = replace_duplicates
-        # The uploading user's resolved knowledge:delete:anonymous; see
-        # delete_document_by_filename.
+        # The uploading user's resolved knowledge:delete:anonymous and
+        # knowledge:delete:any; see delete_document_by_filename.
         self.allow_anonymous_delete = allow_anonymous_delete
+        self.allow_any_delete = allow_any_delete
 
     async def process_item(self, upload_task: UploadTask, item: str, file_task: FileTask) -> None:
         """Download an S3 object and process it using DocumentService"""
@@ -1872,6 +1905,7 @@ class S3FileProcessor(TaskProcessor):
                 owner_user_id=self.owner_user_id,
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
+                allow_any_delete=self.allow_any_delete,
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
@@ -1945,6 +1979,7 @@ class LangflowFileProcessor(TaskProcessor):
         preview_mode: bool = False,
         *,
         allow_anonymous_delete: bool,
+        allow_any_delete: bool = False,
     ):
         super().__init__()
         self.langflow_file_service = langflow_file_service
@@ -1960,9 +1995,10 @@ class LangflowFileProcessor(TaskProcessor):
         self.connector_type = connector_type
         self.docling_polling_service = docling_polling_service
         self.preview_mode = preview_mode
-        # The uploading user's resolved knowledge:delete:anonymous; see
-        # delete_document_by_filename.
+        # The uploading user's resolved knowledge:delete:anonymous and
+        # knowledge:delete:any; see delete_document_by_filename.
         self.allow_anonymous_delete = allow_anonymous_delete
+        self.allow_any_delete = allow_any_delete
 
     async def process_item(self, upload_task: UploadTask, item: str, file_task: FileTask) -> None:
         """Process a file path using LangflowFileService upload_and_ingest_file"""
@@ -1986,6 +2022,7 @@ class LangflowFileProcessor(TaskProcessor):
                 owner_user_id=self.owner_user_id,
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
+                allow_any_delete=self.allow_any_delete,
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:

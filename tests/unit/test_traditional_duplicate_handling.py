@@ -413,6 +413,115 @@ async def test_shared_does_not_stand_in_for_the_permission(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_delete_any_permission_reaches_another_users_document(monkeypatch):
+    """A document another user ingested (e.g. a SharePoint file both users can
+    open, visible through ACL DLS) is found by the duplicate check, but the
+    owner-scoped delete matched none of its chunks, so a confirmed overwrite was
+    reported as a skip. With knowledge:delete:any the scope drops the owner
+    term; the user-scoped client still bounds it to what the caller can see."""
+    from models.processors import TaskProcessor
+
+    opensearch_client = _delete_scope_env(monkeypatch)
+
+    deleted = await TaskProcessor().delete_document_by_filename(
+        "Policy.docx",
+        opensearch_client,
+        owner_user_id="admin-b",
+        allow_anonymous_delete=True,
+        allow_any_delete=True,
+    )
+
+    from utils.opensearch_queries import build_filename_query
+
+    assert deleted == 1
+    query = opensearch_client.search.await_args.kwargs["body"]["query"]
+    assert query == {"bool": {"filter": [build_filename_query("Policy.docx")]}}
+
+
+@pytest.mark.asyncio
+async def test_delete_any_without_anonymous_keeps_shared_documents_out(monkeypatch):
+    """knowledge:delete:any widens the owned scope only; ownerless documents
+    still need knowledge:delete:anonymous."""
+    from models.processors import TaskProcessor
+
+    opensearch_client = _delete_scope_env(monkeypatch)
+
+    await TaskProcessor().delete_document_by_filename(
+        "Policy.docx",
+        opensearch_client,
+        owner_user_id="admin-b",
+        allow_anonymous_delete=False,
+        allow_any_delete=True,
+    )
+
+    from utils.opensearch_queries import build_filename_query
+
+    query = opensearch_client.search.await_args.kwargs["body"]["query"]
+    assert query == {
+        "bool": {"filter": [build_filename_query("Policy.docx"), {"exists": {"field": "owner"}}]}
+    }
+
+
+@pytest.mark.asyncio
+async def test_resolve_duplicate_filename_forwards_any_delete(monkeypatch):
+    from types import SimpleNamespace
+
+    from models.processors import TaskProcessor
+
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(return_value=True)
+    processor.delete_document_by_filename = AsyncMock(return_value=1)
+    monkeypatch.setattr(
+        "models.processors.clients",
+        SimpleNamespace(opensearch=AsyncMock()),
+    )
+
+    result = await processor.resolve_duplicate_filename(
+        "Policy.docx",
+        AsyncMock(),
+        replace=True,
+        owner_user_id="admin-b",
+        allow_anonymous_delete=True,
+        allow_any_delete=True,
+    )
+
+    assert result == "replaced"
+    assert processor.delete_document_by_filename.await_args.kwargs["allow_any_delete"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_any_delete", [True, False])
+async def test_upload_processor_forwards_any_delete(allow_any_delete):
+    processor = DocumentFileProcessor(
+        document_service=MagicMock(),
+        models_service=MagicMock(),
+        owner_user_id="admin-b",
+        jwt_token="mock-token",
+        replace_duplicates=True,
+        session_manager=MagicMock(),
+        allow_anonymous_delete=True,
+        allow_any_delete=allow_any_delete,
+    )
+    processor.check_filename_exists = AsyncMock(return_value=True)
+    processor.delete_document_by_filename = AsyncMock(return_value=1)
+    processor.process_document_standard = AsyncMock(return_value={"status": "indexed"})
+
+    upload_task = UploadTask(task_id="task-123", total_files=1)
+    file_task = FileTask(file_path="/tmp/Policy.docx", filename="Policy.docx")
+
+    with (
+        patch("os.path.getsize", return_value=1234),
+        patch("models.processors.hash_id", return_value="dummy-hash"),
+    ):
+        await processor.process_item(upload_task, "/tmp/Policy.docx", file_task)
+
+    assert (
+        processor.delete_document_by_filename.call_args.kwargs["allow_any_delete"]
+        is allow_any_delete
+    )
+
+
+@pytest.mark.asyncio
 async def test_resolve_duplicate_filename_forwards_the_permission(monkeypatch):
     """The gate every processor shares hands its caller's resolved permission to
     the delete, rather than deciding the scope on its own."""

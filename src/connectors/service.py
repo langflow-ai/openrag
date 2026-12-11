@@ -433,6 +433,7 @@ class ConnectorService:
         shared: bool | None = False,
         *,
         allow_anonymous_delete: bool,
+        allow_any_delete: bool = False,
     ) -> str:
         """
         Sync specific files by their IDs (used for webhook-triggered syncs or manual selection).
@@ -450,6 +451,8 @@ class ConnectorService:
             allow_anonymous_delete: The syncing user's resolved
                 ``knowledge:delete:anonymous``. No default; see
                 ``TaskProcessor.delete_document_by_filename``.
+            allow_any_delete: The syncing user's resolved ``knowledge:delete:any``,
+                for overwriting a document another user owns; see the same.
         """
         jwt_token = await self._get_effective_sync_jwt(user_id, jwt_token)
 
@@ -585,6 +588,7 @@ class ConnectorService:
             connector_type=connector.CONNECTOR_TYPE,
             shared=shared,
             allow_anonymous_delete=allow_anonymous_delete,
+            allow_any_delete=allow_any_delete,
             file_versions=file_versions,
             preview_mode=preview_mode,
         )
