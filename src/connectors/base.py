@@ -42,6 +42,11 @@ class DocumentACL:
     allowed_groups: list[str] = None
     allowed_principals: list[str] = None
     allowed_principal_labels: list[dict[str, Any]] = None
+    # True when the source's permissions could not be read and this is a
+    # fallback, not the file's real ACL. An empty ACL that was actually read is
+    # a different fact: replacing another user's copy with a fallback would
+    # strip the original readers' access.
+    read_failed: bool = False
 
     def __post_init__(self):
         if self.allowed_users is None:
@@ -67,6 +72,9 @@ class ConnectorDocument:
     modified_time: datetime
     created_time: datetime
     metadata: dict[str, Any] = None
+    # False when the bytes came from a client-supplied download URL rather than
+    # the authenticated source, so nothing binds them to ``id``.
+    content_from_source: bool = True
 
     def __post_init__(self):
         if self.metadata is None:

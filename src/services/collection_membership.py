@@ -183,22 +183,35 @@ def _own_filename_query(filename: str, user_id: str | None) -> dict:
     return {"bool": {"filter": [{"terms": {"filename": names}}, owner_clause]}}
 
 
-async def carry_over_memberships(file_task: FileTask, filename: str, user_id: str | None) -> None:
+async def carry_over_memberships(
+    file_task: FileTask,
+    filename: str,
+    user_id: str | None,
+    *,
+    query: dict | None = None,
+    os_client=None,
+) -> None:
     """Before a replace deletes a file's chunks, keep the filters they belonged to.
 
     The new chunks are labeled when the task completes, from
     ``file_task.filter_ids``, so the old memberships are merged in there.
+
+    By default the chunks are the caller's own under ``filename``. A replace
+    that deletes a different set passes that set's ``query`` and the client it
+    collects candidates with, so the memberships come from exactly the chunks
+    being deleted.
     """
     from config.settings import clients, get_index_name
 
-    if clients.opensearch is None:
+    client = os_client or clients.opensearch
+    if client is None:
         return
     try:
-        response = await clients.opensearch.search(
+        response = await client.search(
             index=get_index_name(),
             body={
                 "size": 0,
-                "query": _own_filename_query(filename, user_id),
+                "query": query or _own_filename_query(filename, user_id),
                 "aggs": {
                     "labels": {
                         "terms": {

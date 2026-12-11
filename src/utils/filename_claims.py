@@ -30,6 +30,12 @@ that name, while two users' private writes do not — neither can see the other'
 document, and their chunks are written under different ownership scopes
 (``DocumentIndexWriter._scoped_chunk_id``).
 
+A cross-owner replace (``resolve_duplicate_filename``'s ``same_source``) also
+deletes other users' copies of one connector source file, so it additionally
+contends with every write of that same source file, whoever makes it. It does
+not contend with other users' private writes of unrelated files that merely
+share the name.
+
 In-process only. That is the same single-worker assumption the RBAC and
 identity caches already make (see AGENTS.md); with several workers, two files
 landing in different processes fall back to the pre-existing behaviour.
@@ -60,9 +66,17 @@ class _Claim:
     holder: str
     owner_user_id: str | None
     shared: bool
+    source: tuple[str, str | None] | None = None
+    cross_owner: bool = False
 
 
-def _contends(claim: _Claim, owner_user_id: str | None, shared: bool) -> bool:
+def _contends(
+    claim: _Claim,
+    owner_user_id: str | None,
+    shared: bool,
+    source: tuple[str, str | None] | None = None,
+    cross_owner: bool = False,
+) -> bool:
     """Whether a write by this owner, in this layout, could land on `claim`'s
     document.
 
@@ -74,7 +88,12 @@ def _contends(claim: _Claim, owner_user_id: str | None, shared: bool) -> bool:
 
     A write with no owner at all is treated as shared, which is how it is
     indexed.
+
+    A cross-owner replace on either side also contends with any write of the
+    same connector source file, since it deletes that file's other copies.
     """
+    if (cross_owner or claim.cross_owner) and source is not None and claim.source == source:
+        return True
     if shared or not owner_user_id or claim.shared or not claim.owner_user_id:
         return True
     return claim.owner_user_id == owner_user_id
@@ -97,7 +116,16 @@ class FilenameClaimRegistry:
         # decides what their skip meant, so release() hands them back.
         self._refused: dict[str, set[str]] = {}
 
-    def claim(self, holder: str, filename: str, *, owner_user_id: str | None, shared: bool) -> bool:
+    def claim(
+        self,
+        holder: str,
+        filename: str,
+        *,
+        owner_user_id: str | None,
+        shared: bool,
+        source: tuple[str, str | None] | None = None,
+        cross_owner: bool = False,
+    ) -> bool:
         """Take `filename` and its aliases for `holder`, or report the name as
         already in flight for a write this one would collide with.
 
@@ -112,7 +140,7 @@ class FilenameClaimRegistry:
             for existing in self._claims.get(alias, {}).values():
                 if existing.holder == holder:
                     continue
-                if not _contends(existing, owner_user_id, shared):
+                if not _contends(existing, owner_user_id, shared, source, cross_owner):
                     continue
                 logger.info(
                     "Filename already claimed by an in-flight ingestion",
@@ -125,7 +153,13 @@ class FilenameClaimRegistry:
                 self._refused.setdefault(existing.holder, set()).add(holder)
                 return False
 
-        claim = _Claim(holder=holder, owner_user_id=owner_user_id, shared=shared)
+        claim = _Claim(
+            holder=holder,
+            owner_user_id=owner_user_id,
+            shared=shared,
+            source=source,
+            cross_owner=cross_owner,
+        )
         for alias in aliases:
             self._claims.setdefault(alias, {})[holder] = claim
         self._claimed_by.setdefault(holder, set()).update(aliases)

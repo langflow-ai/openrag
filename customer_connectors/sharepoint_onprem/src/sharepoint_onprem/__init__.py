@@ -1203,7 +1203,7 @@ class SharePointOnPremConnector(BaseConnector):
                 "Only the connection owner can search the file.",
                 error,
             )
-        return DocumentACL()
+        return DocumentACL(read_failed=True)
 
     def _get_file_content(self, file_id):
         self._settings()

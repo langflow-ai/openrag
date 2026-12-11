@@ -62,11 +62,36 @@ def _prompt_tokens(response: Any) -> int:
     return tokens if isinstance(tokens, int) else 0
 
 
-# Both outcomes finish the file the same way — SKIPPED, counted successful,
-# duplicate warning — but only "skip" means a document with this name is
-# actually indexed. "skip_in_flight" means another file in this batch is still
-# writing it, which is a different fact about the index.
-DUPLICATE_SKIP_ACTIONS = ("skip", "skip_in_flight")
+# All three outcomes finish the file the same way — SKIPPED, counted
+# successful, duplicate warning — but only "skip" and "skip_not_permitted" mean
+# a document with this name is actually indexed. "skip_in_flight" means another
+# file in this batch is still writing it, which is a different fact about the
+# index. "skip_not_permitted" is a replace that found the document but may not
+# delete it (another user owns it, or it is shared and the caller lacks
+# knowledge:delete:anonymous).
+DUPLICATE_SKIP_ACTIONS = ("skip", "skip_in_flight", "skip_not_permitted")
+DUPLICATE_NOT_PERMITTED_WARNING = (
+    "A file with this name already exists and you do not have permission to replace it."
+)
+# Connectors whose file ids cannot collide across sources, so a cross-owner
+# replace matched by id only ever reaches the same source file. Google Drive ids
+# are globally unique and SharePoint on-prem ids carry the server origin. A
+# Graph item id is unique only within its drive, so SharePoint and OneDrive
+# qualify only for the "driveId!itemId" form. A bucket id is "bucket::key", the
+# same on two endpoints.
+UNIQUE_SOURCE_ID_CONNECTOR_TYPES = frozenset({"google_drive", "sharepoint_onprem"})
+DRIVE_SCOPED_ID_CONNECTOR_TYPES = frozenset({"sharepoint", "onedrive"})
+
+
+def has_unique_source_id(connector_type: str | None, file_id: str) -> bool:
+    if connector_type in UNIQUE_SOURCE_ID_CONNECTOR_TYPES:
+        return True
+    if connector_type in DRIVE_SCOPED_ID_CONNECTOR_TYPES:
+        drive_id, _, item_id = file_id.rpartition("!")
+        return bool(drive_id and item_id)
+    return False
+
+
 DUPLICATE_CONTENT_WARNING = (
     "Identical content already exists in the knowledge base under a different filename."
 )
@@ -298,7 +323,10 @@ class TaskProcessor:
         shared: bool = False,
         claim_holder: str | None = None,
         file_task: FileTask | None = None,
-    ) -> Literal["proceed", "skip", "skip_in_flight", "replaced"]:
+        same_source: tuple[str, str | None] | None = None,
+        source: tuple[str, str | None] | None = None,
+        replacement_acl: "DocumentACL | None" = None,
+    ) -> Literal["proceed", "skip", "skip_in_flight", "skip_not_permitted", "replaced"]:
         """Single duplicate-filename policy shared by every processor.
 
         Checks whether a document with this filename (or one of its aliases)
@@ -313,6 +341,11 @@ class TaskProcessor:
                              but nothing is indexed under the name *yet*, so a
                              caller must not treat it as a statement about what
                              is in the index (see ``_reconcile_shared_owner``).
+          * ``"skip_not_permitted"`` — duplicate and ``replace`` is True, but
+                             none of its chunks were the caller's to delete.
+                             Finishes like ``"skip"`` with a warning that says
+                             so, instead of reporting a confirmed overwrite as
+                             a plain duplicate.
           * ``"replaced"`` — duplicate and ``replace`` is True; the existing
                              chunks were deleted and the index refreshed, so
                              ingestion can continue.
@@ -327,12 +360,37 @@ class TaskProcessor:
         ``allow_anonymous_delete`` is handed to ``delete_document_by_filename``
         and, like there, has no default: see that docstring.
 
+        ``same_source`` is ``(connector_file_id, connector_type)`` for a
+        connector sync whose caller holds ``knowledge:delete:any``. It lets the
+        replace also remove another user's copy of the *same source file* (one
+        an ACL shares with the caller, so the duplicate check sees it), matched
+        by its stable connector id rather than by filename: a different
+        document that merely shares the name is never touched, and the
+        replacement is written with the source's ACL, so the original readers
+        keep access. Uploads never pass it; for them another user's document
+        stays out of scope and the file resolves as ``"skip_not_permitted"``.
+        ``replacement_acl`` is the ACL the replacement will be written with;
+        another user's copy is only deleted when it does not narrow that copy's
+        access lists (a non-owner's permissions read can be partial).
+
+        ``source`` is ``(connector_file_id, connector_type)`` for any connector
+        sync. A same-source replace claims the name as contending with every
+        write of that source file, so two users replacing the same file at once
+        do not both delete it and leave neither copy indexed, while unrelated
+        private files that share the name still ingest side by side.
+
         On replace, the filters the old chunks belonged to are merged into
         ``file_task.filter_ids`` before they are deleted, so the replacement
         keeps its memberships.
         """
+        cross_owner = same_source is not None and bool(owner_user_id) and replace
         if claim_holder is not None and not filename_claims.claim(
-            claim_holder, filename, owner_user_id=owner_user_id, shared=shared
+            claim_holder,
+            filename,
+            owner_user_id=owner_user_id,
+            shared=shared,
+            source=source or same_source,
+            cross_owner=cross_owner,
         ):
             # Another file in flight is already heading for this name; whichever
             # of them lands first is the one this name belongs to.
@@ -344,6 +402,19 @@ class TaskProcessor:
             return "skip"
 
         logger.info(f"Replacing existing document: {filename}")
+        # Every read happens before the first delete, so a failed lookup cannot
+        # leave the caller's own copy deleted with nothing re-indexed.
+        other_copies: list[str] = []
+        if cross_owner:
+            other_copies = await self._collect_same_source_copies(
+                filename,
+                opensearch_client,
+                file_task=file_task,
+                connector_file_id=same_source[0],
+                connector_type=same_source[1],
+                include_ownerless=allow_anonymous_delete,
+                replacement_acl=replacement_acl,
+            )
         if file_task is not None:
             from services.collection_membership import carry_over_memberships
 
@@ -355,12 +426,29 @@ class TaskProcessor:
             shared=shared,
             allow_anonymous_delete=allow_anonymous_delete,
         )
+        if other_copies:
+            from config.settings import get_index_name as index_name
+            from utils.opensearch_delete import delete_document_ids
+
+            write_client = clients.opensearch
+            if write_client is None:
+                raise RuntimeError("Backend OpenSearch write client is unavailable")
+            other_deleted = await delete_document_ids(
+                write_client, index=index_name(), document_ids=other_copies
+            )
+            logger.info(
+                "Deleted other owners' copies of the same source file",
+                filename=filename,
+                connector_type=same_source[1] if same_source else None,
+                deleted_count=other_deleted,
+            )
+            deleted += other_deleted
         if deleted == 0:
             logger.warning(
-                "Replacement requested but deletion removed no chunks",
+                "Replacement requested but no chunks were the caller's to delete",
                 filename=filename,
             )
-            return "skip"
+            return "skip_not_permitted"
         # Refresh so the delete is visible before re-ingest. refresh is
         # index-wide (indices:admin/refresh) and cannot be DLS-scoped, so it
         # must run under the admin/service client, not the user client.
@@ -378,16 +466,101 @@ class TaskProcessor:
         """Identity of this file's run, for the in-flight filename claim."""
         return claim_holder(upload_task.task_id, file_task.file_path)
 
-    def mark_duplicate_skipped(self, upload_task: UploadTask, file_task: FileTask) -> None:
+    async def _collect_same_source_copies(
+        self,
+        filename: str,
+        opensearch_client,
+        *,
+        file_task: FileTask | None,
+        connector_file_id: str,
+        connector_type: str | None,
+        include_ownerless: bool,
+        replacement_acl: "DocumentACL | None" = None,
+    ) -> list[str]:
+        """Chunk ids of every visible copy of one connector source file indexed
+        under ``filename``, whoever owns it. See ``resolve_duplicate_filename``.
+
+        Candidates come from the caller's user-scoped client, so DLS bounds the
+        delete to copies the caller can see; memberships are read from the same
+        query, so the replacement keeps their filters. Empty when replacing
+        them would narrow their access.
+        """
+        from config.settings import get_index_name
+        from connectors.chunk_cleanup import build_same_source_replace_query
+        from utils.opensearch_delete import collect_visible_document_ids
+
+        query = build_same_source_replace_query(
+            filename,
+            connector_file_id,
+            connector_type=connector_type,
+            include_ownerless=include_ownerless,
+        )
+        if await self._replacement_narrows_access(opensearch_client, query, replacement_acl):
+            logger.warning(
+                "Not replacing other owners' copies: the source permissions read "
+                "does not include everyone who can access them",
+                filename=filename,
+                connector_type=connector_type,
+            )
+            return []
+        if file_task is not None:
+            from services.collection_membership import carry_over_memberships
+
+            await carry_over_memberships(
+                file_task, filename, None, query=query, os_client=opensearch_client
+            )
+        return await collect_visible_document_ids(
+            opensearch_client, index=get_index_name(), query=query
+        )
+
+    @staticmethod
+    async def _replacement_narrows_access(
+        opensearch_client, query: dict, replacement_acl: "DocumentACL | None"
+    ) -> bool:
+        """Whether writing the replacement with ``replacement_acl`` would drop
+        anyone the existing copies grant access to. Unknown counts as narrowing."""
+        from config.settings import get_index_name
+
+        fields = ("allowed_users", "allowed_groups", "allowed_principals")
+        response = await opensearch_client.search(
+            index=get_index_name(),
+            body={
+                "query": query,
+                "size": 0,
+                "aggs": {name: {"terms": {"field": name, "size": 1000}} for name in fields},
+            },
+        )
+        aggregations = response.get("aggregations") or {}
+        for name in fields:
+            agg = aggregations.get(name)
+            if agg is None or agg.get("sum_other_doc_count", 0):
+                return True
+            granted = set(getattr(replacement_acl, name, None) or [])
+            if any(bucket["key"] not in granted for bucket in agg.get("buckets", [])):
+                return True
+        return False
+
+    def mark_duplicate_skipped(
+        self, upload_task: UploadTask, file_task: FileTask, action: str = "skip"
+    ) -> None:
         """Uniform terminal state for a duplicate that was not replaced:
         SKIPPED, counted toward successful files, with a warning the task view
-        surfaces. A declined replacement is a chosen outcome, not an error."""
+        surfaces. A declined replacement is a chosen outcome, not an error.
+
+        ``action`` is what ``resolve_duplicate_filename`` returned; a replace
+        the caller was not allowed to perform gets a warning that says so. The
+        reason stays ``duplicate_filename`` either way, which TaskService keys
+        its in-flight recovery on."""
         file_task.status = TaskStatus.SKIPPED
         file_task.error = None
         file_task.result = {
             "status": "skipped",
             "reason": "duplicate_filename",
-            "warning": DUPLICATE_FILENAME_WARNING,
+            "warning": (
+                DUPLICATE_NOT_PERMITTED_WARNING
+                if action == "skip_not_permitted"
+                else DUPLICATE_FILENAME_WARNING
+            ),
         }
         file_task.updated_at = time.time()
         upload_task.successful_files += 1
@@ -431,7 +604,13 @@ class TaskProcessor:
         holds the permission (connector_sync refuses one without it), but on
         the re-sync paths ``shared`` is inferred from what is indexed, and an
         inferred answer authorizes nothing: honouring it let a caller without
-        the permission replace a shared document simply by re-syncing it."""
+        the permission replace a shared document simply by re-syncing it.
+
+        Another user's document is never in scope here, even when an ACL lets
+        the caller see it: a filename alone does not say which document the
+        caller meant. A connector sync replacing its own source file reaches
+        other owners' copies separately, by connector id (see
+        ``resolve_duplicate_filename``)."""
         from config.settings import clients, get_index_name
         from utils.opensearch_delete import collect_visible_document_ids, delete_document_ids
         from utils.opensearch_queries import (
@@ -1064,7 +1243,7 @@ class DocumentFileProcessor(TaskProcessor):
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
-                self.mark_duplicate_skipped(upload_task, file_task)
+                self.mark_duplicate_skipped(upload_task, file_task, duplicate_action)
                 return
 
             # Compute hash
@@ -1171,6 +1350,7 @@ class ConnectorFileProcessor(TaskProcessor):
         shared: bool | None = False,
         *,
         allow_anonymous_delete: bool,
+        allow_any_delete: bool = False,
         file_versions: dict[str, tuple[str | None, str | None]] | None = None,
     ):
         super().__init__(
@@ -1192,8 +1372,11 @@ class ConnectorFileProcessor(TaskProcessor):
         self.shared = shared
         # The syncing user's resolved knowledge:delete:anonymous, threaded down
         # to the replace path so an overwrite cannot delete a shared document
-        # the user is not allowed to delete.
+        # the user is not allowed to delete. knowledge:delete:any lets the
+        # replace also reach another user's copy of the same source file; see
+        # resolve_duplicate_filename (same_source).
         self.allow_anonymous_delete = allow_anonymous_delete
+        self.allow_any_delete = allow_any_delete
         # {file_id: (etag, modified_time)} as reported by the source listing.
         # Lets the failed-ingestion registry remember which version of a file
         # failed, so a file changed at the source is retried.
@@ -1523,6 +1706,17 @@ class ConnectorFileProcessor(TaskProcessor):
             # skips it and leaves the stale copy in place.
             shared = await self._resolve_shared(document.id, opensearch_client, connector_type)
 
+            # The replacement is indexed with this ACL, so a fallback would
+            # take the other user's copy away from its original readers.
+            acl_read = document.acl is not None and not document.acl.read_failed
+            unique_id = has_unique_source_id(connector_type, document.id)
+            if self.allow_any_delete and not acl_read:
+                logger.warning(
+                    "Source permissions could not be read; not replacing other users' copies",
+                    filename=file_task.filename,
+                    connector_type=connector_type,
+                )
+
             duplicate_action = await self.resolve_duplicate_filename(
                 file_task.filename,
                 opensearch_client,
@@ -1532,6 +1726,17 @@ class ConnectorFileProcessor(TaskProcessor):
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
                 file_task=file_task,
+                same_source=(
+                    (document.id, connector_type)
+                    if self.allow_any_delete
+                    and acl_read
+                    and unique_id
+                    and document.content_from_source
+                    and not self.preview_mode
+                    else None
+                ),
+                source=(document.id, connector_type),
+                replacement_acl=document.acl,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
                 # Only for a real duplicate. The reconcile rewrites owner fields
@@ -1540,9 +1745,9 @@ class ConnectorFileProcessor(TaskProcessor):
                 # DIFFERENT document, whose sharing state was resolved from its
                 # own file id and can differ from this one's. Reconciling then
                 # would stamp this file's answer onto another file's chunks.
-                if duplicate_action == "skip":
+                if duplicate_action in ("skip", "skip_not_permitted"):
                     await self._reconcile_shared_owner(file_task.filename, shared)
-                self.mark_duplicate_skipped(upload_task, file_task)
+                self.mark_duplicate_skipped(upload_task, file_task, duplicate_action)
                 return
 
             # Rename cleanup: a connector file keeps a stable id across renames,
@@ -1578,7 +1783,14 @@ class ConnectorFileProcessor(TaskProcessor):
                 # Compute hash
                 file_hash = hash_id(tmp_path)
 
-                if not renamed and await self.check_document_exists(file_hash, opensearch_client):
+                # After a replace the old chunks are gone, so identical content
+                # found elsewhere must not short-circuit: that would leave
+                # nothing indexed under this filename.
+                if (
+                    not renamed
+                    and duplicate_action != "replaced"
+                    and await self.check_document_exists(file_hash, opensearch_client)
+                ):
                     await self._reconcile_shared_owner(file_task.filename, shared)
                     file_task.status = TaskStatus.COMPLETED
                     file_task.result = {"status": "unchanged", "id": file_hash}
@@ -1875,7 +2087,7 @@ class S3FileProcessor(TaskProcessor):
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
-                self.mark_duplicate_skipped(upload_task, file_task)
+                self.mark_duplicate_skipped(upload_task, file_task, duplicate_action)
                 return
 
             suffix = os.path.splitext(item)[1]
@@ -1989,7 +2201,7 @@ class LangflowFileProcessor(TaskProcessor):
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
-                self.mark_duplicate_skipped(upload_task, file_task)
+                self.mark_duplicate_skipped(upload_task, file_task, duplicate_action)
                 return
 
             # Compute the content hash early — before reading file bytes into

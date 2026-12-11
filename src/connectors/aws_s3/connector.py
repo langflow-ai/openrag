@@ -315,7 +315,7 @@ class S3Connector(BaseConnector):
             )
         except Exception as exc:
             logger.warning("Could not fetch S3 object ACL, using fallback: %s", exc)
-            return DocumentACL(owner=None, allowed_users=[], allowed_groups=[])
+            return DocumentACL(owner=None, allowed_users=[], allowed_groups=[], read_failed=True)
 
     # ------------------------------------------------------------------
     # Webhook / subscription stubs (S3 event notifications are out of scope)

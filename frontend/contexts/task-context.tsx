@@ -41,6 +41,7 @@ import {
   finalizeProcessingOverlaysForEnhancedTask,
   findTaskFileOverlayIndex,
   getDuplicateContentFileCount,
+  getDuplicateFilenameFileCount,
   getEnhancedListDisappearedFilePaths,
   getFailedFileCount,
   getSkippedFileCount,
@@ -565,7 +566,10 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
         ) {
           const successfulFiles = getSuccessfulFileCount(currentTask);
           const skippedFiles = getSkippedFileCount(currentTask);
-          const duplicateFiles = getDuplicateContentFileCount(currentTask);
+          const duplicateContentFiles =
+            getDuplicateContentFileCount(currentTask);
+          const duplicateNameFiles = getDuplicateFilenameFileCount(currentTask);
+          const duplicateFiles = duplicateContentFiles + duplicateNameFiles;
           const failedFiles = getFailedFileCount(currentTask);
           const isTotalFailure = failedFiles > 0 && successfulFiles === 0;
 
@@ -628,18 +632,28 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
                 failedFiles !== 1 ? "s" : ""
               } failed`;
             }
-          } else if (duplicateFiles > 0 && successfulFiles === 0) {
-            // All files were duplicate-skipped — no new content was indexed.
-            description = `${duplicateFiles} file${
-              duplicateFiles !== 1 ? "s" : ""
-            } skipped — duplicate content already in knowledge base`;
           } else if (duplicateFiles > 0) {
-            // Mix of uploaded and skipped.
-            description = `${successfulFiles} file${
-              successfulFiles !== 1 ? "s" : ""
-            } uploaded successfully, ${duplicateFiles} file${
-              duplicateFiles !== 1 ? "s" : ""
-            } skipped (duplicate content)`;
+            const files = (count: number) =>
+              `${count} file${count !== 1 ? "s" : ""}`;
+            const allSkipped = successfulFiles === 0;
+            const skipParts: string[] = [];
+            if (duplicateContentFiles > 0) {
+              skipParts.push(
+                allSkipped
+                  ? `${files(duplicateContentFiles)} skipped — duplicate content already in knowledge base`
+                  : `${files(duplicateContentFiles)} skipped (duplicate content)`,
+              );
+            }
+            if (duplicateNameFiles > 0) {
+              skipParts.push(
+                allSkipped
+                  ? `${files(duplicateNameFiles)} skipped — a file with this name already exists`
+                  : `${files(duplicateNameFiles)} skipped (name already exists)`,
+              );
+            }
+            description = allSkipped
+              ? skipParts.join(", ")
+              : `${files(successfulFiles)} uploaded successfully, ${skipParts.join(", ")}`;
           } else {
             description = `${successfulFiles} file${
               successfulFiles !== 1 ? "s" : ""

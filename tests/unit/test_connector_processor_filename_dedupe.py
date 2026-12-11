@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from connectors.base import ConnectorDocument, DocumentACL
-from models.processors import ConnectorFileProcessor
+from models.processors import ConnectorFileProcessor, has_unique_source_id
 from models.tasks import FileTask, TaskStatus, UploadTask
 from utils.file_utils import get_filename_aliases
 
@@ -362,6 +362,258 @@ async def test_connector_processor_proceeds_when_filename_absent(monkeypatch):
     assert file_task.status == TaskStatus.COMPLETED
     opensearch_client.delete_by_query.assert_not_called()
     mock_process.assert_awaited_once()
+
+
+def _wire_delete_any_sync(
+    processor: ConnectorFileProcessor,
+    document: ConnectorDocument,
+    connector_type: str = "sharepoint",
+):
+    """Another user already indexed this source file, and its ACL shares it
+    with the syncing user."""
+    opensearch_client = AsyncMock()
+
+    async def mock_search(index, body, **kwargs):
+        query = body.get("query", {})
+        query_str = str(query)
+        aggs = body.get("aggs") or {}
+        if "labels" in aggs:
+            return {"aggregations": {"labels": {"buckets": []}}}
+        if "allowed_users" in aggs:
+            return {"aggregations": {name: {"buckets": []} for name in aggs}}
+        if aggs:
+            return _make_filename_agg_response(True)
+        if "connector_file_id" in query_str:
+            if "must_not" in query.get("bool", {}):
+                return _make_search_response(False)  # rename cleanup
+            if "filename" in query_str:
+                # Same-source replace: the other user's chunk, visible via ACL.
+                return {"_scroll_id": None, "hits": {"hits": [{"_id": "a-chunk"}]}}
+            # Indexed sharing state: owned (not share-all).
+            return {"hits": {"hits": [{"_id": "a-chunk", "_source": {"owner": "user-a"}}]}}
+        if "document_id" in query_str:
+            return _make_search_response(True)  # identical content exists elsewhere
+        # Owner-scoped filename delete: none of the chunks are this user's.
+        return {"_scroll_id": None, "hits": {"hits": []}}
+
+    opensearch_client.search = mock_search
+    processor.document_service.session_manager.get_user_opensearch_client.return_value = (
+        opensearch_client
+    )
+    connector = MagicMock()
+    connector.get_file_content = AsyncMock(return_value=document)
+    processor.connector_service.get_connector = AsyncMock(return_value=connector)
+    connection = MagicMock()
+    connection.connector_type = connector_type
+    processor.connector_service.connection_manager = MagicMock()
+    processor.connector_service.connection_manager.get_connection = AsyncMock(
+        return_value=connection
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_any_sync_replaces_another_users_copy_of_the_same_file(
+    monkeypatch, backend_write_client
+):
+    """With knowledge:delete:any, re-syncing a source file another user already
+    indexed (and an ACL shares with this one) replaces that copy, matched by its
+    connector id, and re-indexes it with the source ACL so its readers keep
+    access. Identical content elsewhere must not turn it into "unchanged": the
+    old chunks are already gone, so that would leave the filename unindexed."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    processor.allow_any_delete = True
+    document = _make_document()
+    document.id = "drive-1!item-1"
+
+    _wire_delete_any_sync(processor, document)
+
+    file_task = _make_file_task()
+    upload_task = _make_upload_task()
+    with patch.object(
+        processor,
+        "process_document_standard",
+        new=AsyncMock(return_value={"status": "indexed", "id": "hash-1"}),
+    ) as mock_process:
+        await processor.process_item(upload_task, "file-id-1", file_task)
+
+    assert file_task.status == TaskStatus.COMPLETED
+    deleted_ids = [call.kwargs["id"] for call in backend_write_client.delete.await_args_list]
+    assert "a-chunk" in deleted_ids
+    mock_process.assert_awaited_once()
+    assert mock_process.await_args.kwargs["acl"] is document.acl
+
+
+@pytest.mark.asyncio
+async def test_delete_any_sync_keeps_another_users_copy_when_source_acl_read_failed(
+    monkeypatch, backend_write_client
+):
+    """A fallback ACL from a failed permissions read must not replace another
+    user's copy: the replacement would be indexed without the original readers."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    processor.allow_any_delete = True
+    document = _make_document()
+    document.id = "drive-1!item-1"
+    document.acl = DocumentACL(read_failed=True)
+    _wire_delete_any_sync(processor, document)
+
+    file_task = _make_file_task()
+    upload_task = _make_upload_task()
+    with patch.object(processor, "process_document_standard", new=AsyncMock()) as mock_process:
+        await processor.process_item(upload_task, "file-id-1", file_task)
+
+    assert file_task.status == TaskStatus.SKIPPED
+    assert file_task.result["warning"] == (
+        "A file with this name already exists and you do not have permission to replace it."
+    )
+    backend_write_client.delete.assert_not_awaited()
+    mock_process.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_any_bucket_sync_cannot_replace_another_users_copy(
+    monkeypatch, backend_write_client
+):
+    """A bucket file id is only "bucket::key", so the same id on another
+    endpoint is a different file and must not replace another user's copy."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    processor.allow_any_delete = True
+    document = _make_document()
+    _wire_delete_any_sync(processor, document, connector_type="aws_s3")
+
+    file_task = _make_file_task()
+    upload_task = _make_upload_task()
+    with patch.object(processor, "process_document_standard", new=AsyncMock()) as mock_process:
+        await processor.process_item(upload_task, "file-id-1", file_task)
+
+    assert file_task.status == TaskStatus.SKIPPED
+    assert file_task.result["warning"] == (
+        "A file with this name already exists and you do not have permission to replace it."
+    )
+    backend_write_client.delete.assert_not_awaited()
+    mock_process.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_any_sync_cannot_replace_by_a_graph_item_id_without_its_drive(
+    monkeypatch, backend_write_client
+):
+    """A Graph item id is unique only within its drive, so a bare one may name a
+    different file in another drive and must not replace another user's copy."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    processor.allow_any_delete = True
+    document = _make_document()
+    document.id = "item-1"
+    _wire_delete_any_sync(processor, document)
+
+    file_task = _make_file_task()
+    upload_task = _make_upload_task()
+    with patch.object(processor, "process_document_standard", new=AsyncMock()) as mock_process:
+        await processor.process_item(upload_task, "file-id-1", file_task)
+
+    assert file_task.status == TaskStatus.SKIPPED
+    backend_write_client.delete.assert_not_awaited()
+    mock_process.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("connector_type", "file_id", "expected"),
+    [
+        ("google_drive", "1AbC", True),
+        ("sharepoint_onprem", "token", True),
+        ("sharepoint", "b!drive!item", True),
+        ("onedrive", "D4648F06C91D9D3D!54927", True),
+        ("sharepoint", "01BYE5RZ", False),
+        ("onedrive", "!item", False),
+        ("onedrive", "drive!", False),
+        ("aws_s3", "reports::x.pdf", False),
+        ("url", "https://example.com", False),
+        (None, "drive!item", False),
+    ],
+)
+def test_has_unique_source_id(connector_type, file_id, expected):
+    assert has_unique_source_id(connector_type, file_id) is expected
+
+
+@pytest.mark.asyncio
+async def test_delete_any_preview_sync_does_not_replace_another_users_copy(
+    monkeypatch, backend_write_client
+):
+    """A preview is not committed yet, so it must not delete another user's copy."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    processor.allow_any_delete = True
+    processor.preview_mode = True
+    document = _make_document()
+    document.id = "drive-1!item-1"
+    _wire_delete_any_sync(processor, document)
+
+    file_task = _make_file_task()
+    upload_task = _make_upload_task()
+    with patch.object(processor, "process_document_standard", new=AsyncMock()) as mock_process:
+        await processor.process_item(upload_task, "file-id-1", file_task)
+
+    assert file_task.status == TaskStatus.SKIPPED
+    backend_write_client.delete.assert_not_awaited()
+    mock_process.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_any_sync_with_client_supplied_content_cannot_replace_another_users_copy(
+    monkeypatch, backend_write_client
+):
+    """Bytes fetched from a client-supplied download URL are not bound to the
+    source id, so they must not replace another user's copy of that file."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    processor.allow_any_delete = True
+    document = _make_document()
+    document.id = "drive-1!item-1"
+    document.content_from_source = False
+    _wire_delete_any_sync(processor, document)
+
+    file_task = _make_file_task()
+    upload_task = _make_upload_task()
+    with patch.object(processor, "process_document_standard", new=AsyncMock()) as mock_process:
+        await processor.process_item(upload_task, "file-id-1", file_task)
+
+    assert file_task.status == TaskStatus.SKIPPED
+    backend_write_client.delete.assert_not_awaited()
+    mock_process.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sync_without_delete_any_cannot_replace_another_users_copy(
+    monkeypatch, backend_write_client
+):
+    """Without knowledge:delete:any the other user's copy is left alone, and the
+    file says the overwrite was not permitted rather than a plain duplicate."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    document = _make_document()
+    opensearch_client = _wire_connector_processor(processor, document, filename_exists=True)
+
+    async def mock_search(index, body, **kwargs):
+        if body.get("aggs"):
+            return _make_filename_agg_response(True)
+        return {"_scroll_id": None, "hits": {"hits": []}}
+
+    opensearch_client.search = mock_search
+
+    file_task = _make_file_task()
+    upload_task = _make_upload_task()
+    with patch.object(processor, "process_document_standard", new=AsyncMock()) as mock_process:
+        await processor.process_item(upload_task, "file-id-1", file_task)
+
+    assert file_task.status == TaskStatus.SKIPPED
+    assert file_task.result["warning"] == (
+        "A file with this name already exists and you do not have permission to replace it."
+    )
+    backend_write_client.delete.assert_not_awaited()
+    mock_process.assert_not_called()
 
 
 def _build_langflow_processor(
