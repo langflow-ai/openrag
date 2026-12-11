@@ -121,9 +121,6 @@ async def upload_ingest_router(
     allow_anonymous_delete = await has_effective_permission(
         request, user, rbac, "knowledge:delete:anonymous"
     )
-    # Overwriting a document another user owns (one an ACL shares with this
-    # user) deletes it for its owner, so that takes knowledge:delete:any.
-    allow_any_delete = await has_effective_permission(request, user, rbac, "knowledge:delete:any")
     upload_files = file or []
     existing_task_id = _form_str(existing_task_id)
     rejections = _rejected_uploads(rejected_files)
@@ -167,7 +164,6 @@ async def upload_ingest_router(
             task_service=task_service,
             user=user,
             allow_anonymous_delete=allow_anonymous_delete,
-            allow_any_delete=allow_any_delete,
             settings_json=settings_json,
             existing_task_id=existing_task_id,
             rejected_uploads=rejections,
@@ -188,7 +184,6 @@ async def upload_ingest_router(
         task_service=task_service,
         user=user,
         allow_anonymous_delete=allow_anonymous_delete,
-        allow_any_delete=allow_any_delete,
         existing_task_id=existing_task_id,
         rejected_uploads=rejections,
         filter_ids=requested_filter_ids,
@@ -204,7 +199,6 @@ async def _traditional_upload_ingest_task(
     task_service,
     user: User,
     allow_anonymous_delete: bool,
-    allow_any_delete: bool = False,
     settings_json: str | None = None,
     existing_task_id: str | None = None,
     rejected_uploads: list[tuple[str, int]] | None = None,
@@ -275,7 +269,6 @@ async def _traditional_upload_ingest_task(
                 settings=settings,
                 preview_mode=preview_mode,
                 allow_anonymous_delete=allow_anonymous_delete,
-                allow_any_delete=allow_any_delete,
                 existing_task_id=existing_task_id,
                 filter_ids=filter_ids,
             )
@@ -328,7 +321,6 @@ async def _langflow_upload_ingest_task(
     task_service,
     user: User,
     allow_anonymous_delete: bool,
-    allow_any_delete: bool = False,
     existing_task_id: str | None = None,
     rejected_uploads: list[tuple[str, int]] | None = None,
     filter_ids: list[str] | None = None,
@@ -405,7 +397,6 @@ async def _langflow_upload_ingest_task(
                 replace_duplicates=replace_duplicates,
                 preview_mode=preview_mode,
                 allow_anonymous_delete=allow_anonymous_delete,
-                allow_any_delete=allow_any_delete,
                 existing_task_id=existing_task_id,
                 filter_ids=filter_ids,
             )

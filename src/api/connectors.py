@@ -1932,8 +1932,8 @@ async def connector_sync(
                 status_code=403,
             )
 
-        # Overwriting a same-named document another user owns, which an ACL
-        # shares with this user, deletes it for its owner.
+        # Overwriting another user's copy of the same source file (one an ACL
+        # shares with this user) deletes it for its owner.
         allow_any_delete = await has_effective_permission(
             request, user, rbac, "knowledge:delete:any"
         )

@@ -13,6 +13,7 @@ import pytest
 
 from models.processors import (
     DUPLICATE_FILENAME_WARNING,
+    DUPLICATE_NOT_PERMITTED_WARNING,
     DocumentFileProcessor,
     LangflowFileProcessor,
     S3FileProcessor,
@@ -154,7 +155,7 @@ async def test_langflow_processor_duplicate_exists_no_replace():
 async def test_resolve_duplicate_skips_when_delete_removes_nothing():
     """If replace is requested but deletion removes 0 chunks (e.g. owner_user_id
     missing on a private sync), resolve_duplicate_filename must return 'skip'
-    instead of falsely reporting 'replaced'."""
+    instead of falsely reporting 'replaced', and say it was not permitted."""
     from models.processors import TaskProcessor
 
     processor = TaskProcessor()
@@ -171,7 +172,7 @@ async def test_resolve_duplicate_skips_when_delete_removes_nothing():
         allow_anonymous_delete=True,
     )
 
-    assert result == "skip"
+    assert result == "skip_not_permitted"
     processor.delete_document_by_filename.assert_awaited_once()
 
 
@@ -412,113 +413,196 @@ async def test_shared_does_not_stand_in_for_the_permission(monkeypatch):
     assert query == build_owned_filename_query("report.pdf", "user-123")
 
 
-@pytest.mark.asyncio
-async def test_delete_any_permission_reaches_another_users_document(monkeypatch):
-    """A document another user ingested (e.g. a SharePoint file both users can
-    open, visible through ACL DLS) is found by the duplicate check, but the
-    owner-scoped delete matched none of its chunks, so a confirmed overwrite was
-    reported as a skip. With knowledge:delete:any the scope drops the owner
-    term; the user-scoped client still bounds it to what the caller can see."""
-    from models.processors import TaskProcessor
-
-    opensearch_client = _delete_scope_env(monkeypatch)
-
-    deleted = await TaskProcessor().delete_document_by_filename(
-        "Policy.docx",
-        opensearch_client,
-        owner_user_id="admin-b",
-        allow_anonymous_delete=True,
-        allow_any_delete=True,
-    )
-
-    from utils.opensearch_queries import build_filename_query
-
-    assert deleted == 1
-    query = opensearch_client.search.await_args.kwargs["body"]["query"]
-    assert query == {"bool": {"filter": [build_filename_query("Policy.docx")]}}
-
-
-@pytest.mark.asyncio
-async def test_delete_any_without_anonymous_keeps_shared_documents_out(monkeypatch):
-    """knowledge:delete:any widens the owned scope only; ownerless documents
-    still need knowledge:delete:anonymous."""
-    from models.processors import TaskProcessor
-
-    opensearch_client = _delete_scope_env(monkeypatch)
-
-    await TaskProcessor().delete_document_by_filename(
-        "Policy.docx",
-        opensearch_client,
-        owner_user_id="admin-b",
-        allow_anonymous_delete=False,
-        allow_any_delete=True,
-    )
-
-    from utils.opensearch_queries import build_filename_query
-
-    query = opensearch_client.search.await_args.kwargs["body"]["query"]
-    assert query == {
-        "bool": {"filter": [build_filename_query("Policy.docx"), {"exists": {"field": "owner"}}]}
-    }
-
-
-@pytest.mark.asyncio
-async def test_resolve_duplicate_filename_forwards_any_delete(monkeypatch):
+def _same_source_env(monkeypatch, *, visible_chunks: list[str], labels: list[str] = ()):
+    """User client that reports ``visible_chunks`` for the same-source query and
+    ``labels`` as their filter memberships; admin client for writes/refresh."""
     from types import SimpleNamespace
 
+    admin_client = AsyncMock()
+    admin_client.delete = AsyncMock(return_value={"result": "deleted"})
+    monkeypatch.setattr("config.settings.clients", SimpleNamespace(opensearch=admin_client))
+    monkeypatch.setattr("models.processors.clients", SimpleNamespace(opensearch=admin_client))
+    monkeypatch.setattr("config.settings.get_index_name", lambda: "test-index")
+
+    user_client = AsyncMock()
+    user_client.search = AsyncMock(
+        return_value={
+            "_scroll_id": None,
+            "hits": {"hits": [{"_id": chunk} for chunk in visible_chunks]},
+            "aggregations": {
+                "labels": {"buckets": [{"key": f"collection:{label}"} for label in labels]}
+            },
+        }
+    )
+    return user_client, admin_client
+
+
+@pytest.mark.asyncio
+async def test_same_source_replace_reaches_another_users_copy(monkeypatch):
+    """A connector sync holding knowledge:delete:any replaces another user's copy
+    of the SAME source file (one an ACL shares with the caller): the owner-scoped
+    delete finds none of its chunks, so they are matched by connector id instead,
+    read through the caller's DLS-scoped client, and their filter memberships are
+    carried over to the replacement."""
+    from connectors.chunk_cleanup import build_same_source_replace_query
     from models.processors import TaskProcessor
 
+    user_client, admin_client = _same_source_env(
+        monkeypatch, visible_chunks=["a-chunk"], labels=["filter-1"]
+    )
     processor = TaskProcessor()
     processor.check_filename_exists = AsyncMock(return_value=True)
-    processor.delete_document_by_filename = AsyncMock(return_value=1)
-    monkeypatch.setattr(
-        "models.processors.clients",
-        SimpleNamespace(opensearch=AsyncMock()),
-    )
+    processor.delete_document_by_filename = AsyncMock(return_value=0)
+    file_task = FileTask(file_path="file-1", filename="Policy.docx")
 
     result = await processor.resolve_duplicate_filename(
         "Policy.docx",
-        AsyncMock(),
+        user_client,
         replace=True,
-        owner_user_id="admin-b",
+        owner_user_id="user-b",
         allow_anonymous_delete=True,
-        allow_any_delete=True,
+        file_task=file_task,
+        same_source=("file-1", "sharepoint"),
     )
 
     assert result == "replaced"
-    assert processor.delete_document_by_filename.await_args.kwargs["allow_any_delete"] is True
+    expected = build_same_source_replace_query(
+        "Policy.docx", "file-1", connector_type="sharepoint", include_ownerless=True
+    )
+    queries = [call.kwargs["body"]["query"] for call in user_client.search.await_args_list]
+    assert queries == [expected, expected]
+    admin_client.delete.assert_awaited_once_with(index="test-index", id="a-chunk", refresh=True)
+    assert "filter-1" in file_task.filter_ids
+
+
+def test_same_source_query_pins_the_source_file():
+    """The cross-owner scope is one connector file, never a bare filename, and
+    ownerless chunks stay behind knowledge:delete:anonymous."""
+    from connectors.chunk_cleanup import build_same_source_replace_query
+
+    query = build_same_source_replace_query(
+        "Policy.docx", "file-1", connector_type="sharepoint", include_ownerless=False
+    )
+
+    filters = query["bool"]["filter"]
+    assert {"terms": {"connector_file_id": ["file-1"]}} in filters[0]["bool"]["should"]
+    assert {"term": {"connector_type": "sharepoint"}} in filters
+    assert {"exists": {"field": "owner"}} in filters
+    assert any("filename" in f.get("terms", {}) for f in filters)
+    assert not any("owner" in f.get("term", {}) for f in filters)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("allow_any_delete", [True, False])
-async def test_upload_processor_forwards_any_delete(allow_any_delete):
+async def test_same_source_replace_of_a_different_document_is_not_permitted(monkeypatch):
+    """Another user's document that only shares the filename (a local upload
+    colliding with a connector file, say) matches no same-source chunk, so
+    nothing is deleted and the file says it could not be replaced."""
+    from models.processors import TaskProcessor
+
+    user_client, admin_client = _same_source_env(monkeypatch, visible_chunks=[])
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(return_value=True)
+    processor.delete_document_by_filename = AsyncMock(return_value=0)
+
+    result = await processor.resolve_duplicate_filename(
+        "Policy.docx",
+        user_client,
+        replace=True,
+        owner_user_id="user-b",
+        allow_anonymous_delete=True,
+        same_source=("file-1", "sharepoint"),
+    )
+
+    assert result == "skip_not_permitted"
+    admin_client.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_upload_never_reaches_another_users_document(monkeypatch):
+    """Uploads pass no same_source: another user's document stays out of scope
+    whatever the caller's permissions."""
+    from models.processors import TaskProcessor
+
+    user_client, _ = _same_source_env(monkeypatch, visible_chunks=["a-chunk"])
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(return_value=True)
+    processor.delete_document_by_filename = AsyncMock(return_value=0)
+    processor._delete_same_source_copies = AsyncMock(return_value=1)
+
+    result = await processor.resolve_duplicate_filename(
+        "Policy.docx",
+        user_client,
+        replace=True,
+        owner_user_id="user-b",
+        allow_anonymous_delete=True,
+    )
+
+    assert result == "skip_not_permitted"
+    processor._delete_same_source_copies.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_source_replaces_contend(monkeypatch):
+    """Two users replacing the same shared source file at once must not both
+    delete it: the second is held off as in-flight, so the claim recovery can
+    hand it back if the first fails."""
+    from models.processors import TaskProcessor
+    from utils.filename_claims import filename_claims
+
+    user_client, _ = _same_source_env(monkeypatch, visible_chunks=["a-chunk"])
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(return_value=True)
+    processor.delete_document_by_filename = AsyncMock(return_value=0)
+    filename_claims.clear()
+    try:
+        results = [
+            await processor.resolve_duplicate_filename(
+                "Policy.docx",
+                user_client,
+                replace=True,
+                owner_user_id=owner,
+                allow_anonymous_delete=True,
+                claim_holder=f"task-{owner}:file-1",
+                same_source=("file-1", "sharepoint"),
+            )
+            for owner in ("user-b", "user-c")
+        ]
+    finally:
+        filename_claims.clear()
+
+    assert results == ["replaced", "skip_in_flight"]
+
+
+@pytest.mark.asyncio
+async def test_upload_replace_it_may_not_perform_says_so():
+    """A confirmed overwrite that deletes nothing is no longer reported as a
+    plain duplicate: the warning tells the user they may not replace it. The
+    reason is unchanged, so the in-flight claim recovery still recognises it."""
     processor = DocumentFileProcessor(
         document_service=MagicMock(),
         models_service=MagicMock(),
-        owner_user_id="admin-b",
+        owner_user_id="user-b",
         jwt_token="mock-token",
         replace_duplicates=True,
         session_manager=MagicMock(),
         allow_anonymous_delete=True,
-        allow_any_delete=allow_any_delete,
     )
     processor.check_filename_exists = AsyncMock(return_value=True)
-    processor.delete_document_by_filename = AsyncMock(return_value=1)
-    processor.process_document_standard = AsyncMock(return_value={"status": "indexed"})
+    processor.delete_document_by_filename = AsyncMock(return_value=0)
+    processor.process_document_standard = AsyncMock()
 
     upload_task = UploadTask(task_id="task-123", total_files=1)
     file_task = FileTask(file_path="/tmp/Policy.docx", filename="Policy.docx")
 
-    with (
-        patch("os.path.getsize", return_value=1234),
-        patch("models.processors.hash_id", return_value="dummy-hash"),
-    ):
-        await processor.process_item(upload_task, "/tmp/Policy.docx", file_task)
+    await processor.process_item(upload_task, "/tmp/Policy.docx", file_task)
 
-    assert (
-        processor.delete_document_by_filename.call_args.kwargs["allow_any_delete"]
-        is allow_any_delete
-    )
+    assert file_task.status == TaskStatus.SKIPPED
+    assert file_task.result == {
+        "status": "skipped",
+        "reason": "duplicate_filename",
+        "warning": DUPLICATE_NOT_PERMITTED_WARNING,
+    }
+    processor.process_document_standard.assert_not_called()
 
 
 @pytest.mark.asyncio
