@@ -17,6 +17,7 @@ from utils.logging_config import get_logger
 from ..base import BaseConnector, ConnectorDocument, DocumentACL
 from ..google_drive_acl import (
     GOOGLE_DRIVE_GROUP_PROVIDER,
+    GoogleGrantRevokedError,
     get_current_user_google_group_roles,
     get_current_user_google_principal_labels,
     get_current_user_google_principals,
@@ -624,23 +625,56 @@ class GoogleDriveConnector(BaseConnector):
             logger.error("[GoogleDrive] authenticate failed: %s", e)
             return False
 
+    def _discard_revoked_grant(self, error: BaseException, operation: str) -> None:
+        """Drop a grant Google has permanently rejected so it is not retried.
+
+        Removing the token file makes the next ``authenticate()`` fail cleanly,
+        which lets ``ConnectionManager.get_connector`` deactivate the connection
+        (the user must reconnect) instead of failing on every request.
+        """
+        logger.warning(
+            "[GoogleDrive] Google rejected the stored grant (revoked or expired); removing the "
+            "stored token so the user re-authenticates. operation=%s error=%s",
+            operation,
+            error,
+        )
+        self._authenticated = False
+        self.service = None
+        self.creds = None
+        try:
+            self.oauth.discard_stored_credentials()
+        except Exception as e:
+            logger.warning("[GoogleDrive] Failed to discard revoked credentials: %s", e)
+
     async def get_current_user_group_roles(self) -> list[str]:
         """Return canonical group ACL roles for the connected Google user."""
         if not self._authenticated and not await self.authenticate():
             return []
-        return await get_current_user_google_group_roles(self.service, self.creds)
+        try:
+            return await get_current_user_google_group_roles(self.service, self.creds)
+        except GoogleGrantRevokedError as e:
+            self._discard_revoked_grant(e, "group_roles")
+            return []
 
     async def get_current_user_principals(self) -> list[str]:
         """Return canonical user ACL principals for the connected Google user."""
         if not self._authenticated and not await self.authenticate():
             return []
-        return await get_current_user_google_principals(self.service, self.creds)
+        try:
+            return await get_current_user_google_principals(self.service, self.creds)
+        except GoogleGrantRevokedError as e:
+            self._discard_revoked_grant(e, "principals")
+            return []
 
     async def get_current_user_principal_labels(self) -> list[dict[str, Any]]:
         """Return display labels for current Google user/group ACL principals."""
         if not self._authenticated and not await self.authenticate():
             return []
-        return await get_current_user_google_principal_labels(self.service, self.creds)
+        try:
+            return await get_current_user_google_principal_labels(self.service, self.creds)
+        except GoogleGrantRevokedError as e:
+            self._discard_revoked_grant(e, "principal_labels")
+            return []
 
     async def list_files(
         self,
