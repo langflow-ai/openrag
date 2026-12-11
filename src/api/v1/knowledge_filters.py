@@ -6,7 +6,11 @@ Uses API key authentication — delegates to the main api/knowledge_filter.py ha
 but overrides the user dependency to use API keys.
 """
 
+from typing import Literal
+
 from fastapi import Depends
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from api import knowledge_filter
 from dependencies import (
@@ -15,6 +19,11 @@ from dependencies import (
     require_api_key_permission,
 )
 from session_manager import User
+from utils.logging_config import get_logger
+
+logger = get_logger(__name__)
+
+MAX_FILTER_DOCUMENTS = 100
 
 
 async def create_endpoint(
@@ -112,3 +121,86 @@ async def delete_endpoint(
         session_manager=session_manager,
         user=user,
     )
+
+
+class UpdateFilterDocumentsBody(BaseModel):
+    action: Literal["add", "remove"] = Field(
+        description="`add` puts the documents in the filter; `remove` takes them out."
+    )
+    documents: list[str] = Field(
+        min_length=1,
+        max_length=MAX_FILTER_DOCUMENTS,
+        description=(
+            "Document IDs or filenames of documents you own. A filename also "
+            "matches its .txt/.md alias."
+        ),
+    )
+
+
+async def update_documents_endpoint(
+    filter_id: str,
+    body: UpdateFilterDocumentsBody,
+    knowledge_filter_service=Depends(get_knowledge_filter_service),
+    user: User = Depends(require_api_key_permission("kf:edit:own")),
+):
+    """
+    Add documents to a knowledge filter, or remove them.
+
+    POST /v1/knowledge-filters/{filter_id}/documents
+
+    Membership takes effect at once for search and chat with this filter_id.
+    The response lists each document under ``updated``, ``unchanged`` (already
+    in that state), ``not_found`` or ``failed``. Repeating a request is safe.
+    """
+    from config.settings import is_filter_collections_flag_enabled
+    from services.collection_membership import (
+        CollectionConditionError,
+        check_filter_accepts_members,
+        update_filter_documents,
+    )
+
+    if not is_filter_collections_flag_enabled():
+        return JSONResponse(
+            {
+                "error": (
+                    "Adding documents to knowledge filters is disabled. "
+                    "Set OPENRAG_FILTER_COLLECTIONS_ENABLED=true to enable it."
+                )
+            },
+            status_code=400,
+        )
+
+    rejection = await check_filter_accepts_members(
+        filter_id,
+        user=user,
+        knowledge_filter_service=knowledge_filter_service,
+        adding=body.action == "add",
+    )
+    if rejection is not None:
+        return rejection
+
+    payload = {"filter_id": filter_id, "action": body.action}
+    try:
+        result = await update_filter_documents(filter_id, body.action, body.documents, user.user_id)
+    except CollectionConditionError as e:
+        return JSONResponse(
+            {
+                "success": False,
+                "error": (
+                    "The documents were updated, but the filter could not be "
+                    "scoped to its members. Retry the request."
+                ),
+                **payload,
+                **e.result,
+            },
+            status_code=500,
+        )
+    except Exception as e:
+        logger.error(
+            "Failed to update knowledge filter documents", filter_id=filter_id, error=str(e)
+        )
+        return JSONResponse(
+            {"success": False, "error": "Failed to update filter documents", **payload},
+            status_code=500,
+        )
+    return JSONResponse({"success": True, **payload, **result}, status_code=200)
