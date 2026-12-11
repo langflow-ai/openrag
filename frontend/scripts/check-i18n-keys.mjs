@@ -2,11 +2,11 @@
 /**
  * Translation key report.
  *
- * Compares messages/en.json (the source of truth) with every other
- * messages/<locale>.json.
+ * Compares the English messages in messages/en/ (the source of truth) with
+ * every other messages/<locale>/ directory, one <namespace>.json at a time.
  *   - Keys missing from a locale: `::warning` only. Locales may be incomplete
  *     while a translation is in progress.
- *   - Keys present in a locale but not in en.json: `::error`, exit 1. These are
+ *   - Keys present in a locale but not in English: `::error`, exit 1. These are
  *     orphans or typos.
  *
  * Usage: node scripts/check-i18n-keys.mjs
@@ -38,32 +38,48 @@ export function diffKeys(base, other) {
   };
 }
 
+/** `{ namespace: messages }` for every `<namespace>.json` in a locale's dir. */
+export function readLocale(localeDir) {
+  const out = {};
+  for (const file of readdirSync(localeDir).sort()) {
+    if (!file.endsWith(".json")) continue;
+    out[path.basename(file, ".json")] = JSON.parse(
+      readFileSync(path.join(localeDir, file), "utf8"),
+    );
+  }
+  return out;
+}
+
 /** Returns the annotation lines to print and the process exit code. */
 export function runCheck(messagesDir) {
-  const read = (file) =>
-    JSON.parse(readFileSync(path.join(messagesDir, file), "utf8"));
-  const base = read("en.json");
+  const base = readLocale(path.join(messagesDir, "en"));
   const lines = [];
   let exitCode = 0;
-  const others = readdirSync(messagesDir)
-    .filter((f) => f.endsWith(".json") && f !== "en.json")
+  const others = readdirSync(messagesDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && d.name !== "en")
+    .map((d) => d.name)
     .sort();
-  for (const file of others) {
-    const locale = path.basename(file, ".json");
-    const { missing, extra } = diffKeys(base, read(file));
-    const rel = `frontend/messages/${file}`;
-    if (missing.length > 0) {
-      lines.push(
-        `::warning file=${rel}::${locale} is missing ${missing.length} ${missing.length === 1 ? "key" : "keys"}`,
-        ...missing.map((k) => `  missing: ${k}`),
-      );
-    }
-    if (extra.length > 0) {
-      exitCode = 1;
-      lines.push(
-        `::error file=${rel}::${locale} has ${extra.length} ${extra.length === 1 ? "key" : "keys"} not in en.json`,
-        ...extra.map((k) => `  extra: ${k}`),
-      );
+  for (const locale of others) {
+    const localized = readLocale(path.join(messagesDir, locale));
+    const namespaces = [
+      ...new Set([...Object.keys(base), ...Object.keys(localized)]),
+    ].sort();
+    for (const ns of namespaces) {
+      const { missing, extra } = diffKeys(base[ns] ?? {}, localized[ns] ?? {});
+      const rel = `frontend/messages/${locale}/${ns}.json`;
+      if (missing.length > 0) {
+        lines.push(
+          `::warning file=${rel}::${locale} is missing ${missing.length} ${missing.length === 1 ? "key" : "keys"} in ${ns}`,
+          ...missing.map((k) => `  missing: ${ns}.${k}`),
+        );
+      }
+      if (extra.length > 0) {
+        exitCode = 1;
+        lines.push(
+          `::error file=${rel}::${locale} has ${extra.length} ${extra.length === 1 ? "key" : "keys"} in ${ns} that English does not`,
+          ...extra.map((k) => `  extra: ${ns}.${k}`),
+        );
+      }
     }
   }
   return { exitCode, lines };

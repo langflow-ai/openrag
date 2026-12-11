@@ -1,0 +1,5 @@
+{
+  "search": {
+    "tooLong": "Search is limited to {max, number} characters."
+  }
+}

@@ -8,9 +8,10 @@ import { ApiKeysSection } from "./api-keys-section";
 vi.mock("@/lib/analytics", () => ({ trackButton: vi.fn() }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
-function renderSection(keys: unknown[] = []) {
+function renderSection(keys: unknown[] = [], timeZone = "UTC") {
   let revoked: string | null = null;
   const utils = renderWithProviders(<ApiKeysSection />, {
+    i18n: { locale: "en", timeZone },
     providers: ["tooltip", "auth", "brand"],
     auth: authPresets.rbacDisabled,
     handlers: [
@@ -69,5 +70,26 @@ describe("ApiKeysSection", () => {
     fireEvent.click(await screen.findByRole("button", { name: /^revoke$/i }));
 
     await waitFor(() => expect(getRevoked()).toBe("key-1"));
+  });
+
+  it("shows dates in the user's time zone and Never for unused keys", async () => {
+    renderSection(
+      [
+        {
+          key_id: "key-1",
+          name: "My Key",
+          key_prefix: "sk-abc",
+          // Still Dec 31 in Los Angeles.
+          created_at: "2024-01-01T03:00:00Z",
+          last_used_at: null,
+        },
+      ],
+      "America/Los_Angeles",
+    );
+
+    const row = (await screen.findByText("My Key")).closest("tr");
+    if (!row) throw new Error("row not found");
+    expect(within(row).getByText("Dec 31, 2023")).toBeInTheDocument();
+    expect(within(row).getByText("Never")).toBeInTheDocument();
   });
 });

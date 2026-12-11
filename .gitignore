@@ -24,7 +24,7 @@ wheels/
 !src/tui/_assets/flows/*.json
 !src/tui/_assets/flows/components/*.json
 !frontend/*.json
-!frontend/messages/*.json
+!frontend/messages/**/*.json
 !scripts/eval/retrieval/baseline.json
 .DS_Store
 logs

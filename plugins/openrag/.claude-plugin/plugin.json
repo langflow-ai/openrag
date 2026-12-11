@@ -1,6 +1,6 @@
 {
   "name": "openrag",
-  "version": "0.2.0",
-  "description": "OpenRAG agent skills: guided installation, SDK integration, and local dev-stack management.",
+  "version": "0.3.0",
+  "description": "OpenRAG agent skills for installation, SDK integration, local development, and CVE remediation.",
   "repository": "https://github.com/langflow-ai/openrag"
 }

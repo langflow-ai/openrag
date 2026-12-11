@@ -44,7 +44,8 @@ export function excludeGlobsFromReport(reportJson, frontendDir) {
   return [...files].sort().map(toExcludeGlob);
 }
 
-function listUntranslatedFiles() {
+/** Exclude globs for every .tsx file the plugin currently flags. */
+export function listUntranslatedFiles() {
   const frontendDir = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     "..",
@@ -106,14 +107,14 @@ function listUntranslatedFiles() {
       if (!stdout) throw error;
     }
 
-    for (const glob of excludeGlobsFromReport(stdout, frontendDir)) {
-      process.stdout.write(`${JSON.stringify(glob)},\n`);
-    }
+    return excludeGlobsFromReport(stdout, frontendDir);
   } finally {
     rmSync(configDir, { recursive: true, force: true });
   }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  listUntranslatedFiles();
+  for (const glob of listUntranslatedFiles()) {
+    process.stdout.write(`${JSON.stringify(glob)},\n`);
+  }
 }

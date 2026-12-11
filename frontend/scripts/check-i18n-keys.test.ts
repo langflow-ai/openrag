@@ -30,30 +30,37 @@ describe("diffKeys", () => {
 });
 
 describe("runCheck", () => {
+  // Keys are "<locale>/<namespace>.json".
   function setup(files: Record<string, object>) {
     const dir = mkdtempSync(path.join(tmpdir(), "i18n-keys-"));
-    mkdirSync(dir, { recursive: true });
     for (const [name, body] of Object.entries(files)) {
+      mkdirSync(path.join(dir, path.dirname(name)), { recursive: true });
       writeFileSync(path.join(dir, name), JSON.stringify(body));
     }
     return dir;
   }
 
   it("warns for missing keys and exits 0", () => {
-    const dir = setup({ "en.json": { a: "x", b: "y" }, "fr.json": { a: "x" } });
+    const dir = setup({
+      "en/ns.json": { a: "x", b: "y" },
+      "fr/ns.json": { a: "x" },
+    });
     try {
       const r = runCheck(dir);
       expect(r.exitCode).toBe(0);
       expect(r.lines.join("\n")).toContain("::warning");
-      expect(r.lines.join("\n")).toContain("fr is missing 1 key\n");
-      expect(r.lines.join("\n")).toContain("b");
+      expect(r.lines.join("\n")).toContain("fr is missing 1 key in ns\n");
+      expect(r.lines).toContain("  missing: ns.b");
     } finally {
       rmSync(dir, { recursive: true });
     }
   });
 
   it("errors for extra keys and exits 1", () => {
-    const dir = setup({ "en.json": { a: "x" }, "fr.json": { a: "x", z: "y" } });
+    const dir = setup({
+      "en/ns.json": { a: "x" },
+      "fr/ns.json": { a: "x", z: "y" },
+    });
     try {
       const r = runCheck(dir);
       expect(r.exitCode).toBe(1);
@@ -63,8 +70,34 @@ describe("runCheck", () => {
     }
   });
 
+  it("treats a namespace file the locale lacks as all keys missing", () => {
+    const dir = setup({
+      "en/a.json": { k: "x" },
+      "en/b.json": { k: "y" },
+      "fr/a.json": { k: "x" },
+    });
+    try {
+      const r = runCheck(dir);
+      expect(r.exitCode).toBe(0);
+      expect(r.lines).toContain("  missing: b.k");
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+
+  it("errors for a namespace file English does not have", () => {
+    const dir = setup({ "en/a.json": { k: "x" }, "fr/typo.json": { k: "y" } });
+    try {
+      const r = runCheck(dir);
+      expect(r.exitCode).toBe(1);
+      expect(r.lines).toContain("  extra: typo.k");
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+
   it("is silent when locales match", () => {
-    const dir = setup({ "en.json": { a: "x" }, "fr.json": { a: "y" } });
+    const dir = setup({ "en/ns.json": { a: "x" }, "fr/ns.json": { a: "y" } });
     try {
       expect(runCheck(dir)).toEqual({ exitCode: 0, lines: [] });
     } finally {
