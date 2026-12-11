@@ -72,6 +72,7 @@ import {
   buildSearchPayloadFilters,
   isCollectionFilter,
 } from "@/lib/filter-normalization";
+import { FilesToDeleteList } from "@/lib/format-files-to-delete";
 import {
   buildKnowledgeTableRows,
   getKnowledgeFileIdentity,
@@ -83,10 +84,7 @@ import {
 } from "@/lib/search-preview";
 import { parseTimestampMs } from "@/lib/time-utils";
 import { cn } from "@/lib/utils";
-import {
-  DeleteConfirmationDialog,
-  formatFilesToDelete,
-} from "../../components/delete-confirmation-dialog";
+import { DeleteConfirmationDialog } from "../../components/delete-confirmation-dialog";
 import { useDeleteDocument } from "../api/mutations/useDeleteDocument";
 import { useDeleteWebsiteSourcePageMutation } from "../api/mutations/useWebsiteSourceMutation";
 
@@ -1365,7 +1363,7 @@ function SearchPage() {
           This action cannot be undone.
         </p>
         <p className="my-2">Documents to be deleted:</p>
-        {formatFilesToDelete(selectedRows)}
+        <FilesToDeleteList files={selectedRows} />
       </DeleteConfirmationDialog>
     </>
   );

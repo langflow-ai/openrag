@@ -2,6 +2,7 @@
 
 import { AlertTriangle } from "lucide-react";
 import { useRouter } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { useProviderHealthQuery } from "@/app/api/queries/useProviderHealthQuery";
 import { getProviderChrome } from "@/components/models/model-helpers";
 import { Banner, BannerIcon, BannerTitle } from "@/components/ui/banner";
@@ -56,6 +57,7 @@ export function useProviderHealth() {
 export function ProviderHealthBanner({ className }: ProviderHealthBannerProps) {
   const { isLoading, isHealthy, isUnhealthy, isDegraded, health } =
     useProviderHealth();
+  const t = useTranslations("app.providerHealth");
   const router = useRouter();
   const isNarrow = useNarrowLayout();
 
@@ -90,14 +92,17 @@ export function ProviderHealthBanner({ className }: ProviderHealthBannerProps) {
             isNarrow && "text-xs",
           )}
         >
-          {`${providerTitle} warning - ${warning.message}`}
+          {t("warning", {
+            provider: providerTitle,
+            message: warning.message,
+          })}
         </BannerTitle>
         <Button
           size="sm"
           className="shrink-0"
           onClick={() => router.push("/knowledge")}
         >
-          Open Knowledge
+          {t("openKnowledge")}
         </Button>
       </Banner>
     );
@@ -134,7 +139,7 @@ export function ProviderHealthBanner({ className }: ProviderHealthBannerProps) {
       errorProvider = embeddingProvider;
       errorMessage = embeddingError;
     } else {
-      errorMessage = health?.message || "Provider validation failed";
+      errorMessage = health?.message || t("validationFailed");
       errorProvider = llmProvider;
     }
 
@@ -142,15 +147,15 @@ export function ProviderHealthBanner({ className }: ProviderHealthBannerProps) {
     // config/model_providers.yaml that have no built-in chrome.
     const providerTitle = errorProvider
       ? getProviderChrome(errorProvider).name
-      : "Provider";
+      : t("genericProvider");
 
     const settingsUrl = errorProvider
       ? `/settings?setup=${errorProvider}`
       : "/settings";
 
     const bannerLabel = showMultipleErrors
-      ? `Provider errors - ${errorMessage}`
-      : `${providerTitle} error - ${errorMessage}`;
+      ? t("multipleErrors", { message: errorMessage })
+      : t("error", { provider: providerTitle, message: errorMessage });
 
     return (
       <Banner
@@ -177,7 +182,7 @@ export function ProviderHealthBanner({ className }: ProviderHealthBannerProps) {
           className="shrink-0"
           onClick={() => router.push(settingsUrl)}
         >
-          Fix Setup
+          {t("fixSetup")}
         </Button>
       </Banner>
     );

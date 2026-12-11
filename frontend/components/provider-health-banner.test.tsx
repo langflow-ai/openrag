@@ -1,6 +1,6 @@
-import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { renderWithProviders, screen } from "@/test-utils/render";
 import { ProviderHealthBanner } from "./provider-health-banner";
 
 const mockPush = vi.fn();
@@ -12,7 +12,8 @@ vi.mock("@/app/api/queries/useProviderHealthQuery", () => ({
   useProviderHealthQuery: vi.fn(),
 }));
 
-vi.mock("@/contexts/chat-context", () => ({
+vi.mock("@/contexts/chat-context", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/contexts/chat-context")>()),
   useChat: () => ({ hasChatError: false }),
 }));
 
@@ -38,7 +39,7 @@ describe("ProviderHealthBanner", () => {
       isError: false,
     } as any);
 
-    render(<ProviderHealthBanner />);
+    renderWithProviders(<ProviderHealthBanner />);
 
     expect(
       screen.getByText(/OpenAI error - Invalid API Key/i),
@@ -62,7 +63,7 @@ describe("ProviderHealthBanner", () => {
       isError: false,
     } as any);
 
-    render(<ProviderHealthBanner />);
+    renderWithProviders(<ProviderHealthBanner />);
     expect(
       screen.getByText(/OpenAI error - Invalid API Key/i),
     ).toBeInTheDocument();
@@ -90,7 +91,7 @@ describe("ProviderHealthBanner", () => {
     mockPush.mockClear();
     mockHealth({ status: "healthy", message: "ok", warnings: [staleSpace] });
 
-    render(<ProviderHealthBanner />);
+    renderWithProviders(<ProviderHealthBanner />);
 
     expect(
       screen.getByText(/warning - Documents are indexed with 'old-model'/i),
@@ -108,7 +109,7 @@ describe("ProviderHealthBanner", () => {
       warnings: [staleSpace],
     });
 
-    render(<ProviderHealthBanner />);
+    renderWithProviders(<ProviderHealthBanner />);
 
     expect(
       screen.getByText(/OpenAI error - Invalid API Key/i),
@@ -119,7 +120,7 @@ describe("ProviderHealthBanner", () => {
   it("renders nothing for a healthy provider without warnings", () => {
     mockHealth({ status: "healthy", message: "ok", warnings: [] });
 
-    const { container } = render(<ProviderHealthBanner />);
+    const { container } = renderWithProviders(<ProviderHealthBanner />);
 
     expect(container).toBeEmptyDOMElement();
   });

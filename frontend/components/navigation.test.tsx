@@ -1,5 +1,7 @@
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { HttpResponse, http } from "msw";
+import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { KnowledgeFilterProvider } from "@/contexts/knowledge-filter-context";
 import { renderWithProviders } from "@/test-utils/render";
@@ -10,6 +12,8 @@ import { Navigation } from "./navigation";
 // ---------------------------------------------------------------------------
 
 let mockPathname = "/chat";
+
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 vi.mock("next/navigation", () => ({
   usePathname: () => mockPathname,
@@ -208,5 +212,141 @@ describe("Navigation", () => {
     renderNav([makeConversation("conv-1", "Old Chat")]);
     // Title rendered immediately (not fresh, so no typewriter animation)
     expect(screen.getByText("Old Chat")).toBeInTheDocument();
+  });
+});
+
+describe("Navigation delete toasts", () => {
+  beforeEach(() => {
+    mockPathname = "/chat";
+    vi.mocked(toast.success).mockReset();
+    vi.mocked(toast.error).mockReset();
+  });
+
+  async function deleteOne(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByTitle("More options"));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Delete conversation" }),
+    );
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+  }
+
+  it("confirms a deleted conversation", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(
+      <KnowledgeFilterProvider>
+        <Navigation
+          conversations={[makeConversation("conv-1")] as never}
+          isConversationsLoading={false}
+        />
+      </KnowledgeFilterProvider>,
+      {
+        handlers: [
+          http.delete("/api/sessions/conv-1", () =>
+            HttpResponse.json({ success: true }),
+          ),
+        ],
+      },
+    );
+
+    await deleteOne(user);
+
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith(
+        "Conversation deleted successfully",
+      );
+    });
+  });
+
+  it("reports a failed delete", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(
+      <KnowledgeFilterProvider>
+        <Navigation
+          conversations={[makeConversation("conv-1")] as never}
+          isConversationsLoading={false}
+        />
+      </KnowledgeFilterProvider>,
+      {
+        handlers: [
+          http.delete("/api/sessions/conv-1", () =>
+            HttpResponse.json({ error: "locked" }, { status: 500 }),
+          ),
+        ],
+      },
+    );
+
+    await deleteOne(user);
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith(
+        expect.stringMatching(/^Failed to delete conversation: /),
+      );
+    });
+  });
+
+  async function bulkDelete(
+    user: ReturnType<typeof userEvent.setup>,
+    response: () => Response,
+  ) {
+    renderWithProviders(
+      <KnowledgeFilterProvider>
+        <Navigation
+          conversations={
+            [
+              makeConversation("conv-1", "One"),
+              makeConversation("conv-2", "Two"),
+            ] as never
+          }
+          isConversationsLoading={false}
+        />
+      </KnowledgeFilterProvider>,
+      { handlers: [http.delete("/api/sessions", response)] },
+    );
+
+    await user.click(screen.getByRole("button", { name: "Select" }));
+    expect(screen.getByText("2 chats")).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("checkbox", { name: "Select all conversations" }),
+    );
+    expect(screen.getByText("2 selected")).toBeInTheDocument();
+    expect(screen.getByText("of 2")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Delete 2 chats" }));
+  }
+
+  it("counts bulk-deleted conversations", async () => {
+    const user = userEvent.setup();
+    await bulkDelete(user, () =>
+      HttpResponse.json({ deleted: ["conv-1", "conv-2"], failed: [] }),
+    );
+
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith("2 conversations deleted");
+    });
+  });
+
+  it("says how many conversations could not be removed", async () => {
+    const user = userEvent.setup();
+    await bulkDelete(user, () =>
+      HttpResponse.json({ deleted: ["conv-1"], failed: ["conv-2"] }),
+    );
+
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith(
+        "1 deleted, 1 couldn't be removed",
+      );
+    });
+  });
+
+  it("reports a failed bulk delete", async () => {
+    const user = userEvent.setup();
+    await bulkDelete(user, () =>
+      HttpResponse.json({ error: "down" }, { status: 500 }),
+    );
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith(
+        expect.stringMatching(/^Failed to delete conversations: /),
+      );
+    });
   });
 });

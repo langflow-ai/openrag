@@ -1,7 +1,8 @@
 "use client";
 
 import { AlertTriangle } from "lucide-react";
-import React, { ReactNode } from "react";
+import { useTranslations } from "next-intl";
+import type { ReactNode } from "react";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -11,39 +12,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
-
-/**
- * Formats a list of files to be deleted, truncating if necessary.
- * @param files - Array of files with a `filename` property
- * @param maxVisible - Maximum number of items to show before truncating (default: 5)
- * @returns Formatted string with bullet points, truncated if needed
- */
-export function formatFilesToDelete(
-  files: Array<{ filename: string }>,
-  maxVisible = 5,
-): ReactNode {
-  const visibleFiles = files.slice(0, maxVisible);
-  const remainingCount = files.length - maxVisible;
-  return (
-    <ul className="list-disc pl-5">
-      {visibleFiles.map((file) => (
-        <li key={file.filename} className="my-2" title={file.filename}>
-          <p className="overflow-hidden text-ellipsis whitespace-nowrap max-w-[200px]">
-            {file.filename}
-          </p>
-        </li>
-      ))}
-      {remainingCount > 0 ? (
-        <li>
-          &hellip; and {remainingCount} more document
-          {remainingCount > 1 ? "s" : ""}
-        </li>
-      ) : (
-        ""
-      )}
-    </ul>
-  );
-}
 
 interface DeleteConfirmationDialogProps {
   open: boolean;
@@ -61,15 +29,17 @@ interface DeleteConfirmationDialogProps {
 export const DeleteConfirmationDialog = ({
   open,
   onOpenChange,
-  title = "Are you sure?",
-  description = "This action cannot be undone.",
-  confirmText = "Confirm",
-  cancelText = "Cancel",
+  title,
+  description,
+  confirmText,
+  cancelText,
   onConfirm,
   isLoading = false,
   variant = "destructive",
   children,
 }: DeleteConfirmationDialogProps) => {
+  const t = useTranslations("app.deleteConfirmation");
+  const tCommon = useTranslations("common");
   const handleConfirm = async () => {
     try {
       await onConfirm();
@@ -89,9 +59,11 @@ export const DeleteConfirmationDialog = ({
             {variant === "destructive" && (
               <AlertTriangle className="h-6 w-6 text-destructive" />
             )}
-            <DialogTitle>{title}</DialogTitle>
+            <DialogTitle>{title ?? t("title")}</DialogTitle>
           </div>
-          <DialogDescription>{description}</DialogDescription>
+          <DialogDescription>
+            {description ?? t("description")}
+          </DialogDescription>
         </DialogHeader>
         {children ? (
           <div className="text-sm text-muted-foreground">{children}</div>
@@ -103,7 +75,7 @@ export const DeleteConfirmationDialog = ({
             onClick={() => onOpenChange(false)}
             disabled={isLoading}
           >
-            {cancelText}
+            {cancelText ?? tCommon("cancel")}
           </Button>
           <Button
             type="button"
@@ -112,7 +84,7 @@ export const DeleteConfirmationDialog = ({
             loading={isLoading}
             disabled={isLoading}
           >
-            {confirmText}
+            {confirmText ?? tCommon("confirm")}
           </Button>
         </DialogFooter>
       </DialogContent>

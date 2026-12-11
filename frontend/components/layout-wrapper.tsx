@@ -2,6 +2,7 @@
 
 import { AnimatePresence, motion } from "framer-motion";
 import { usePathname, useRouter } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { useEffect } from "react";
 import { useGetSettingsQuery } from "@/app/api/queries/useGetSettingsQuery";
 import { ConsoleStatusPanel } from "@/components/console-status";
@@ -32,6 +33,7 @@ import { Header } from "./header";
 import FailedTasksInfo from "./tasks_details";
 
 export function LayoutWrapper({ children }: { children: React.ReactNode }) {
+  const t = useTranslations("app.layout");
   const pathname = usePathname();
   const router = useRouter();
   const { tasks, isMenuOpen } = useTask();
@@ -90,7 +92,7 @@ export function LayoutWrapper({ children }: { children: React.ReactNode }) {
       <div className="min-h-screen flex items-center justify-center bg-background">
         <div className="flex flex-col items-center gap-4">
           <AnimatedProcessingIcon className="h-8 w-8 text-current" />
-          <p className="text-muted-foreground">Starting OpenRAG...</p>
+          <p className="text-muted-foreground">{t("starting")}</p>
         </div>
       </div>
     );

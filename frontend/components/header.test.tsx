@@ -1,6 +1,6 @@
-import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { renderWithProviders, screen } from "@/test-utils/render";
 import { Header } from "./header";
 
 const {
@@ -26,19 +26,25 @@ const mockTasksHolder = vi.hoisted(() => ({
   tasks: [] as { status: string }[],
 }));
 
-vi.mock("@/contexts/brand-context", () => ({
+vi.mock("@/contexts/brand-context", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/contexts/brand-context")>()),
   useIsCloudBrand: () => false,
 }));
 
-vi.mock("@/contexts/auth-context", () => ({
+vi.mock("@/contexts/auth-context", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/contexts/auth-context")>()),
   useAuth: () => ({ runMode: "oss" }),
 }));
 
-vi.mock("@/contexts/task-context", () => ({
+vi.mock("@/contexts/task-context", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/contexts/task-context")>()),
   useTask: () => ({ tasks: mockTasksHolder.tasks }),
 }));
 
-vi.mock("@/contexts/console-status-context", () => ({
+vi.mock("@/contexts/console-status-context", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/contexts/console-status-context")
+  >()),
   useToggleTaskMenu: () => mockToggleTaskMenu,
   useConsoleStatus: () => ({
     hasProblem: false,
@@ -60,7 +66,10 @@ vi.mock("@/hooks/use-narrow-layout", () => ({
   useNarrowLayout: vi.fn().mockReturnValue(false),
 }));
 
-vi.mock("@/contexts/sidebar-overlay-context", () => ({
+vi.mock("@/contexts/sidebar-overlay-context", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/contexts/sidebar-overlay-context")
+  >()),
   useSidebarOverlay: vi.fn().mockReturnValue({
     show: mockShowSidebar,
     hide: mockHideSidebar,
@@ -78,7 +87,7 @@ import { useNarrowLayout } from "@/hooks/use-narrow-layout";
 describe("Header", () => {
   it("renders brand and header elements in wide non-collapsed layout", () => {
     mockTasksHolder.tasks = [];
-    render(<Header />);
+    renderWithProviders(<Header />);
     expect(screen.getByText("OpenRAG")).toBeInTheDocument();
     expect(screen.queryByLabelText("Open navigation")).not.toBeInTheDocument();
   });
@@ -98,7 +107,7 @@ describe("Header", () => {
       collapse: vi.fn(),
     });
 
-    render(<Header />);
+    renderWithProviders(<Header />);
     const openBtn = screen.getByLabelText("Open navigation");
     expect(openBtn).toBeInTheDocument();
 
@@ -125,7 +134,7 @@ describe("Header", () => {
       collapse: vi.fn(),
     });
 
-    render(<Header />);
+    renderWithProviders(<Header />);
     const navBtn = screen.getByLabelText("Open navigation");
     expect(navBtn).toBeInTheDocument();
 
@@ -141,21 +150,21 @@ describe("Header — notification badge counts", () => {
       { status: "running" },
       { status: "processing" },
     ];
-    render(<Header />);
+    renderWithProviders(<Header />);
     // activeTaskCount = 3, badge should display "3"
     expect(screen.getByText("3")).toBeInTheDocument();
   });
 
   it("shows failed task count badge when only failed/error tasks exist", () => {
     mockTasksHolder.tasks = [{ status: "failed" }, { status: "error" }];
-    render(<Header />);
+    renderWithProviders(<Header />);
     // activeTaskCount = 0, failedTaskCount = 2 → red badge with "2"
     expect(screen.getByText("2")).toBeInTheDocument();
   });
 
   it("shows active badge and not failed badge when both active and failed tasks exist", () => {
     mockTasksHolder.tasks = [{ status: "running" }, { status: "failed" }];
-    render(<Header />);
+    renderWithProviders(<Header />);
     // activeTaskCount = 1 takes precedence; active badge shows, failed badge hidden
     expect(screen.getByText("1")).toBeInTheDocument();
     // Only one badge rendered
@@ -164,7 +173,7 @@ describe("Header — notification badge counts", () => {
 
   it("shows no badge when all tasks are in terminal non-failed states", () => {
     mockTasksHolder.tasks = [{ status: "completed" }, { status: "cancelled" }];
-    render(<Header />);
+    renderWithProviders(<Header />);
     expect(screen.queryByText(/^\d+$/)).toBeNull();
   });
 });

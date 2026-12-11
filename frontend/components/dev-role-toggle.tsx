@@ -2,6 +2,7 @@
 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import {
   CONNECTOR_USER_ACCESS_KEY,
@@ -9,13 +10,12 @@ import {
 } from "@/app/api/queries/useGetConnectorsQuery";
 import { useAuth } from "@/contexts/auth-context";
 import { useBrand } from "@/contexts/brand-context";
+import type { Messages } from "@/i18n/load-messages";
 import { apiClient } from "@/lib/api-client";
 import { IBM_THEME_DEV } from "@/lib/brand";
 
-function parseApiError(
-  result: Record<string, unknown>,
-  status: number,
-): string {
+/** The backend's own error text, if the response carries one. */
+function parseApiError(result: Record<string, unknown>): string | null {
   if (typeof result.error === "string") return result.error;
   const detail = result.detail;
   if (typeof detail === "string") return detail;
@@ -27,17 +27,20 @@ function parseApiError(
       .join("; ");
     if (msg) return msg;
   }
-  return `Failed to set role (${status})`;
+  return null;
 }
 
+type DevRoleLabelKey = keyof Messages["app"]["devRoleToggle"]["roles"];
+
 const DEV_ROLES = [
-  { value: "admin", label: "Admin" },
-  { value: "developer", label: "Developer" },
-  { value: "user", label: "User" },
-  { value: "viewer", label: "Viewer" },
-] as const;
+  { value: "admin", labelKey: "admin" },
+  { value: "developer", labelKey: "developer" },
+  { value: "user", labelKey: "user" },
+  { value: "viewer", labelKey: "viewer" },
+] as const satisfies readonly { value: string; labelKey: DevRoleLabelKey }[];
 
 export function DevRoleToggle() {
+  const t = useTranslations("app.devRoleToggle");
   const router = useRouter();
   const queryClient = useQueryClient();
   const { roles, isAuthenticated, isNoAuthMode, refreshPermissions } =
@@ -53,7 +56,9 @@ export function DevRoleToggle() {
       );
       if (response.status < 200 || response.status >= 300) {
         const result = (response.data ?? {}) as Record<string, unknown>;
-        throw new Error(parseApiError(result, response.status));
+        throw new Error(
+          parseApiError(result) ?? t("failed", { status: response.status }),
+        );
       }
       return response.data;
     },
@@ -66,9 +71,12 @@ export function DevRoleToggle() {
         }),
       ]);
       router.refresh();
-      const label =
-        DEV_ROLES.find((r) => r.value === data.role)?.label ?? data.role;
-      toast.success(`Switched to ${label}`);
+      const role = DEV_ROLES.find((r) => r.value === data.role);
+      toast.success(
+        t("switched", {
+          role: role ? t(`roles.${role.labelKey}`) : (data.role ?? ""),
+        }),
+      );
     },
     onError: (error: Error) => {
       toast.error(error.message);
@@ -86,7 +94,7 @@ export function DevRoleToggle() {
   return (
     <div
       className="flex items-center gap-0.5 border border-border rounded-full px-0.5"
-      title="Dev only: switch RBAC role for UI testing"
+      title={t("title")}
     >
       {DEV_ROLES.map((role) => (
         <button
@@ -101,7 +109,7 @@ export function DevRoleToggle() {
           onClick={() => mutation.mutate(role.value)}
           data-testid={`dev-role-${role.value}`}
         >
-          {role.label}
+          {t(`roles.${role.labelKey}`)}
         </button>
       ))}
     </div>
