@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from connectors.base import ConnectorDocument, DocumentACL
-from models.processors import ConnectorFileProcessor
+from models.processors import ConnectorFileProcessor, has_unique_source_id
 from models.tasks import FileTask, TaskStatus, UploadTask
 from utils.file_utils import get_filename_aliases
 
@@ -422,6 +422,7 @@ async def test_delete_any_sync_replaces_another_users_copy_of_the_same_file(
     processor = _build_connector_processor(replace_duplicates=True)
     processor.allow_any_delete = True
     document = _make_document()
+    document.id = "drive-1!item-1"
 
     _wire_delete_any_sync(processor, document)
 
@@ -451,6 +452,7 @@ async def test_delete_any_sync_keeps_another_users_copy_when_source_acl_read_fai
     processor = _build_connector_processor(replace_duplicates=True)
     processor.allow_any_delete = True
     document = _make_document()
+    document.id = "drive-1!item-1"
     document.acl = DocumentACL(read_failed=True)
     _wire_delete_any_sync(processor, document)
 
@@ -490,6 +492,48 @@ async def test_delete_any_bucket_sync_cannot_replace_another_users_copy(
     )
     backend_write_client.delete.assert_not_awaited()
     mock_process.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_any_sync_cannot_replace_by_a_graph_item_id_without_its_drive(
+    monkeypatch, backend_write_client
+):
+    """A Graph item id is unique only within its drive, so a bare one may name a
+    different file in another drive and must not replace another user's copy."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    processor.allow_any_delete = True
+    document = _make_document()
+    document.id = "item-1"
+    _wire_delete_any_sync(processor, document)
+
+    file_task = _make_file_task()
+    upload_task = _make_upload_task()
+    with patch.object(processor, "process_document_standard", new=AsyncMock()) as mock_process:
+        await processor.process_item(upload_task, "file-id-1", file_task)
+
+    assert file_task.status == TaskStatus.SKIPPED
+    backend_write_client.delete.assert_not_awaited()
+    mock_process.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("connector_type", "file_id", "expected"),
+    [
+        ("google_drive", "1AbC", True),
+        ("sharepoint_onprem", "token", True),
+        ("sharepoint", "b!drive!item", True),
+        ("onedrive", "D4648F06C91D9D3D!54927", True),
+        ("sharepoint", "01BYE5RZ", False),
+        ("onedrive", "!item", False),
+        ("onedrive", "drive!", False),
+        ("aws_s3", "reports::x.pdf", False),
+        ("url", "https://example.com", False),
+        (None, "drive!item", False),
+    ],
+)
+def test_has_unique_source_id(connector_type, file_id, expected):
+    assert has_unique_source_id(connector_type, file_id) is expected
 
 
 @pytest.mark.asyncio

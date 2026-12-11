@@ -73,13 +73,25 @@ DUPLICATE_SKIP_ACTIONS = ("skip", "skip_in_flight", "skip_not_permitted")
 DUPLICATE_NOT_PERMITTED_WARNING = (
     "A file with this name already exists and you do not have permission to replace it."
 )
-# Connectors whose file ids cannot collide across sources: Graph and Google
-# Drive ids are globally unique, and SharePoint on-prem ids carry the server
-# origin. A bucket id is only "bucket::key", the same on two endpoints, so a
-# replace matched by it could delete an unrelated file another user indexed.
-CROSS_OWNER_REPLACE_CONNECTOR_TYPES = frozenset(
-    {"sharepoint", "onedrive", "google_drive", "sharepoint_onprem"}
-)
+# Connectors whose file ids cannot collide across sources, so a cross-owner
+# replace matched by id only ever reaches the same source file. Google Drive ids
+# are globally unique and SharePoint on-prem ids carry the server origin. A
+# Graph item id is unique only within its drive, so SharePoint and OneDrive
+# qualify only for the "driveId!itemId" form. A bucket id is "bucket::key", the
+# same on two endpoints.
+UNIQUE_SOURCE_ID_CONNECTOR_TYPES = frozenset({"google_drive", "sharepoint_onprem"})
+DRIVE_SCOPED_ID_CONNECTOR_TYPES = frozenset({"sharepoint", "onedrive"})
+
+
+def has_unique_source_id(connector_type: str | None, file_id: str) -> bool:
+    if connector_type in UNIQUE_SOURCE_ID_CONNECTOR_TYPES:
+        return True
+    if connector_type in DRIVE_SCOPED_ID_CONNECTOR_TYPES:
+        drive_id, _, item_id = file_id.rpartition("!")
+        return bool(drive_id and item_id)
+    return False
+
+
 DUPLICATE_CONTENT_WARNING = (
     "Identical content already exists in the knowledge base under a different filename."
 )
@@ -1643,7 +1655,7 @@ class ConnectorFileProcessor(TaskProcessor):
             # The replacement is indexed with this ACL, so a fallback would
             # take the other user's copy away from its original readers.
             acl_read = document.acl is not None and not document.acl.read_failed
-            unique_id = connector_type in CROSS_OWNER_REPLACE_CONNECTOR_TYPES
+            unique_id = has_unique_source_id(connector_type, document.id)
             if self.allow_any_delete and not acl_read:
                 logger.warning(
                     "Source permissions could not be read; not replacing other users' copies",
