@@ -72,6 +72,9 @@ class ConnectorDocument:
     modified_time: datetime
     created_time: datetime
     metadata: dict[str, Any] = None
+    # False when the bytes came from a client-supplied download URL rather than
+    # the authenticated source, so nothing binds them to ``id``.
+    content_from_source: bool = True
 
     def __post_init__(self):
         if self.metadata is None:

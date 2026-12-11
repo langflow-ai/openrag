@@ -562,6 +562,30 @@ async def test_delete_any_preview_sync_does_not_replace_another_users_copy(
 
 
 @pytest.mark.asyncio
+async def test_delete_any_sync_with_client_supplied_content_cannot_replace_another_users_copy(
+    monkeypatch, backend_write_client
+):
+    """Bytes fetched from a client-supplied download URL are not bound to the
+    source id, so they must not replace another user's copy of that file."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    processor.allow_any_delete = True
+    document = _make_document()
+    document.id = "drive-1!item-1"
+    document.content_from_source = False
+    _wire_delete_any_sync(processor, document)
+
+    file_task = _make_file_task()
+    upload_task = _make_upload_task()
+    with patch.object(processor, "process_document_standard", new=AsyncMock()) as mock_process:
+        await processor.process_item(upload_task, "file-id-1", file_task)
+
+    assert file_task.status == TaskStatus.SKIPPED
+    backend_write_client.delete.assert_not_awaited()
+    mock_process.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_sync_without_delete_any_cannot_replace_another_users_copy(
     monkeypatch, backend_write_client
 ):

@@ -402,6 +402,19 @@ class TaskProcessor:
             return "skip"
 
         logger.info(f"Replacing existing document: {filename}")
+        # Every read happens before the first delete, so a failed lookup cannot
+        # leave the caller's own copy deleted with nothing re-indexed.
+        other_copies: list[str] = []
+        if cross_owner:
+            other_copies = await self._collect_same_source_copies(
+                filename,
+                opensearch_client,
+                file_task=file_task,
+                connector_file_id=same_source[0],
+                connector_type=same_source[1],
+                include_ownerless=allow_anonymous_delete,
+                replacement_acl=replacement_acl,
+            )
         if file_task is not None:
             from services.collection_membership import carry_over_memberships
 
@@ -413,16 +426,23 @@ class TaskProcessor:
             shared=shared,
             allow_anonymous_delete=allow_anonymous_delete,
         )
-        if cross_owner:
-            deleted += await self._delete_same_source_copies(
-                filename,
-                opensearch_client,
-                file_task=file_task,
-                connector_file_id=same_source[0],
-                connector_type=same_source[1],
-                include_ownerless=allow_anonymous_delete,
-                replacement_acl=replacement_acl,
+        if other_copies:
+            from config.settings import get_index_name as index_name
+            from utils.opensearch_delete import delete_document_ids
+
+            write_client = clients.opensearch
+            if write_client is None:
+                raise RuntimeError("Backend OpenSearch write client is unavailable")
+            other_deleted = await delete_document_ids(
+                write_client, index=index_name(), document_ids=other_copies
             )
+            logger.info(
+                "Deleted other owners' copies of the same source file",
+                filename=filename,
+                connector_type=same_source[1] if same_source else None,
+                deleted_count=other_deleted,
+            )
+            deleted += other_deleted
         if deleted == 0:
             logger.warning(
                 "Replacement requested but no chunks were the caller's to delete",
@@ -446,7 +466,7 @@ class TaskProcessor:
         """Identity of this file's run, for the in-flight filename claim."""
         return claim_holder(upload_task.task_id, file_task.file_path)
 
-    async def _delete_same_source_copies(
+    async def _collect_same_source_copies(
         self,
         filename: str,
         opensearch_client,
@@ -456,21 +476,18 @@ class TaskProcessor:
         connector_type: str | None,
         include_ownerless: bool,
         replacement_acl: "DocumentACL | None" = None,
-    ) -> int:
-        """Delete every visible copy of one connector source file indexed under
-        ``filename``, whoever owns it. See ``resolve_duplicate_filename``.
+    ) -> list[str]:
+        """Chunk ids of every visible copy of one connector source file indexed
+        under ``filename``, whoever owns it. See ``resolve_duplicate_filename``.
 
         Candidates come from the caller's user-scoped client, so DLS bounds the
         delete to copies the caller can see; memberships are read from the same
-        query before the delete, so the replacement keeps their filters.
+        query, so the replacement keeps their filters. Empty when replacing
+        them would narrow their access.
         """
-        from config.settings import clients, get_index_name
+        from config.settings import get_index_name
         from connectors.chunk_cleanup import build_same_source_replace_query
-        from utils.opensearch_delete import collect_visible_document_ids, delete_document_ids
-
-        write_client = clients.opensearch
-        if write_client is None:
-            raise RuntimeError("Backend OpenSearch write client is unavailable")
+        from utils.opensearch_delete import collect_visible_document_ids
 
         query = build_same_source_replace_query(
             filename,
@@ -485,26 +502,16 @@ class TaskProcessor:
                 filename=filename,
                 connector_type=connector_type,
             )
-            return 0
+            return []
         if file_task is not None:
             from services.collection_membership import carry_over_memberships
 
             await carry_over_memberships(
                 file_task, filename, None, query=query, os_client=opensearch_client
             )
-        document_ids = await collect_visible_document_ids(
+        return await collect_visible_document_ids(
             opensearch_client, index=get_index_name(), query=query
         )
-        deleted = await delete_document_ids(
-            write_client, index=get_index_name(), document_ids=document_ids
-        )
-        logger.info(
-            "Deleted other owners' copies of the same source file",
-            filename=filename,
-            connector_type=connector_type,
-            deleted_count=deleted,
-        )
-        return deleted
 
     @staticmethod
     async def _replacement_narrows_access(
@@ -1721,7 +1728,11 @@ class ConnectorFileProcessor(TaskProcessor):
                 file_task=file_task,
                 same_source=(
                     (document.id, connector_type)
-                    if self.allow_any_delete and acl_read and unique_id and not self.preview_mode
+                    if self.allow_any_delete
+                    and acl_read
+                    and unique_id
+                    and document.content_from_source
+                    and not self.preview_mode
                     else None
                 ),
                 source=(document.id, connector_type),

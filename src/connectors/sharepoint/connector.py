@@ -752,6 +752,7 @@ class SharePointConnector(BaseConnector):
                         "sharepoint_url": self.sharepoint_url,
                         "size": cached_info.get("size", 0),
                     },
+                    content_from_source=False,
                 )
 
             # Fall back to Graph API for regular file IDs

@@ -674,6 +674,7 @@ class OneDriveConnector(BaseConnector):
                         "onedrive_path": "",
                         "size": cached_info.get("size", 0),
                     },
+                    content_from_source=False,
                 )
 
             # Fall back to Graph API for regular file IDs

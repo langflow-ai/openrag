@@ -537,7 +537,7 @@ async def test_upload_never_reaches_another_users_document(monkeypatch):
     processor = TaskProcessor()
     processor.check_filename_exists = AsyncMock(return_value=True)
     processor.delete_document_by_filename = AsyncMock(return_value=0)
-    processor._delete_same_source_copies = AsyncMock(return_value=1)
+    processor._collect_same_source_copies = AsyncMock(return_value=["a-chunk"])
 
     result = await processor.resolve_duplicate_filename(
         "Policy.docx",
@@ -548,7 +548,33 @@ async def test_upload_never_reaches_another_users_document(monkeypatch):
     )
 
     assert result == "skip_not_permitted"
-    processor._delete_same_source_copies.assert_not_awaited()
+    processor._collect_same_source_copies.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_same_source_lookup_keeps_the_callers_own_copy(monkeypatch):
+    """The other owners' copies are looked up before anything is deleted, so a
+    failing lookup leaves the caller's own copy in place."""
+    from models.processors import TaskProcessor
+
+    user_client, admin_client = _same_source_env(monkeypatch, visible_chunks=["a-chunk"])
+    user_client.search = AsyncMock(side_effect=RuntimeError("opensearch unavailable"))
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(return_value=True)
+    processor.delete_document_by_filename = AsyncMock(return_value=1)
+
+    with pytest.raises(RuntimeError):
+        await processor.resolve_duplicate_filename(
+            "Policy.docx",
+            user_client,
+            replace=True,
+            owner_user_id="user-b",
+            allow_anonymous_delete=True,
+            same_source=("file-1", "sharepoint"),
+        )
+
+    processor.delete_document_by_filename.assert_not_awaited()
+    admin_client.delete.assert_not_awaited()
 
 
 @pytest.mark.asyncio
