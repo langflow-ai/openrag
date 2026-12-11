@@ -364,20 +364,9 @@ async def test_connector_processor_proceeds_when_filename_absent(monkeypatch):
     mock_process.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_delete_any_sync_replaces_another_users_copy_of_the_same_file(
-    monkeypatch, backend_write_client
-):
-    """With knowledge:delete:any, re-syncing a source file another user already
-    indexed (and an ACL shares with this one) replaces that copy, matched by its
-    connector id, and re-indexes it with the source ACL so its readers keep
-    access. Identical content elsewhere must not turn it into "unchanged": the
-    old chunks are already gone, so that would leave the filename unindexed."""
-    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
-    processor = _build_connector_processor(replace_duplicates=True)
-    processor.allow_any_delete = True
-    document = _make_document()
-
+def _wire_delete_any_sync(processor: ConnectorFileProcessor, document: ConnectorDocument):
+    """Another user already indexed this source file, and its ACL shares it
+    with the syncing user."""
     opensearch_client = AsyncMock()
 
     async def mock_search(index, body, **kwargs):
@@ -415,6 +404,23 @@ async def test_delete_any_sync_replaces_another_users_copy_of_the_same_file(
         return_value=connection
     )
 
+
+@pytest.mark.asyncio
+async def test_delete_any_sync_replaces_another_users_copy_of_the_same_file(
+    monkeypatch, backend_write_client
+):
+    """With knowledge:delete:any, re-syncing a source file another user already
+    indexed (and an ACL shares with this one) replaces that copy, matched by its
+    connector id, and re-indexes it with the source ACL so its readers keep
+    access. Identical content elsewhere must not turn it into "unchanged": the
+    old chunks are already gone, so that would leave the filename unindexed."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    processor.allow_any_delete = True
+    document = _make_document()
+
+    _wire_delete_any_sync(processor, document)
+
     file_task = _make_file_task()
     upload_task = _make_upload_task()
     with patch.object(
@@ -429,6 +435,32 @@ async def test_delete_any_sync_replaces_another_users_copy_of_the_same_file(
     assert "a-chunk" in deleted_ids
     mock_process.assert_awaited_once()
     assert mock_process.await_args.kwargs["acl"] is document.acl
+
+
+@pytest.mark.asyncio
+async def test_delete_any_sync_keeps_another_users_copy_when_source_acl_read_failed(
+    monkeypatch, backend_write_client
+):
+    """A fallback ACL from a failed permissions read must not replace another
+    user's copy: the replacement would be indexed without the original readers."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    processor.allow_any_delete = True
+    document = _make_document()
+    document.acl = DocumentACL(read_failed=True)
+    _wire_delete_any_sync(processor, document)
+
+    file_task = _make_file_task()
+    upload_task = _make_upload_task()
+    with patch.object(processor, "process_document_standard", new=AsyncMock()) as mock_process:
+        await processor.process_item(upload_task, "file-id-1", file_task)
+
+    assert file_task.status == TaskStatus.SKIPPED
+    assert file_task.result["warning"] == (
+        "A file with this name already exists and you do not have permission to replace it."
+    )
+    backend_write_client.delete.assert_not_awaited()
+    mock_process.assert_not_called()
 
 
 @pytest.mark.asyncio

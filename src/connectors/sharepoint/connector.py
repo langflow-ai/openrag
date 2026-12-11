@@ -556,7 +556,7 @@ class SharePointConnector(BaseConnector):
 
             if not access_token:
                 logger.warning(f"No access token available for ACL extraction: {file_id}")
-                return DocumentACL()
+                return DocumentACL(read_failed=True)
 
             # Determine the correct path for permissions API call. Mirror
             # _get_file_metadata_by_id: a composite "driveId!itemId" id must be
@@ -589,7 +589,7 @@ class SharePointConnector(BaseConnector):
                         logger.warning(
                             f"Failed to fetch permissions for {file_id}: {response.status_code}"
                         )
-                        return DocumentACL()
+                        return DocumentACL(read_failed=True)
                     page = response.json()
                     permissions.extend(page.get("value", []))
                     url = page.get("@odata.nextLink")
@@ -719,7 +719,7 @@ class SharePointConnector(BaseConnector):
 
         except Exception as e:
             logger.warning(f"Failed to extract ACL for SharePoint item {file_id}: {e}")
-            return DocumentACL()
+            return DocumentACL(read_failed=True)
 
     async def get_file_content(self, file_id: str) -> ConnectorDocument:
         """Get file content and metadata - BaseConnector interface"""

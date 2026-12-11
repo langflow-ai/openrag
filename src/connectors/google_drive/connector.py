@@ -806,6 +806,7 @@ class GoogleDriveConnector(BaseConnector):
                 allowed_groups=[],
                 allowed_principals=[owner_principal] if owner_principal else [],
                 allowed_principal_labels=[owner_label] if owner_label else [],
+                read_failed=True,
             )
 
     async def get_file_content(self, file_id: str) -> ConnectorDocument:

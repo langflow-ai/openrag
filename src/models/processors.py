@@ -1633,6 +1633,16 @@ class ConnectorFileProcessor(TaskProcessor):
             # skips it and leaves the stale copy in place.
             shared = await self._resolve_shared(document.id, opensearch_client, connector_type)
 
+            # The replacement is indexed with this ACL, so a fallback would
+            # take the other user's copy away from its original readers.
+            acl_read = document.acl is not None and not document.acl.read_failed
+            if self.allow_any_delete and not acl_read:
+                logger.warning(
+                    "Source permissions could not be read; not replacing other users' copies",
+                    filename=file_task.filename,
+                    connector_type=connector_type,
+                )
+
             duplicate_action = await self.resolve_duplicate_filename(
                 file_task.filename,
                 opensearch_client,
@@ -1642,7 +1652,9 @@ class ConnectorFileProcessor(TaskProcessor):
                 claim_holder=self._claim_holder(upload_task, file_task),
                 allow_anonymous_delete=self.allow_anonymous_delete,
                 file_task=file_task,
-                same_source=(document.id, connector_type) if self.allow_any_delete else None,
+                same_source=(
+                    (document.id, connector_type) if self.allow_any_delete and acl_read else None
+                ),
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
                 # Only for a real duplicate. The reconcile rewrites owner fields

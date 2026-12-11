@@ -499,7 +499,7 @@ class OneDriveConnector(BaseConnector):
 
             if not access_token:
                 logger.warning(f"No access token available for ACL extraction: {file_id}")
-                return DocumentACL()
+                return DocumentACL(read_failed=True)
 
             # OneDrive permissions API endpoint. A composite "driveId!itemId"
             # must be split into /drives/{driveId}/items/{itemId}; using it
@@ -524,7 +524,7 @@ class OneDriveConnector(BaseConnector):
                         logger.warning(
                             f"Failed to fetch permissions for {file_id}: {response.status_code}"
                         )
-                        return DocumentACL()
+                        return DocumentACL(read_failed=True)
                     page = response.json()
                     permissions.extend(page.get("value", []))
                     url = page.get("@odata.nextLink")
@@ -644,7 +644,7 @@ class OneDriveConnector(BaseConnector):
 
         except Exception as e:
             logger.warning(f"Failed to extract ACL for OneDrive item {file_id}: {e}")
-            return DocumentACL()
+            return DocumentACL(read_failed=True)
 
     async def get_file_content(self, file_id: str) -> ConnectorDocument:
         """Get file content and metadata."""
