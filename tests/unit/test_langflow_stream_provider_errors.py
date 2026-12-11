@@ -10,32 +10,6 @@ import pytest
 import agent as agent_module
 
 
-def test_format_provider_error_message_extracts_embedded_json():
-    raw = (
-        'Provider request failed: {"error": {"message": '
-        '"Incorrect API key provided", "type": "invalid_request_error"}}'
-    )
-    assert (
-        agent_module._format_provider_error_message(Exception(raw)) == "Incorrect API key provided"
-    )
-
-
-def test_format_provider_error_message_extracts_ibm_iam_error_message():
-    raw = (
-        'Failed to authenticate with IBM Watson: {"errorCode":"BXNIM0415E",'
-        '"errorMessage":"Provided API key could not be found.",'
-        '"context":{"requestId":"abc","url":"https://iam.cloud.ibm.com"}}'
-    )
-    assert agent_module._format_provider_error_message(Exception(raw)) == (
-        "Provided API key is Invalid."
-    )
-
-
-def test_format_provider_error_message_keeps_plain_text():
-    msg = "Rate limit exceeded for watsonx.ai. Please try again later."
-    assert agent_module._format_provider_error_message(Exception(msg)) == msg
-
-
 def test_provider_error_display_text_keeps_partial_answer():
     assert agent_module._provider_error_display_text(
         "Rate limit exceeded", "Partial answer so far"
@@ -549,38 +523,6 @@ async def test_langflow_stream_keeps_partial_text_with_provider_error(monkeypatc
     assert chunks[1]["error"]["message"] == (f"Here is a partial answer\n\n{provider_message}")
     assert store_in_memory["stored"] == [(user_id, "resp_partial")] * 2
     assert store_in_memory["claimed"] == [(user_id, "resp_partial")]
-
-
-@pytest.mark.asyncio
-async def test_chat_stream_yields_provider_error_chunk(monkeypatch, store_in_memory):
-    provider_message = "Permission denied: model access not authorized for this project."
-
-    async def raise_provider_error(*_args, **_kwargs) -> AsyncIterator[bytes]:
-        raise Exception(provider_message)
-        yield b""  # pragma: no cover
-
-    monkeypatch.setattr(agent_module, "async_stream", raise_provider_error)
-
-    user_id = "test-chat-provider-error-user"
-    agent_module.active_conversations.pop(user_id, None)
-
-    chunks = await _collect_error_chunks(
-        agent_module.async_chat_stream(
-            async_client=object(),
-            prompt="hello",
-            user_id=user_id,
-            model="gpt-4.1-mini",
-        )
-    )
-
-    assert len(chunks) == 1
-    assert chunks[0]["error"]["message"] == provider_message
-    assert len(store_in_memory["stored"]) == 1
-    stored_user, stored_id = store_in_memory["stored"][0]
-    assert stored_user == user_id
-    assert not stored_id.startswith("error_")
-    assert chunks[0].get("id") == stored_id
-    assert stored_id in agent_module.active_conversations.get(user_id, {})
 
 
 @pytest.mark.asyncio

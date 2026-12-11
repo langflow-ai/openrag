@@ -56,7 +56,7 @@ from config.settings import (
 )
 from services.langflow_llm_token_service import HOP_PURPOSE_CHAT, LangflowLlmTokenService
 from services.native_chat_history_service import NativeChatHistoryService
-from services.search_service import raw_search_tool, search_tool
+from services.search_service import SearchService
 from services.session_ownership_service import SessionOwnershipService
 from utils.langflow_utils import fence_untrusted_text, strip_untrusted_fence_recursive
 from utils.logging_config import get_logger
@@ -343,11 +343,14 @@ class NativeChatAgent:
         ownership_service: SessionOwnershipService | None = None,
         document_service: Any | None = None,
         models_service: Any | None = None,
+        *,
+        search_service: SearchService | None = None,
     ) -> None:
         self._history_service = history_service or NativeChatHistoryService()
         self._ownership_service = ownership_service or SessionOwnershipService()
         self._document_service = document_service
         self._models_service = models_service
+        self._search_service = search_service
 
     async def _ingest_public_url(self, value: str, user_id: str) -> dict[str, Any]:
         """Fetch a public URL once, index it, and return its protected text to the model."""
@@ -652,11 +655,15 @@ class NativeChatAgent:
 
         async def search_documents(search_query: str) -> dict[str, Any]:
             """Search indexed OpenRAG documents for relevant content."""
-            return self._fence_search_response(await search_tool(search_query))
+            if self._search_service is None:
+                return {"results": [], "error": "Search service not available"}
+            return self._fence_search_response(await self._search_service.search_tool(search_query))
 
         async def raw_search(query: str | dict[str, Any]) -> dict[str, Any]:
             """Run an access-controlled raw OpenSearch DSL query."""
-            return await raw_search_tool(query)
+            if self._search_service is None:
+                return {"hits": {"hits": []}, "error": "Search service not available"}
+            return await self._search_service.raw_search_tool(query)
 
         def calculator(expression: str) -> dict[str, Any]:
             """Evaluate a numeric arithmetic expression."""
