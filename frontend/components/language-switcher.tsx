@@ -15,6 +15,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useIsCloudBrand } from "@/contexts/brand-context";
+import { readBrowserCookie, writeBrowserCookie } from "@/i18n/browser-cookie";
 import { isLocale, LOCALE_COOKIE, LOCALES, type Locale } from "@/i18n/locales";
 import { useEnabledLocales } from "./i18n-provider";
 
@@ -28,32 +29,20 @@ for (const locale of LOCALES) {
     name.charAt(0).toLocaleUpperCase(locale) + name.slice(1);
 }
 
-// One year, in seconds.
-const LOCALE_COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
-
-function readLocaleCookie(): string | undefined {
-  const prefix = `${LOCALE_COOKIE}=`;
-  return document.cookie
-    .split("; ")
-    .find((c) => c.startsWith(prefix))
-    ?.slice(prefix.length);
-}
-
 function useLanguageChoice() {
   const locales = useEnabledLocales();
   const current = useLocale();
   const router = useRouter();
 
-  // Written in the browser rather than through a server action, which a proxy
-  // that rewrites Host would reject. The server ignores a cookie that names a
-  // locale not in OPENRAG_UI_LOCALES, so it needs no validation here.
+  // The server ignores a cookie that names a locale not in OPENRAG_UI_LOCALES,
+  // so it needs no validation here.
   const choose = (value: string) => {
     // Until the refresh lands, useLocale() still reports the old locale, so a
     // newer choice must be compared with the saved one too. Skip only when
     // both agree; a cookie the page hasn't caught up with still refreshes.
-    const saved = readLocaleCookie() ?? current;
+    const saved = readBrowserCookie(LOCALE_COOKIE) ?? current;
     if (!isLocale(value) || (value === saved && value === current)) return;
-    document.cookie = `${LOCALE_COOKIE}=${value}; path=/; max-age=${LOCALE_COOKIE_MAX_AGE}; samesite=lax`;
+    writeBrowserCookie(LOCALE_COOKIE, value);
     router.refresh();
   };
 

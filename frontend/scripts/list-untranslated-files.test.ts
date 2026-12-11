@@ -1,7 +1,9 @@
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   excludeGlobsFromReport,
+  listUntranslatedFiles,
   toExcludeGlob,
 } from "./list-untranslated-files.mjs";
 
@@ -70,4 +72,28 @@ describe("toExcludeGlob", () => {
     const nested = ["app", "settings", "page.tsx"].join(path.sep);
     expect(toExcludeGlob(nested)).toBe("!app/settings/page.tsx");
   });
+});
+
+describe("biome.json exclusion list", () => {
+  // The list only shrinks if converted files leave it. Without this check a
+  // file converted without removing its line stays excluded, so new hard-coded
+  // text in it would pass lint.
+  it("matches the files that still have hard-coded text", () => {
+    const config = JSON.parse(
+      readFileSync(path.resolve(__dirname, "../biome.json"), "utf8"),
+    ) as { overrides: { includes?: string[]; plugins?: string[] }[] };
+    const override = config.overrides.find((o) =>
+      o.plugins?.some((p) => p.endsWith("no-literal-ui-text.grit")),
+    );
+    if (!override?.includes) throw new Error("plugin override not found");
+    // Single-file excludes only; the wildcard ones (tests, fixtures) are fixed.
+    const listed = override.includes.filter(
+      (g) => g.startsWith("!") && !g.includes("**"),
+    );
+
+    expect(
+      listed,
+      "Update the list in biome.json: run `node scripts/list-untranslated-files.mjs` and paste its output.",
+    ).toEqual(listUntranslatedFiles());
+  }, 30_000);
 });

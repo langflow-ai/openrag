@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadMessages } from "@/i18n/load-messages";
 import type { Locale } from "@/i18n/locales";
-import en from "@/messages/en.json";
+import en from "@/messages/en";
 import { renderWithProviders } from "@/test-utils/render";
 import { mockRouter } from "@/test-utils/router";
 import { I18nProvider, useEnabledLocales } from "./i18n-provider";
@@ -129,7 +129,12 @@ describe("useEnabledLocales", () => {
   it("reflects the provider value", () => {
     const { result } = renderHook(() => useEnabledLocales(), {
       wrapper: ({ children }) => (
-        <I18nProvider locale="en" messages={en} enabledLocales={["en", "fr"]}>
+        <I18nProvider
+          locale="en"
+          messages={en}
+          timeZone="UTC"
+          enabledLocales={["en", "fr"]}
+        >
           {children}
         </I18nProvider>
       ),

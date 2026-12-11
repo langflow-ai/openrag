@@ -1,0 +1,14 @@
+{
+  "nav": {
+    "connectors": "Connectors",
+    "providers": "Providers",
+    "ingestion": "Ingestion",
+    "agent": "Agent",
+    "advanced": "Advanced",
+    "apiKeys": "API Keys",
+    "connectorAccess": "Connector Settings"
+  },
+  "apiKeys": {
+    "never": "Never"
+  }
+}

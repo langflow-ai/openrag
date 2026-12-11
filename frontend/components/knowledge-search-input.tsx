@@ -3,10 +3,10 @@ import { useRouter } from "next/navigation";
 import { type ChangeEvent, type FormEvent, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useKnowledgeFilter } from "@/contexts/knowledge-filter-context";
+import { useLimitSearchInput } from "@/hooks/use-limit-search-input";
 import { trackButton } from "@/lib/analytics";
 import { buildChunksUrl } from "@/lib/chunks-url";
 import type { FilterInput } from "@/lib/filter-normalization";
-import { limitSearchInput } from "@/lib/limit-search-input";
 import { cn } from "@/lib/utils";
 import { filterAccentClasses } from "./knowledge-filter-panel";
 import {
@@ -49,6 +49,7 @@ export function KnowledgeSearchInput({
 }: KnowledgeSearchInputProps = {}) {
   const controlled = onSearch != null;
   const router = useRouter();
+  const limitSearchInput = useLimitSearchInput();
   const {
     selectedFilter,
     setSelectedFilter,

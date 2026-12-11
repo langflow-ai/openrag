@@ -1,11 +1,12 @@
 import type { Metadata } from "next";
 import { Chivo, IBM_Plex_Sans, Inter, JetBrains_Mono } from "next/font/google";
-import { getLocale, getMessages } from "next-intl/server";
+import { getLocale, getMessages, getTimeZone } from "next-intl/server";
 import "./globals.css";
 import { Analytics } from "@/components/analytics-provider";
 import { I18nProvider } from "@/components/i18n-provider";
 import { LayoutWrapper } from "@/components/layout-wrapper";
 import { ThemeProvider } from "@/components/theme-provider";
+import { TimeZoneSync } from "@/components/time-zone-sync";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AuthProvider } from "@/contexts/auth-context";
@@ -49,8 +50,11 @@ export default async function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const locale = await getLocale();
-  const messages = await getMessages();
+  const [locale, messages, timeZone] = await Promise.all([
+    getLocale(),
+    getMessages(),
+    getTimeZone(),
+  ]);
 
   return (
     <html lang={locale} suppressHydrationWarning>
@@ -60,6 +64,7 @@ export default async function RootLayout({
         <I18nProvider
           locale={locale}
           messages={messages}
+          timeZone={timeZone}
           enabledLocales={getEnabledLocales()}
         >
           <ThemeProvider
@@ -92,6 +97,7 @@ export default async function RootLayout({
             </Providers>
           </ThemeProvider>
           <Toaster />
+          <TimeZoneSync />
         </I18nProvider>
       </body>
     </html>

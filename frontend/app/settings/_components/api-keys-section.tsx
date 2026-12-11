@@ -1,6 +1,7 @@
 "use client";
 
 import { Copy, Key, Loader2, Plus, Trash2 } from "lucide-react";
+import { useFormatter, useTranslations } from "next-intl";
 import { useState } from "react";
 import { toast } from "sonner";
 import { useCreateApiKeyMutation } from "@/app/api/mutations/useCreateApiKeyMutation";
@@ -24,16 +25,11 @@ import { useIsCloudBrand } from "@/contexts/brand-context";
 import { trackButton } from "@/lib/analytics";
 import { cn } from "@/lib/utils";
 
-function formatDate(dateString: string | null) {
-  if (!dateString) return "Never";
-  return new Date(dateString).toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
-}
-
 export function ApiKeysSection() {
+  const t = useTranslations("settings.apiKeys");
+  const format = useFormatter();
+  const formatDate = (dateString: string | null) =>
+    dateString ? format.dateTime(new Date(dateString), "date") : t("never");
   const isCloudBrand = useIsCloudBrand();
   const { isAuthenticated, isNoAuthMode } = useAuth();
 
