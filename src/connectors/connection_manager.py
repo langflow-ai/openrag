@@ -5,9 +5,9 @@ import re
 import tempfile
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import aiofiles
 
@@ -23,6 +23,23 @@ from .registry import (
 )
 
 logger = get_logger(__name__)
+
+# A connection created by ``init_oauth`` has no token file until its OAuth
+# callback arrives. Within this window a missing token file means "OAuth in
+# progress", not "credentials gone", so the connection is left active. The
+# callback also re-activates a connection it finds inactive, so a flow that
+# outlives the window still completes.
+_PENDING_OAUTH_GRACE = timedelta(hours=1)
+
+TokenFileState = Literal["absent", "present", "unknown", "not_applicable"]
+
+# What a failed authentication turned out to mean (see
+# ``ConnectionManager._deactivate_if_credentials_gone``). Only ``unexpected``
+# is worth a warning: the others are a token the connector itself discarded
+# or an OAuth flow that has not completed yet.
+CredentialCheckOutcome = Literal[
+    "deactivated", "oauth_pending", "credentials_missing", "unexpected"
+]
 
 
 def _plugin_secret_keys(cls: type[BaseConnector] | None) -> set[str]:
@@ -558,7 +575,14 @@ class ConnectionManager:
         connector = self._create_connector(connection_config)
 
         logger.debug(f"Attempting authentication for {connection_id}")
-        auth_result = await connector.authenticate()
+        try:
+            auth_result = await connector.authenticate()
+        except Exception:
+            # Callers map the connector's own exception (e.g. a plugin rejecting
+            # its settings), so re-raise it unchanged after the dead-credential
+            # check; the helper never raises.
+            await self._deactivate_if_credentials_gone(connection_id, connection_config)
+            raise
         logger.debug(f"Authentication result for {connection_id}: {auth_result}")
 
         if auth_result:
@@ -566,8 +590,162 @@ class ConnectionManager:
             # ... rest of the method
             return connector
         else:
-            logger.warning(f"Authentication failed for {connection_id}")
+            outcome = await self._deactivate_if_credentials_gone(connection_id, connection_config)
+            if outcome == "unexpected":
+                logger.warning(f"Authentication failed for {connection_id}")
+            else:
+                # Token file gone (already reported at info/warning by the
+                # helper) or OAuth still in progress: expected, and repeated on
+                # every request until resolved, so keep it out of WARNING.
+                logger.debug(
+                    f"Authentication failed for {connection_id}",
+                    connector_type=connection_config.connector_type,
+                    reason=outcome,
+                )
             return None
+
+    @staticmethod
+    def _token_file_state(connection: ConnectionConfig) -> TokenFileState:
+        """Classify a connection's OAuth token file without reading its contents.
+
+        Only a confirmed ``FileNotFoundError`` inside an existing parent
+        directory counts as ``absent``: a missing data directory (e.g. an
+        unmounted volume) or an unreadable path is ``unknown``, so it can never
+        trigger a deactivation of every connection at once.
+        """
+        token_file = (connection.config or {}).get("token_file")
+        if not isinstance(token_file, str) or not token_file.strip():
+            return "not_applicable"
+
+        token_path = Path(token_file)
+        try:
+            os.stat(token_path)
+            return "present"
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning(
+                "Unable to check connection token file; leaving connection active",
+                connection_id=connection.connection_id,
+                connector_type=connection.connector_type,
+                error=type(e).__name__,
+            )
+            return "unknown"
+
+        try:
+            parent_is_dir = token_path.parent.is_dir()
+        except OSError as e:
+            logger.warning(
+                "Unable to check connection token directory; leaving connection active",
+                connection_id=connection.connection_id,
+                connector_type=connection.connector_type,
+                error=type(e).__name__,
+            )
+            return "unknown"
+        if not parent_is_dir:
+            logger.warning(
+                "Connection token directory is missing; leaving connection active",
+                connection_id=connection.connection_id,
+                connector_type=connection.connector_type,
+            )
+            return "unknown"
+        return "absent"
+
+    @staticmethod
+    def _is_oauth_pending(connection: ConnectionConfig, now: datetime | None = None) -> bool:
+        """Whether the connection is young enough that its OAuth may be in progress.
+
+        ``created_at`` is normally naive local time (``datetime.now()``); an
+        aware value is compared in UTC. Anything missing or unparseable is
+        treated as not pending, so it cannot pin a dead record active forever.
+        """
+        created_at = connection.created_at
+        if isinstance(created_at, str):
+            try:
+                created_at = datetime.fromisoformat(created_at)
+            except ValueError:
+                return False
+        if not isinstance(created_at, datetime):
+            return False
+
+        if created_at.tzinfo is None:
+            current = now if now is not None else datetime.now()
+            if current.tzinfo is not None:
+                current = current.astimezone().replace(tzinfo=None)
+        else:
+            current = now if now is not None else datetime.now(UTC)
+            if current.tzinfo is None:
+                current = current.astimezone(UTC)
+        return current - created_at < _PENDING_OAUTH_GRACE
+
+    async def _deactivate_if_credentials_gone(
+        self, connection_id: str, connection_config: ConnectionConfig
+    ) -> CredentialCheckOutcome:
+        """Deactivate a connection whose OAuth token file is confirmed gone.
+
+        An OAuth connector deletes its token file when the stored token can no
+        longer be used (missing scopes, corrupt file, revoked refresh token).
+        Such a connection can only be recovered by reconnecting, which creates a
+        new connection, so leaving it active just makes every caller that walks
+        a user's active connections retry a doomed authentication.
+
+        Called only after authentication failed. Never raises. Returns:
+
+        - ``deactivated``: token file gone; the connection is now inactive.
+        - ``oauth_pending``: token file not written yet, OAuth may be in progress.
+        - ``credentials_missing``: token file gone but deactivating failed.
+        - ``unexpected``: the token file is present, not applicable or could
+          not be checked, so the failure has some other cause.
+        """
+        try:
+            token_state = self._token_file_state(connection_config)
+            if token_state != "absent":
+                return "unexpected"
+            if self._is_oauth_pending(connection_config):
+                logger.debug(
+                    "Connection token file absent but OAuth may still be in progress",
+                    connection_id=connection_id,
+                    connector_type=connection_config.connector_type,
+                )
+                return "oauth_pending"
+        except Exception as e:
+            logger.warning(
+                "Failed to evaluate connection credentials; leaving connection active",
+                connection_id=connection_id,
+                connector_type=connection_config.connector_type,
+                error=str(e),
+            )
+            return "unexpected"
+
+        logger.info(
+            "Deactivating connection with missing credentials (token file removed); "
+            "the user must reconnect",
+            connection_id=connection_id,
+            connector_type=connection_config.connector_type,
+        )
+        try:
+            deactivated = await self.deactivate_connection(connection_id)
+        except Exception as e:
+            logger.warning(
+                "Failed to deactivate connection with missing credentials",
+                connection_id=connection_id,
+                connector_type=connection_config.connector_type,
+                error=str(e),
+            )
+            return "credentials_missing"
+        if deactivated:
+            logger.info(
+                "Successfully deactivated connection with missing credentials",
+                connection_id=connection_id,
+                connector_type=connection_config.connector_type,
+            )
+        else:
+            logger.debug(
+                "Connection disappeared before it could be deactivated",
+                connection_id=connection_id,
+            )
+            return "credentials_missing"
+        return "deactivated"
 
     def get_available_connector_types(
         self, user_id: str | None = None

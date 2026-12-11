@@ -3,6 +3,7 @@ import json
 import os
 
 import requests as req_lib
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
@@ -11,6 +12,20 @@ from googleapiclient.discovery import build
 from utils.logging_config import get_logger
 
 logger = get_logger(__name__)
+
+
+def _is_permanent_refresh_failure(error: BaseException) -> bool:
+    """Whether a token refresh failure means the stored refresh token is dead.
+
+    google-auth raises ``RefreshError`` for an error response from the token
+    endpoint and marks it ``retryable`` for 5xx / ``server_error`` /
+    ``temporarily_unavailable``; ``invalid_grant`` (revoked or expired refresh
+    token) is not retryable. Network failures and timeouts surface as
+    ``TransportError`` instead. Anything other than a non-retryable
+    ``RefreshError`` is treated as transient so a blip never destroys a
+    working refresh token.
+    """
+    return isinstance(error, RefreshError) and not getattr(error, "retryable", False)
 
 
 def _verify_id_token(id_token: str | None) -> dict | None:
@@ -165,13 +180,32 @@ class GoogleDriveOAuth:
                 logger.debug("[GoogleDrive] load_credentials: token refresh succeeded")
                 await self.save_credentials()
             except Exception as e:
-                logger.debug("[GoogleDrive] load_credentials: token refresh failed: %s", e)
                 self.creds = None
-                self._remove_token_file()
+                if _is_permanent_refresh_failure(e):
+                    # The refresh token is revoked/expired (e.g. invalid_grant):
+                    # it can never work again, so drop it and force a reconnect.
+                    logger.warning(
+                        "[GoogleDrive] load_credentials: refresh token is no longer valid; "
+                        "removing stored token so the user re-authenticates. error=%s",
+                        e,
+                    )
+                    self._remove_token_file()
+                    raise ValueError(
+                        f"Failed to refresh Google Drive credentials. "
+                        f"The refresh token has expired or been revoked. "
+                        f"Please re-authenticate: {str(e)}"
+                    ) from e
+                # Network failure, timeout or retryable provider error: the
+                # stored refresh token is still good, so keep it for retry.
+                logger.warning(
+                    "[GoogleDrive] load_credentials: transient token refresh failure; "
+                    "keeping stored token for retry. error_type=%s error=%s",
+                    type(e).__name__,
+                    e,
+                )
                 raise ValueError(
-                    f"Failed to refresh Google Drive credentials. "
-                    f"The refresh token may have expired or been revoked. "
-                    f"Please re-authenticate: {str(e)}"
+                    f"Temporarily unable to refresh Google Drive credentials; "
+                    f"will retry on the next request: {str(e)}"
                 ) from e
         else:
             logger.debug(
