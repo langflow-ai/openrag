@@ -10,14 +10,21 @@ The Langflow 'Fernet' key encrypts secrets in the Langflow sqlite database: glob
 - The key files live in the fixed directory `/tmp/lf-key-rotation`. Every pod-shell step below starts by setting `K=/tmp/lf-key-rotation`, so you can exit and re-enter the pod shell between steps. The files survive as long as the pod is not restarted or recreated. If the pod restarts before step 6 finishes, the new key file is lost: start again from step 2.
 - `migrate_secret_key.py` takes keys only as `--old-key` and `--new-key` arguments, and prints the new key in one line of its output. The commands below hide that line with `grep -v`. While the script runs, the keys are visible in the pod's process list to anyone who can run `ps` in that container.
 
-## 1. Back up the existing (old) Fernet key in IBM Secrets Manager
+## 1. Back-up the existing (old) Fernet key in IBM Secrets Manager
 
-IBM Secret Manager / Secret Name:
+Navigate to IBM Secret Manager and find the OpenRag fernet key secret that corresponds to the OpenRag customer's tenant namespace:
+
 ```
-<OPENRAG_TENANT_NAMESPACE>-langflow-fernet-key
+<c-WORKLOAD-ID>-langflow-fernet-key
 ```
 
-Confirm the backup exists and is the current version. Do not display its value.
+Confirm the secret value matches the value in the Kubernetes secret in the correspoding OpenRag tenant namespace (NOTE the slight difference in naming):
+
+```
+<c-WORKLOAD-ID>-openrag-fernet-key
+```
+
+DO NOT PROCEED BEYOND THIS POINT - If you cannot find the secret in IBM Secrets Manager.
 
 ## 2. Extract the actual (old) Fernet key on the Langflow pod, without printing it
 
@@ -156,14 +163,59 @@ kubectl rollout restart deployment openrag-lf
 
 Open a flow that uses a `Credential` variable and run it. Users must log in again.
 
-## 10. Confirm IBM Secrets Manager holds the new Langflow Fernet key
+## 10. Rotate the IBM Secrets Manager secret for the Langflow Fernet key
 
-IBM Secret Manager / Secret Name:
+1. Scale down (replicas = 0) the intermediate-openrag-operator deployment in the openrag-control namespace
 ```
-<OPENRAG_TENANT_NAMESPACE>-langflow-fernet-key
+kubectl scale deployment -n openrag-control intermediate-openrag-operator --replicas=0
+kubectl get deployment -n openrag-control intermediate-openrag-operator 
+```
+Ensure the deployment is scaled down , Ready status 0/0.
+
+2. Navigate to IBM Secret Manager and find the OpenRag fernet key secret that corresponds to the OpenRag customer's tenant namespace:
+
+```
+<c-WORKLOAD-ID>-langflow-fernet-key
 ```
 
-The current version must be the new key (stored in step 3). Compare its fingerprint with the fingerprint from step 7, without displaying the value.
+**Rotate** the IBM secret value to the new Fernet key value (stored in step 3).
+
+Ensure the value stored in IBM Secrets Manager matches exactly (no trailing spaces or newlines - if entered manually) with the new fernet key value.
+
+3. Delete the Kubernetes secret `c-WORKLOADID-openrag-fernet-key` (in the corresponding OpenRag tenant namespace)
+
+```
+kubectl delete secret <<REPLACE WITH c-WORKLOADID-openrag-fernet-key secret name>>
+```
+In a separate termainal shell, edit the secret and remove the `finalizers`:
+
+```
+kubectl edit secret <<REPLACE WITH c-WORKLOADID-openrag-fernet-key secret name>>
+```
+
+4. Scale up (replicas = 1) the intermediate-openrag-operator deployment in the openrag-control namespace
+   
+```
+kubectl scale deployment -n openrag-control intermediate-openrag-operator --replicas=1
+kubectl get deployment -n openrag-control intermediate-openrag-operator 
+```
+
+5. The  `c-xxxxx-openrag-fernet-key>` secret should be recreated
+Check the decoded value of the secret, it should match the new secret from step 3) exactly.
+```
+alias gets='kubectl get secret -o go-template='\''{{range $k,$v := .data}}{{"### "}}{{$k}}{{"\n"}}{{$v|base64decode}}{{"\n\n"}}{{end}}'\'
+
+gets <<REPLACE WITH c-WORKLOADID-openrag-fernet-key secret name>>
+```
+
+6. Perform a rollout restart of the Langflow deployment
+```
+kubectl rollout restart deployment openrag-lf
+```
+
+7. Double check that the Langflow pod comes up and becomes ready.  Also check the Langflow logs for any new errors about not being able to decrypt content
+   
+# Rollback if necessary
 
 ## Recovery: rotation done with the earlier script
 
