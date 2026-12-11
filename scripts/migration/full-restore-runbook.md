@@ -8,12 +8,12 @@ The runbook only needs the tenant namespace. It discovers the deployment, the da
 
 - Covers: SQLite (`openrag.db`) deployments where the data directory is on a PVC mounted into the backend, with `connections.json`, OAuth token caches, and an optional `config/config.yaml`.
 - Does not cover: PostgreSQL (`DATABASE_URL` set; step 1 stops), `LANGFLOW_SECRET_KEY` and Langflow data (a separate key; keep it unchanged), OpenSearch.
-- Operator-managed deployments: if the backend Deployment is owned by an `OpenRAG` custom resource, the Operator rejects in-place key changes and will report `OPENRAG_ENCRYPTION_KEY value mismatch`. It may also rebuild the key secret from its own state and undo step 9. Use this runbook on an Operator-managed instance only in a development environment, with the owners' agreement. For production, follow [the reference procedure](../../docs/docs/reference/rotate-encryption-key.mdx): run a new instance with new key material and the verified data.
+- Operator-managed deployments: if the backend Deployment is owned by an `OpenRAG` custom resource, the Operator rejects in-place key changes and will report `OPENRAG_ENCRYPTION_KEY value mismatch`. It may also rebuild the key secret from its own state and undo step 10. Use this runbook on an Operator-managed instance only in a development environment, with the owners' agreement. For production, follow [the reference procedure](../../docs/docs/reference/rotate-encryption-key.mdx): run a new instance with new key material and the verified data.
 
 **Rules**
 
 - Keys only ever go in through a hidden prompt, a pipe, or stdin. Never put a key in a command argument or in shell history, and never print one.
-- Stop on any error or unexpected count. Never retry on a copy where `apply-to-copy` failed; start again from step 6.
+- Stop on any error or unexpected count. Never retry on a copy where `apply-to-copy` failed; start again from step 7.
 - Use `rotate_encryption_key.py` from the same OpenRAG version as the deployment, or newer. The files in this folder were tested on image `release-saas-0.8.1`.
 - Commands work in bash and zsh. Do not use `read -p`; zsh treats `-p` as "coprocess" and the key is silently not read.
 - You need on your workstation: `kubectl` with permission to scale the Deployment, create pods, and patch the key secret in the tenant namespace; `python3`; and a checkout of this folder.
@@ -149,7 +149,7 @@ kubectl -n $NS get deploy -l app.kubernetes.io/component=be -o json > $TOOLS/dep
 python3 $TOOLS/discover.py deploy $TOOLS/dep.json > $TOOLS/dep.env && . $TOOLS/dep.env
 export H=${DEP}-rotation                 # helper pod name
 P=$(kubectl -n $NS get pod -l "$SEL" -o name | head -1); echo "backend pod: $P"
-[ -n "$P" ] || echo "STOP: no running backend pod; preflight needs the backend running (step 3 stops it)"
+[ -n "$P" ] || echo "STOP: no running backend pod; preflight needs the backend running (step 4 stops it)"
 WORKDIR=$(kubectl -n $NS exec $P -c backend -- pwd)
 kubectl -n $NS get secret $ENV_SECRET -o go-template='{{index .data "'"$ENV_KEY"'"}}' | base64 -d \
   | python3 $TOOLS/discover.py paths "$WORKDIR" > $TOOLS/paths.env && . $TOOLS/paths.env
@@ -160,21 +160,40 @@ echo "data dir=$DATA  config dir=$CFG  tenant=$TENANT"
 
 - If any command prints `STOP:`, do not continue. Typical causes: more than one backend Deployment, PostgreSQL in use, or a setting that lives in the Deployment `env` instead of the `.env` secret.
 - If no Deployment is found, check the label: the backend Deployment of an Operator-managed tenant carries `app.kubernetes.io/component=be`. Use `kubectl -n $NS get deploy --show-labels` and adjust the `-l` selector.
-- Write down `REPLICAS`. You restore it in step 10.
+- Write down `REPLICAS`. You restore it in step 11.
 - If `OWNER` is `OpenRAG`, read the Operator note under **Scope** first.
-- The data inventory runs in step 4, once the helper pod exists.
+- The data inventory runs in step 5, once the helper pod exists.
 
-## 2. Get the keys
+## 2. Back up the existing (old) encryption key in IBM Secrets Manager
+
+Navigate to IBM Secrets Manager and find the OpenRAG encryption key secret that corresponds to the tenant namespace, for example:
+
+```
+<c-WORKLOAD-ID>-openrag-encryption-key
+```
+
+Confirm the secret value matches the key the backend actually uses, in the `.env` of `$ENV_SECRET` (and the corresponding Kubernetes secret in the tenant namespace, if it has a different name). Compare fingerprints (first 12 hex characters of a SHA-256) so no key is displayed. Compute the Secrets Manager one on your workstation by piping the value into `shasum -a 256 | cut -c1-12`, and the cluster one with:
+
+```bash
+kubectl -n $NS get secret $ENV_SECRET -o go-template='{{index .data "'"$ENV_KEY"'"}}' | base64 -d \
+  | python3 $TOOLS/discover.py key | tr -d '\n' | shasum -a 256 | cut -c1-12
+```
+
+The two must match.
+
+DO NOT PROCEED BEYOND THIS POINT if you cannot find the secret in IBM Secrets Manager, or if the fingerprints differ.
+
+## 3. Get the keys
 
 1. **New key.** Generate a Base64 key for 32 bytes in a private terminal and store it in your secrets manager before you cut over:
    ```bash
    openssl rand -base64 32
    ```
-2. **Old key.** It is the key the backend uses now, in the `.env` of `$ENV_SECRET`. Store it in your secrets manager too. Step 6 pipes it into the helper without printing it, so you do not need to type it.
+2. **Old key.** It is the key the backend uses now, in the `.env` of `$ENV_SECRET`. Store it in your secrets manager too. Step 7 pipes it into the helper without printing it, so you do not need to type it.
 
 Do not copy a key from the Operator's key secret, if there is one. It can differ from the key the pod actually uses.
 
-## 3. Stop the backend
+## 4. Stop the backend
 
 ```bash
 kubectl -n $NS scale deploy/$DEP --replicas=0
@@ -184,7 +203,7 @@ kubectl -n $NS get deploy $DEP        # 0/0; check again after a minute that it 
 
 If something scales it back up, stop and pause that controller with its owners. The data volume is single-attach, so the helper cannot start while the backend runs.
 
-## 4. Start the helper pod
+## 5. Start the helper pod
 
 The helper runs the backend image with the backend's own security context, node placement, and service account, plus the data volume and an empty `/tmp`. Nothing else is mounted.
 
@@ -268,7 +287,7 @@ def inventory():
     except ValueError:
         die("connections.json is empty or not valid JSON - restore it from a backup")
     if isinstance(doc, dict) and "ciphertext" in doc:
-        print("connections: file is encrypted as a whole; step 7 'check' reports its contents")
+        print("connections: file is encrypted as a whole; step 8 'check' reports its contents")
         return
     recs = doc.get("connections", []) if isinstance(doc, dict) else doc
     if not isinstance(recs, list):
@@ -300,7 +319,7 @@ def copy(dest):
     require_offline_db()
     dest = os.path.join(DATA, dest)
     if os.path.exists(dest):
-        die(dest + " already exists (an earlier attempt?). Keep it if it predates any promote and skip this step; otherwise pass a new name and use that name in step 11")
+        die(dest + " already exists (an earlier attempt?). Keep it if it predates any promote and skip this step; otherwise pass a new name and use that name in step 13")
     os.makedirs(dest, mode=0o700)
     for n in files():
         shutil.copy2(os.path.join(DATA, n), dest)
@@ -398,16 +417,16 @@ Read the `inventory` output:
 - `connections: 0 (no connections.json ...)` is normal when no connector (Google Drive, OneDrive, SharePoint, IBM credentials) was ever saved: the backend creates the file on the first save. If you expected connections, stop and restore the file from a backup first.
 - Otherwise `connections.json` must list the connections you expect. If it lists none unexpectedly, stop and restore it from a backup first.
 - Every `token_file` should say `ok`. A `MISSING` entry only adds one to the `absent OAuth cache paths` count; that connection needs re-authorizing in the UI later, and it does not block the rotation.
-- A token path marked `outside the data dir` needs `--map-token-cache STORED_PATH COPY_PATH` in step 7. Stage the file under `/tmp/work/data` first. Ask the owner if you meet this.
+- A token path marked `outside the data dir` needs `--map-token-cache STORED_PATH COPY_PATH` in step 8. Stage the file under `/tmp/work/data` first. Ask the owner if you meet this.
 - A `STOP:` line (SQLite sidecars, `config.yaml` outside the volume) must be resolved before you go on.
 
 Define `hx` and `rot` again in every new terminal (the two function lines above).
 
-## 5. Back up (rollback set)
+## 6. Back up (rollback set)
 
-**5.1 Snapshot the volume.** Take a snapshot of the PVC `$PVC` with your usual tooling, now that writers are stopped.
+**6.1 Snapshot the volume.** Take a snapshot of the PVC `$PVC` with your usual tooling, now that writers are stopped.
 
-**5.2 Copy the files to your workstation.** `kubectl exec` can drop the end of a binary stream and still exit 0, so the tar is built inside the helper first and the download is retried until its checksum matches. Run from a private directory:
+**6.2 Copy the files to your workstation.** `kubectl exec` can drop the end of a binary stream and still exit 0, so the tar is built inside the helper first and the download is retried until its checksum matches. Run from a private directory:
 
 ```bash
 mkdir -p ~/openrag-rotation-$NS-$STAMP && chmod 700 ~/openrag-rotation-$NS-$STAMP && cd ~/openrag-rotation-$NS-$STAMP
@@ -423,23 +442,23 @@ done
 [ "$OK" = yes ] && tar -tvf pre-rotation.tar || echo "STOP: download incomplete after 5 tries"
 ```
 
-Go on to step 5.3 only when the output shows all of these:
+Go on to step 6.3 only when the output shows all of these:
 
 - `download ok on try N` (any `N` from 1 to 5). `try N: checksum mismatch, retrying` lines before it are fine.
 - A `tar -tvf` listing with no `tar:` error lines, such as `Truncated input file`.
-- In that listing: `openrag.db` with the same size as in step 4's inventory, every OAuth cache from the inventory, and `connections.json` if the inventory found one.
+- In that listing: `openrag.db` with the same size as in step 5's inventory, every OAuth cache from the inventory, and `connections.json` if the inventory found one.
 
 If the output ends with `STOP: download incomplete after 5 tries`, or any of the above is missing, stop and do not go on. Store the tar with the old key.
 
-**5.3 Make an on-volume copy** (SQLite backup API for the database; refuses to overwrite):
+**6.3 Make an on-volume copy** (SQLite backup API for the database; refuses to overwrite):
 
 ```bash
 rot copy pre-rotation-$STAMP
 ```
 
-The sizes must match step 4's inventory. This copy is your fast rollback source in step 11.
+The sizes must match step 5's inventory. This copy is your fast rollback source in step 13.
 
-## 6. Make the isolated working copy and load the keys
+## 7. Make the isolated working copy and load the keys
 
 ```bash
 rot workcopy
@@ -447,7 +466,7 @@ rot workcopy
 
 - `connections.json` must be present and non-empty if the inventory listed connections, and every OAuth cache must be present.
 - If `config.yaml` exists it is copied and rotated too (`config.yaml providers` appears in the counts).
-- If an OAuth cache has another name or location, add `--token-cache <path relative to /tmp/work/data>` to all three commands in step 7.
+- If an OAuth cache has another name or location, add `--token-cache <path relative to /tmp/work/data>` to all three commands in step 8.
 
 **Old key.** It comes straight from the secret, so you never type or see it. `discover.py key` parses `.env` like the backend does (quotes and `\r` removed):
 
@@ -473,7 +492,7 @@ hx sh -c 'for f in old new; do printf "%s: %s bytes, %s lines, hash %s\n" $f $(w
 - `old` must be 1 line and more than 1 byte.
 - The two hashes must differ. Both files must be mode `-rw-------`.
 
-## 7. Check, rotate, verify (on the copy)
+## 8. Check, rotate, verify (on the copy)
 
 The block runs the three tools, then prints one `NEXT:` line that tells you where to go. If `verify` reports `No ciphertext found`, it also checks the copy for encrypted values the tools might have missed. That check is read-only and prints counts and file names only.
 
@@ -540,9 +559,9 @@ If you do not need the new key now, you can stop after any outcome the same way:
 
 - `unreadable encryption envelope`: the old key is wrong, or part of the data is already on a different key. Stop and find out which before doing anything else.
 - `tenant mismatch`: the tenant id is wrong. It comes from `OPENRAG_TENANT_ID` in `.env`, otherwise `openrag`.
-- Any `apply-to-copy` failure: discard the copy and repeat step 6 (`rot workcopy`, then reload both keys).
+- Any `apply-to-copy` failure: discard the copy and repeat step 7 (`rot workcopy`, then reload both keys).
 
-## 8. Promote the rotated files
+## 9. Promote the rotated files
 
 The backend stays stopped. Each file is staged under a temporary name and then renamed over the original. Skip this section if **Check, rotate, verify** printed `NEXT: nothing is encrypted.`
 
@@ -562,9 +581,9 @@ CD=$CFG; [ -d "$CD" ] || CD=/tmp/work/config
 env -u OPENRAG_ENCRYPTION_KEY python3 /tmp/migration/rotate_encryption_key.py verify --data-dir "$DATA" --config-dir "$CD" --sqlite "$DATA/openrag.db" --source-data-dir "$DATA" --tenant-id "$TENANT" --key-file /tmp/work/keys/new'
 ```
 
-The counts must match step 7.
+The counts must match step 8.
 
-## 9. Switch the backend to the new key
+## 10. Switch the backend to the new key
 
 The backend reads the key from the `.env` entry of `$ENV_SECRET`. Define the function once; it takes the key on stdin, rewrites only the `OPENRAG_ENCRYPTION_KEY` line, and never prints it. Pass `--dry-run=server` as an argument to test without changing anything:
 
@@ -605,7 +624,7 @@ hx sh -c "tr -d '\n' < /tmp/work/keys/new | sha256sum | cut -c1-12"
 
 If the Operator reverts this patch on its next reconcile, the backend would restart on the old key and the rotated data would be unreadable. See the note under **Scope**.
 
-## 10. Restart and smoke test
+## 11. Restart and smoke test
 
 ```bash
 kubectl -n $NS delete pod $H                 # releases the volume and wipes /tmp/work, including the key files
@@ -616,21 +635,83 @@ kubectl -n $NS logs $P -c backend --tail=5000 | grep -iE 'Failed to decrypt|unre
 kubectl -n $NS logs $P -c backend --tail=5000 | grep 'Loaded persisted connector connections'
 ```
 
-The `loaded_count` must equal the number of connections from the step 4 inventory (`0` when it found no `connections.json`). If the log shows `Skipping connection loading in no-auth mode` instead, the backend runs without auth and does not load connections. Then check in the UI:
+The `loaded_count` must equal the number of connections from the step 5 inventory (`0` when it found no `connections.json`). If the log shows `Skipping connection loading in no-auth mode` instead, the backend runs without auth and does not load connections. Then check in the UI:
 
 - Sign in and open your profile and preferences.
 - Run a chat with a model that uses a stored provider key.
 - Sync an existing connector, or refresh its token.
 - Confirm `connections.json` still lists your connections (skip if the deployment had none).
 
-## 11. Rollback
+## 12. Rotate the IBM Secrets Manager secret for the OpenRAG encryption key
+
+Run this only after step 11 passed, so the secret that the Operator and IBM Secrets Manager hold matches the key the backend now uses. Otherwise the Operator can reconcile the old key back, and the rotated data becomes unreadable.
+
+1. Scale down (replicas = 0) the `intermediate-openrag-operator` deployment in the `openrag-control` namespace:
+
+   ```bash
+   kubectl scale deployment -n openrag-control intermediate-openrag-operator --replicas=0
+   kubectl get deployment -n openrag-control intermediate-openrag-operator
+   ```
+
+   Make sure the deployment is scaled down (Ready `0/0`).
+
+2. Navigate to IBM Secrets Manager and find the OpenRAG encryption key secret for the tenant namespace:
+
+   ```
+   <c-WORKLOAD-ID>-openrag-encryption-key
+   ```
+
+   **Rotate** the secret value to the new key (stored in step 3). Rotate it as a new version, so the old version stays retrievable until the rollback window closes. Make sure the stored value matches the new key exactly (no trailing spaces or newlines, if you enter it manually).
+
+3. Delete the Kubernetes secret `c-WORKLOADID-openrag-encryption-key` in the tenant namespace:
+
+   ```bash
+   kubectl -n $NS delete secret <REPLACE WITH c-WORKLOADID-openrag-encryption-key secret name>
+   ```
+
+   The delete waits on the secret's `finalizers`. In a separate terminal, edit the secret and remove the `finalizers`:
+
+   ```bash
+   kubectl -n $NS edit secret <REPLACE WITH c-WORKLOADID-openrag-encryption-key secret name>
+   ```
+
+4. Scale up (replicas = 1) the `intermediate-openrag-operator` deployment:
+
+   ```bash
+   kubectl scale deployment -n openrag-control intermediate-openrag-operator --replicas=1
+   kubectl get deployment -n openrag-control intermediate-openrag-operator
+   ```
+
+5. The `c-WORKLOADID-openrag-encryption-key` secret should be recreated. Check that it holds the new key without printing it. Each hash must match the new-key hash from step 7 (`hx sh -c "tr -d '\n' < /tmp/work/keys/new | sha256sum | cut -c1-12"`, or compute it from your secrets manager copy of the new key). If the helper pod is already deleted, compare with the hash of the `OPENRAG_ENCRYPTION_KEY` in `$ENV_SECRET` from the check at the end of step 10:
+
+   ```bash
+   kubectl -n $NS get secret <REPLACE WITH c-WORKLOADID-openrag-encryption-key secret name> \
+     -o go-template='{{range $k,$v := .data}}{{$k}}{{"\n"}}{{end}}'      # data key names only
+   kubectl -n $NS get secret <REPLACE WITH c-WORKLOADID-openrag-encryption-key secret name> \
+     -o go-template='{{range $k,$v := .data}}{{$v}}{{end}}' | base64 -d | tr -d '\n' | shasum -a 256 | cut -c1-12
+   ```
+
+   The second command assumes the secret has one data key. If it has more, select the key with `{{index .data "<key>"}}`.
+
+6. Restart the backend so it picks up the secret, and repeat the smoke test from step 11:
+
+   ```bash
+   kubectl -n $NS rollout restart deploy/$DEP
+   kubectl -n $NS rollout status deploy/$DEP --timeout=300s
+   ```
+
+7. Confirm the backend pod becomes ready and the logs show no new decrypt errors (the `grep` in step 11).
+
+If you must roll back after this step, also set the IBM Secrets Manager secret back to the old key version and recreate `c-WORKLOADID-openrag-encryption-key` from it, using the same scale-down, delete, and scale-up sequence, before you put the old key back in step 13.
+
+## 13. Rollback
 
 If any check fails:
 
-1. Stop the backend: `kubectl -n $NS scale deploy/$DEP --replicas=0`, and wait for the pod to go (step 3).
-2. Start a helper pod (step 4: only the pod creation and the `rot.py` copy are needed) and define `hx` and `rot`.
-3. Restore the data as a unit: `rot restore pre-rotation-$STAMP`. Files the backup does not contain (a `connections.json` or OAuth cache created after the cutover, a `config.yaml` that did not exist before, SQLite `-wal`/`-shm`/`-journal` files) are renamed to `<name>.rolled-back`, because they hold new-key or post-backup data. If you lost the on-volume copy, restore from the step 5.2 tar or the PVC snapshot.
-4. Put the old key back with the step 9 function. Take it from your secrets manager and paste it at a hidden prompt, never on the command line:
+1. Stop the backend: `kubectl -n $NS scale deploy/$DEP --replicas=0`, and wait for the pod to go (step 4).
+2. Start a helper pod (step 5: only the pod creation and the `rot.py` copy are needed) and define `hx` and `rot`.
+3. Restore the data as a unit: `rot restore pre-rotation-$STAMP`. Files the backup does not contain (a `connections.json` or OAuth cache created after the cutover, a `config.yaml` that did not exist before, SQLite `-wal`/`-shm`/`-journal` files) are renamed to `<name>.rolled-back`, because they hold new-key or post-backup data. If you lost the on-volume copy, restore from the step 6.2 tar or the PVC snapshot.
+4. Put the old key back with the step 10 function. Take it from your secrets manager and paste it at a hidden prompt, never on the command line:
    ```bash
    printf 'OLD key: ' >&2; IFS= read -rs K; echo >&2
    printf '%s\n' "$K" | put_key; unset K
@@ -639,7 +720,7 @@ If any check fails:
 
 Never run old data with the new key, or rotated data with the old key. Keep the old key and the backups until your rollback window closes.
 
-## 12. Cleanup
+## 14. Cleanup
 
 - Delete the helper pod if it still exists: `kubectl -n $NS delete pod $H --ignore-not-found`. This also wipes `/tmp/work` with both key files.
 - On your workstation: `rm -rf "$TOOLS"`, and move `pre-rotation.tar` into controlled storage together with the old key.
