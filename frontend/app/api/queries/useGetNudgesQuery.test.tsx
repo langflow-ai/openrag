@@ -43,6 +43,24 @@ describe("useGetNudgesQuery", () => {
     );
   });
 
+  it("sends the saved filter's id with the request", async () => {
+    let body: Record<string, unknown> | undefined;
+    server.use(
+      http.post("/api/nudges", async ({ request }) => {
+        body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({ response: "Ask about X" });
+      }),
+    );
+
+    const { result } = renderHook(
+      () => useGetNudgesQuery({ filterId: "legal", limit: 3 }),
+      { wrapper: createQueryWrapper({ providers: ["auth", "chat"] }) },
+    );
+
+    await waitFor(() => expect(result.current.data).toEqual(["Ask about X"]));
+    expect(body).toMatchObject({ filter_id: "legal", limit: 3 });
+  });
+
   it("returns an empty list when the response has no response field", async () => {
     server.use(http.post("/api/nudges", () => HttpResponse.json({})));
 
@@ -162,7 +180,14 @@ describe("useGetNudgesQuery", () => {
     );
 
     const queryClient = createTestQueryClient();
-    const nudgesKey = ["nudges", undefined, undefined, undefined, undefined];
+    const nudgesKey = [
+      "nudges",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ];
 
     const { result } = renderHook(() => useGetNudgesQuery(), {
       wrapper: createQueryWrapper({ queryClient, providers: ["auth", "chat"] }),

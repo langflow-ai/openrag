@@ -47,6 +47,7 @@ export default defineConfig({
         "hooks/**/*.{ts,tsx}",
         "lib/**/*.{ts,tsx}",
         "enhancements/**/*.{ts,tsx}",
+        "i18n/**/*.{ts,tsx}",
       ],
       exclude: [
         "**/*.test.{ts,tsx}",

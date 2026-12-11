@@ -54,7 +54,7 @@ dependencies = [
     "zxcvbn>=4.5.0",
     "prometheus-fastapi-instrumentator>=8.0.0",
     "litellm>=1.105.0,<2.0.0",
-    "joserfc>=1.7.3,<2.0.0",
+    "joserfc>=1.7.6,<2.0.0",
     "pyyaml>=6.0",
     "tiktoken>=0.7.0",
     "fastmcp>=4.1.6",
@@ -74,10 +74,10 @@ dependencies = [
     "alembic>=1.13.0",
     "asyncpg>=0.30.0",
     "cachetools>=5.5.0",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "mako>=1.4.2",
     "multidict>=6.9.1",
-    "oauthlib>=4.0.0",
+    "oauthlib>=4.0.1",
     "opentelemetry-api>=1.45.1",
     "pydantic-ai-slim[openai]==2.66.0",
 ]
@@ -129,7 +129,7 @@ package = true
 # the container CVE remediation baseline.
 override-dependencies = [
     "python-dotenv>=1.1.0",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     # email-validator brings dnspython transitively. Keep the container above
     # the CVE-fixed release even if an upstream constraint changes.
     "dnspython>=2.9.0",

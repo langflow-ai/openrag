@@ -1,7 +1,14 @@
 "use client";
 
 import { Loader2, Upload, Zap } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
 import { ProtectedRoute } from "@/components/protected-route";
@@ -33,8 +40,8 @@ import { resolveDisplayName } from "@/lib/user";
 import { cn } from "@/lib/utils";
 import { useGetConversationsQuery } from "../api/queries/useGetConversationsQuery";
 import {
-  getFilterById,
   latestSavedFilter,
+  lookupFilterById,
 } from "../api/queries/useGetFilterByIdQuery";
 import { useGetNudgesQuery } from "../api/queries/useGetNudgesQuery";
 import { useGetSettingsQuery } from "../api/queries/useGetSettingsQuery";
@@ -168,34 +175,45 @@ function ChatPage() {
   const conversationFilterId = conversationFilter?.id;
   const sendGenerationRef = useRef(0);
   const seenConversationIdRef = useRef(currentConversationId);
-  if (seenConversationIdRef.current !== currentConversationId) {
+  // Another conversation is shown: drop sends still resolving their scope and
+  // clear the loading state they set. `loading` lives in ChatProvider, so this
+  // runs after the render, not during it (React rejects updating another
+  // component's state mid-render). A layout effect runs in the same commit, so
+  // no stale scope fetch can resolve before the generation moves on.
+  useLayoutEffect(() => {
+    if (seenConversationIdRef.current === currentConversationId) return;
     seenConversationIdRef.current = currentConversationId;
     sendGenerationRef.current += 1;
     setLoading(false);
-  }
+  }, [currentConversationId, setLoading]);
   useEffect(() => {
     if (!conversationFilterId) return;
     let cancelled = false;
     let requestId = 0;
     const refresh = () => {
       const refreshId = ++requestId;
-      void getFilterById(conversationFilterId).then((fresh) => {
-        const current = conversationFilterRef.current;
-        if (
-          cancelled ||
-          refreshId !== requestId ||
-          !fresh ||
-          current?.id !== fresh.id
-        ) {
-          return;
-        }
-        if (
-          fresh.query_data !== current.query_data ||
-          fresh.name !== current.name
-        ) {
-          setConversationFilterRef.current(fresh);
-        }
-      });
+      void lookupFilterById(conversationFilterId).then(
+        ({ filter: fresh, missing }) => {
+          const current = conversationFilterRef.current;
+          if (cancelled || refreshId !== requestId) return;
+          // The filter was deleted. Drop it so nudges and sends stop asking for
+          // it (the server rejects an unknown filter_id), and say why.
+          if (missing && current?.id === conversationFilterId) {
+            setConversationFilterRef.current(null);
+            toast.info(
+              `The filter "${current.name}" no longer exists, so this chat no longer uses it.`,
+            );
+            return;
+          }
+          if (!fresh || current?.id !== fresh.id) return;
+          if (
+            fresh.query_data !== current.query_data ||
+            fresh.name !== current.name
+          ) {
+            setConversationFilterRef.current(fresh);
+          }
+        },
+      );
     };
     refresh();
     const onFocus = () => refresh();
@@ -737,6 +755,7 @@ function ChatPage() {
     {
       chatId: previousResponseIds[endpoint],
       filters: processedFiltersForNudges,
+      filterId: conversationFilterId,
       limit: parsedFilterData?.limit ?? 3,
       scoreThreshold: parsedFilterData?.scoreThreshold ?? 0,
     },
@@ -745,10 +764,23 @@ function ChatPage() {
     },
   );
 
-  const resolveSendScope = async (generation: number) => {
+  const resolveSendScope = async (
+    generation: number,
+  ): Promise<{
+    filter: KnowledgeFilterData | null;
+    processedFilters: ReturnType<typeof buildSearchPayloadFilters>;
+    limit: number;
+    scoreThreshold: number;
+  } | null> => {
     const current = conversationFilterRef.current;
     const filter = await latestSavedFilter(current);
     if (generation !== sendGenerationRef.current) return null;
+    // The selection changed while the filter loaded (cleared by the user, or
+    // dropped because it was deleted). Send with the selection as it is now,
+    // and don't put the old filter back.
+    if (conversationFilterRef.current?.id !== current?.id) {
+      return resolveSendScope(generation);
+    }
     if (
       filter &&
       current &&

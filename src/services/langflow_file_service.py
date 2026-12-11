@@ -535,13 +535,12 @@ class LangflowFileService:
         }
 
         # Serialize ACL lists as JSON strings for Langflow global vars
-        # (flows will parse these back into lists before indexing)
+        # (flows will parse these back into lists before indexing). Labels are
+        # display-only and reach the index through the ingest token, so they
+        # are not sent as a header.
         headers["X-Langflow-Global-Var-ALLOWED_USERS"] = json.dumps(allowed_users or [])
         headers["X-Langflow-Global-Var-ALLOWED_GROUPS"] = json.dumps(allowed_groups or [])
         headers["X-Langflow-Global-Var-ALLOWED_PRINCIPALS"] = json.dumps(allowed_principals or [])
-        headers["X-Langflow-Global-Var-ALLOWED_PRINCIPAL_LABELS"] = json.dumps(
-            allowed_principal_labels or []
-        )
 
         ingest_token, ingest_run_id = self._configure_ingest_callback(
             document_id=resolved_document_id,

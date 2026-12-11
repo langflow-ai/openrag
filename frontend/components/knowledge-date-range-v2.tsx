@@ -115,6 +115,7 @@ export function KnowledgeDateRangeV2() {
       mimetype: filterValues(parsedFilterData?.filters?.document_types),
       owner: filterValues(parsedFilterData?.filters?.owners),
       dataSources: filterValues(parsedFilterData?.filters?.data_sources),
+      filterId: parsedFilterData?.filterId,
     },
     { enabled: open },
   );

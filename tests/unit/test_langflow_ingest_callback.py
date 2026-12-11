@@ -1,7 +1,9 @@
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import jwt
 import pytest
 from fastapi import HTTPException
 
@@ -101,6 +103,39 @@ async def test_langflow_ingest_callback_indexes_authoritative_token_context():
             token_service=token_service,
             writer=writer,
         )
+
+
+def test_ingest_token_minted_before_compression_still_validates():
+    """Tokens issued before the context was compressed carry it as plain
+    ``ctx``; ingests in flight across an upgrade must still be accepted."""
+    secret = "test-secret" * 4
+    token_service = LangflowIngestTokenService(secret=secret, ttl_seconds=60)
+    context = DocumentIndexContext(
+        document_id="doc-1",
+        mimetype="application/pdf",
+        embedding_model="text-embedding-3-small",
+        allowed_principals=["u:sp:t:alice"],
+        ingest_run_id="run-1",
+    )
+    now = int(time.time())
+    legacy = jwt.encode(
+        {
+            "aud": token_service.audience,
+            "scope": "ingest:chunks",
+            "jti": "legacy-jti",
+            "iat": now,
+            "exp": now + 60,
+            "ctx": token_service._context_to_payload(context),
+        },
+        secret,
+        algorithm="HS256",
+    )
+
+    restored, jti = token_service.validate_token(legacy)
+
+    assert jti == "legacy-jti"
+    assert restored.document_id == "doc-1"
+    assert restored.allowed_principals == ["u:sp:t:alice"]
 
 
 def test_ingest_token_round_trips_connector_file_id():

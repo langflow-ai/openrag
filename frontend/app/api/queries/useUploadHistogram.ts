@@ -13,6 +13,8 @@ export interface UploadHistogramParams {
   mimetype?: string[];
   owner?: string[];
   dataSources?: string[];
+  /** Saved filter whose scope (including collection membership) applies. */
+  filterId?: string;
 }
 
 export interface UploadHistogram {
@@ -40,6 +42,7 @@ export const useUploadHistogram = (
     for (const v of params.owner ?? []) searchParams.append("owner", v);
     for (const v of params.dataSources ?? [])
       searchParams.append("data_sources", v);
+    if (params.filterId) searchParams.set("filter_id", params.filterId);
 
     const response = await apiClient.get(
       `/files/upload-histogram?${searchParams.toString()}`,

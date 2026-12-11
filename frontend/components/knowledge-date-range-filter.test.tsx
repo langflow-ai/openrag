@@ -378,6 +378,38 @@ describe("KnowledgeDateRangeFilter", () => {
     expect(juneDay(21)).not.toBeDisabled();
   });
 
+  it("hides the previous request's counts while a new window loads", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let calls = 0;
+    renderWithProviders(<KnowledgeDateRangeFilter />, {
+      providers: ["knowledgeFilter"],
+      handlers: [
+        http.get("/api/files/upload-histogram", async () => {
+          calls += 1;
+          if (calls > 1) await gate;
+          return HttpResponse.json({
+            total: calls > 1 ? 4 : 10,
+            days: {},
+          });
+        }),
+      ],
+    });
+    await openPopover();
+
+    // Two months back moves the window start, so a new request goes out.
+    const prev = screen.getByRole("button", { name: /previous month/i });
+    await click(prev);
+    await click(prev);
+    await waitFor(() => expect(calls).toBe(2));
+    expect(preset(/any time/i)).not.toHaveTextContent("10");
+
+    await act(async () => release());
+    await waitFor(() => expect(preset(/any time/i)).toHaveTextContent("4"));
+  });
+
   describe("saved ranges", () => {
     const LA = "America/Los_Angeles";
     const originalTZ = process.env.TZ;

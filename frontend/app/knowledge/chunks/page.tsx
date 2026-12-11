@@ -7,14 +7,10 @@ import {
   useDocumentScopedChunksQuery,
   useFileScopedChunksQuery,
 } from "@/app/api/queries/useFileScopedChunksQuery";
+import { DocumentAccess } from "@/components/document-access";
 import { FileChunksPanel } from "@/components/file-chunks-panel";
 import { ProtectedRoute } from "@/components/protected-route";
 import { Button } from "@/components/ui/button";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import { formatFileSize, getFileTypeLabel } from "@/lib/file-format";
 
 /** How long to wait after the user stops typing before firing a highlight fetch. */
@@ -98,44 +94,6 @@ function ChunksPageContent() {
     chunkCount === 0
       ? 0
       : chunks.reduce((acc, chunk) => acc + chunk.text.length, 0) / chunkCount;
-
-  const labels = fileData?.allowed_principal_labels ?? [];
-  const byPrincipal = new Map(labels.map((label) => [label.principal, label]));
-  // allowed_users holds e-mails or connector logins; labels carry both.
-  const byIdentifier = new Map(
-    labels.flatMap((label) =>
-      [label.email, label.external_id]
-        .filter((id): id is string => Boolean(id))
-        .map((id) => [id.toLowerCase(), label] as const),
-    ),
-  );
-  const groupIds = new Set(fileData?.allowed_groups ?? []);
-  // Groups are listed under "Allowed groups"; the rest are user principals.
-  const userPrincipals = (fileData?.allowed_principals ?? []).filter(
-    (principal) => !groupIds.has(principal),
-  );
-  const named = (principal: string): AclEntry => {
-    const label = byPrincipal.get(principal);
-    return {
-      key: principal,
-      name: label?.display_name || label?.external_id || principal,
-      detail: [label?.external_id, principal].filter(Boolean).join(" · "),
-    };
-  };
-  // One row per person: an e-mail stored as sent and lower-cased resolves to
-  // the same label, so rows are keyed by label (else by the raw value).
-  const allowedUsers = new Map<string, AclEntry>();
-  for (const user of fileData?.allowed_users ?? []) {
-    const label = byIdentifier.get(user.toLowerCase());
-    const key = label?.principal ?? user;
-    if (!allowedUsers.has(key)) {
-      allowedUsers.set(key, {
-        key,
-        name: label?.display_name || user,
-        detail: user,
-      });
-    }
-  }
 
   return (
     <div className="flex flex-col h-full">
@@ -263,81 +221,11 @@ function ChunksPageContent() {
                   </dd>
                 </div>
               )}
-              <AclSection
-                title="Allowed users"
-                tone="user"
-                entries={[...allowedUsers.values()]}
-              />
-              <AclSection
-                title="Allowed principals"
-                tone="user"
-                entries={userPrincipals.map(named)}
-              />
-              <AclSection
-                title="Allowed groups"
-                tone="group"
-                entries={[...groupIds].map(named)}
-              />
+              <DocumentAccess file={fileData} />
             </dl>
           </div>
         )}
       </div>
-    </div>
-  );
-}
-
-interface AclEntry {
-  key: string;
-  name: string;
-  /** Tooltip text: the identifiers behind the display name. */
-  detail: string;
-}
-
-function AclSection({
-  title,
-  tone,
-  entries,
-}: {
-  title: string;
-  tone: "user" | "group";
-  entries: AclEntry[];
-}) {
-  if (entries.length === 0) return null;
-  const avatar =
-    tone === "user"
-      ? "bg-blue-100 dark:bg-blue-900 text-blue-800 dark:text-blue-200"
-      : "bg-green-100 dark:bg-green-900 text-green-800 dark:text-green-200";
-  return (
-    <div className="pb-2.5 lg:grid lg:grid-cols-3 lg:gap-4 lg:pb-0 lg:mb-2.5">
-      <dt className="text-sm/6 text-muted-foreground">{title}</dt>
-      <dd className="text-sm/6 text-foreground lg:col-span-2">
-        <div className="space-y-2">
-          {entries.map((entry) => (
-            <div
-              key={entry.key}
-              className="flex items-center gap-2 overflow-hidden w-full"
-            >
-              <span
-                className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-medium ${avatar}`}
-              >
-                {entry.name.charAt(0).toUpperCase()}
-              </span>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  {/* Focusable, so keyboard users can open the identifiers. */}
-                  <span
-                    tabIndex={0}
-                    className="text-sm break-all truncate rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    {entry.name}
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent>{entry.detail}</TooltipContent>
-              </Tooltip>
-            </div>
-          ))}
-        </div>
-      </dd>
     </div>
   );
 }

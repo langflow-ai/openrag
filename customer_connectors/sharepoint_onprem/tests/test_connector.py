@@ -664,6 +664,24 @@ def test_download_records_who_sharepoint_lets_read_the_file(connector):
     assert acl.owner is None
 
 
+def test_labels_say_whether_access_is_direct_or_through_a_group(connector):
+    adapter, server = connector
+    # Bob is a member of Alpha Members and is also granted directly.
+    server.role_assignments.append({"Member": BOB, "RoleDefinitionBindings": READ})
+    acl = run(adapter.get_file_content(first_file(adapter))).acl
+    labels = {label["display_name"]: label for label in acl.allowed_principal_labels}
+    members = sharepoint_group_role(7)
+    assert (labels["Bob"]["direct"], labels["Bob"]["via"]) == (True, [members])
+    assert (labels["CORP\\engineering"]["direct"], labels["CORP\\engineering"]["via"]) == (
+        False,
+        [members],
+    )
+    assert labels["Alice"]["direct"] is True and "via" not in labels["Alice"]
+    assert labels["Alpha Members"]["direct"] is True
+    # Display metadata only: who can read is unchanged.
+    assert "bob@corp.example" in acl.allowed_users
+
+
 @pytest.mark.parametrize("login", ["i:0#.w|corp\\bob", "i:05.t|adfs|bob@corp.example"])
 def test_user_without_email_is_listed_by_full_login(connector, login):
     # Stripped, the SAML account name would alias any OpenRAG user signing in as

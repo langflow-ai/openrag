@@ -48,6 +48,14 @@ describe("next configuration base path", () => {
     );
   });
 
+  it("registers the next-intl request config", () => {
+    const config = createNextConfig(PHASE_PRODUCTION_BUILD);
+
+    expect(JSON.stringify(config.turbopack?.resolveAlias)).toContain(
+      "next-intl/config",
+    );
+  });
+
   it("keeps next dev configurable even when the image-build flag is set", () => {
     vi.stubEnv("OPENRAG_FRONTEND_BASE_PATH", "/openrag-fe");
     vi.stubEnv("OPENRAG_FRONTEND_RUNTIME_BASE_PATH", "true");

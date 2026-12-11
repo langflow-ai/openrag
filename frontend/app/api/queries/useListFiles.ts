@@ -19,6 +19,11 @@ export interface ListFilesParams {
   afterKey?: Record<string, unknown> | null; //composite pagination cursor, could be undefined in the beginning
   createdAfter?: string;
   createdBefore?: string;
+  /**
+   * Saved filter to scope by. The server applies its full scope, including
+   * collection membership, in place of the dimension params above.
+   */
+  filterId?: string;
 }
 
 export interface ListFilesResponse {
@@ -56,6 +61,7 @@ export const useListFiles = (
       searchParams.set("created_after", params.createdAfter);
     if (params.createdBefore)
       searchParams.set("created_before", params.createdBefore);
+    if (params.filterId) searchParams.set("filter_id", params.filterId);
 
     const url = `/files?${searchParams.toString()}`; //internal (cookie auth)
 

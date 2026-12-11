@@ -218,11 +218,11 @@ describe("ChunksPage — URL child pages", () => {
 });
 
 /**
- * Serve a minimal /api/search response carrying per-chunk access-control
- * fields. The query aggregates these onto the File object, making them visible
- * in the detail panel when chunkCount > 0.
+ * A minimal /api/search response carrying per-chunk access-control fields.
+ * The query aggregates these onto the File object, making them visible in the
+ * detail panel when chunkCount > 0.
  */
-function serveFile(chunkOverrides: Partial<ChunkResult>) {
+function searchHandler(chunkOverrides: Partial<ChunkResult>) {
   const baseChunk: ChunkResult = {
     filename: "access-test.pdf",
     mimetype: "application/pdf",
@@ -231,14 +231,16 @@ function serveFile(chunkOverrides: Partial<ChunkResult>) {
     score: 1,
     chunk_id: "c1",
   };
-  server.use(
-    http.post("/api/search", () =>
-      HttpResponse.json({
-        results: [{ ...baseChunk, ...chunkOverrides }],
-        warnings: [],
-      }),
-    ),
+  return http.post("/api/search", () =>
+    HttpResponse.json({
+      results: [{ ...baseChunk, ...chunkOverrides }],
+      warnings: [],
+    }),
   );
+}
+
+function serveFile(chunkOverrides: Partial<ChunkResult>) {
+  server.use(searchHandler(chunkOverrides));
 }
 
 describe("ChunksPage — access-control sections", () => {
@@ -320,6 +322,131 @@ describe("ChunksPage — access-control sections", () => {
     expect(screen.queryByText("i:0#.w|corp\\alice")).toBeNull();
     expect(screen.queryByText("g:spserver:farm:members")).toBeNull();
     expect(screen.queryByText("u:spserver:farm:alice")).toBeNull();
+  });
+
+  const members = "g:sp:farm:members";
+  const finance = "g:sp:farm:finance";
+  // Alice: direct and via Members; Bob: via Members only; Carol: a label with
+  // no direct/via (written before grants were recorded); finance: an AD group
+  // with no listed members.
+  const serveGroupedFile = () => {
+    setMockLocation({
+      pathname: "/knowledge/chunks",
+      searchParams: { filename: "access-test.pdf" },
+    });
+    const handler = searchHandler({
+      filename: "access-test.pdf",
+      allowed_users: [
+        "alice@corp.example",
+        "bob@corp.example",
+        "carol@corp.example",
+      ],
+      allowed_groups: [members, finance],
+      allowed_principals: [
+        "u:sp:farm:alice",
+        "u:sp:farm:bob",
+        "u:sp:farm:carol",
+        members,
+        finance,
+      ],
+      allowed_principal_labels: [
+        {
+          principal: members,
+          kind: "group",
+          display_name: "Alpha Members",
+          external_id: "7",
+          direct: true,
+        },
+        {
+          principal: finance,
+          kind: "group",
+          display_name: "CORP\\finance",
+          direct: true,
+        },
+        {
+          principal: "u:sp:farm:alice",
+          kind: "user",
+          display_name: "Alice",
+          email: "alice@corp.example",
+          direct: true,
+          via: [members],
+        },
+        {
+          principal: "u:sp:farm:bob",
+          kind: "user",
+          display_name: "Bob",
+          email: "bob@corp.example",
+          direct: false,
+          via: [members],
+        },
+        {
+          principal: "u:sp:farm:carol",
+          kind: "user",
+          display_name: "Carol",
+          email: "carol@corp.example",
+        },
+      ],
+    });
+    renderWithProviders(<ProtectedChunksPage />, {
+      providers: ["tooltip", "auth", "knowledgeFilter"],
+      auth: authPresets.admin,
+      handlers: [handler],
+    });
+  };
+
+  it("groups members under the group that granted them when labels say how", async () => {
+    serveGroupedFile();
+
+    await screen.findByText("Direct access", {}, { timeout: 5000 });
+    expect(screen.queryByText("Allowed principals")).toBeNull();
+    // Alice is granted directly; Bob appears once the group is expanded.
+    expect(screen.getByText("Alice")).toBeTruthy();
+    expect(screen.queryByText("Bob")).toBeNull();
+    // A label without direct/via is still access, so Carol stays listed.
+    expect(screen.getByText("Carol")).toBeTruthy();
+    expect(screen.getByText("no members listed")).toBeTruthy();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /Alpha Members/ }),
+    );
+    expect(await screen.findByText("Bob")).toBeTruthy();
+    expect(
+      screen.getByRole("img", { name: "Also has direct access" }),
+    ).toBeTruthy();
+    expect(screen.queryByText("also direct")).toBeNull();
+  });
+
+  it("expands a group and explains a memberless group from the keyboard", async () => {
+    const user = userEvent.setup();
+    serveGroupedFile();
+
+    const button = await screen.findByRole(
+      "button",
+      { name: /Alpha Members/ },
+      { timeout: 5000 },
+    );
+    // The disclosure button is the only focus target in its row.
+    expect(button.querySelector("[tabindex]")).toBeNull();
+    for (let i = 0; i < 50 && document.activeElement !== button; i++) {
+      await user.tab();
+    }
+    expect(document.activeElement).toBe(button);
+    expect((await screen.findByRole("tooltip")).textContent).toBe(
+      `7 · ${members}`,
+    );
+    await user.keyboard("{Enter}");
+    expect(await screen.findByText("Bob")).toBeTruthy();
+    // The arrow rotates on aria-expanded: the tooltip overwrites data-state.
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+
+    const badge = screen.getByText("no members listed");
+    for (let i = 0; i < 50 && document.activeElement !== badge; i++) {
+      await user.tab();
+    }
+    expect(document.activeElement).toBe(badge);
+    expect((await screen.findByRole("tooltip")).textContent).toMatch(
+      /may be empty/,
+    );
   });
 
   it("opens an entry's identifier tooltip from the keyboard", async () => {

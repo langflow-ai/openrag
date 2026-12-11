@@ -68,7 +68,9 @@ async def ingest_endpoint(
 
     `filter_ids` (repeat the field for several) adds each ingested document to
     those saved knowledge filters when the task completes. An unknown filter,
-    or one the caller can't edit, is rejected before a task is created.
+    or one the caller can't edit, is rejected before a task is created. It
+    requires `OPENRAG_FILTER_COLLECTIONS_ENABLED=true`; while that flag is off,
+    a request with `filter_ids` is rejected with 400.
     """
     return await upload_ingest_router(
         request=request,

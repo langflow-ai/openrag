@@ -74,6 +74,7 @@ export function KnowledgeDateRangeFilter() {
       value={dateRange}
       onChange={setDateRange}
       facetFilters={parsedFilterData?.filters}
+      filterId={parsedFilterData?.filterId}
       savedRange={effectiveDateRange}
     />
   );
@@ -220,6 +221,8 @@ export interface DateRangePickerProps {
     owners?: string[];
     connector_types?: string[];
   };
+  /** Saved filter to scope the counts by, so collection filters count only their members. */
+  filterId?: string;
   /**
    * Bounds + timezone context behind `value`. While the user has not edited the
    * range, upload counts use this timezone so they agree with retrieval.
@@ -236,6 +239,7 @@ export function DateRangePicker({
   value: dateRange,
   onChange,
   facetFilters,
+  filterId,
   savedRange,
 }: DateRangePickerProps) {
   const [open, setOpen] = useState(false);
@@ -260,7 +264,7 @@ export function DateRangePicker({
   // window that includes its exact bounds; edits switch to the viewer's zone.
   const windowStartISO = toLocalDayStartISOString(windowStart);
   const windowEndISO = toLocalDayEndISOString(today);
-  const { data: histogram } = useUploadHistogram(
+  const { data, isPlaceholderData } = useUploadHistogram(
     {
       start: countInSavedZone
         ? earlierInstant(windowStartISO, savedRange?.createdAfter)
@@ -273,9 +277,13 @@ export function DateRangePicker({
       mimetype: filterValues(facetFilters?.document_types),
       owner: filterValues(facetFilters?.owners),
       dataSources: filterValues(facetFilters?.data_sources),
+      filterId,
     },
     { enabled: open },
   );
+  // Placeholder data belongs to the previous request (another window or
+  // filter), so its counts would be wrong here; show none until this one lands.
+  const histogram = isPlaceholderData ? undefined : data;
   const days = histogram?.days ?? EMPTY_DAYS;
 
   const handleOpenChange = (next: boolean) => {

@@ -100,6 +100,24 @@ describe("useGetSearchQuery", () => {
       expect(seen.payload).toMatchObject({ query: "*", limit: 10000 });
     });
 
+    it("sends the saved filter's id so the server resolves its full scope", async () => {
+      const seen = serveSearch({ results: [] });
+
+      await runSearch("contract", queryData({ filterId: "legal" }));
+
+      // Regression (MF-63): a collection filter's `labels` condition is not
+      // in the inline filters, so without filter_id search ignored membership.
+      expect(seen.payload?.filter_id).toBe("legal");
+    });
+
+    it("sends no filter id for query data that isn't a saved filter", async () => {
+      const seen = serveSearch({ results: [] });
+
+      await runSearch("contract", queryData());
+
+      expect(seen.payload).not.toHaveProperty("filter_id");
+    });
+
     it("uses queryData.query when the query argument is empty", async () => {
       const seen = serveSearch({ results: [] });
 

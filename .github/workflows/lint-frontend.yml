@@ -31,6 +31,22 @@ jobs:
         working-directory: frontend
         run: npm run lint
 
+  i18n-keys:
+    name: i18n keys
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: frontend/.nvmrc
+
+      # The script has no dependencies, so no npm ci is needed.
+      - name: Check translation keys
+        working-directory: frontend
+        run: npm run i18n:check
+
   typecheck:
     name: TypeScript type check
     runs-on: ubuntu-latest
