@@ -413,7 +413,7 @@ async def test_shared_does_not_stand_in_for_the_permission(monkeypatch):
     assert query == build_owned_filename_query("report.pdf", "user-123")
 
 
-def _same_source_env(monkeypatch, *, visible_chunks: list[str], labels: list[str] = ()):
+def _same_source_env(monkeypatch, *, visible_chunks: list[str], labels: tuple[str, ...] = ()):
     """User client that reports ``visible_chunks`` for the same-source query and
     ``labels`` as their filter memberships; admin client for writes/refresh."""
     from types import SimpleNamespace
@@ -448,7 +448,7 @@ async def test_same_source_replace_reaches_another_users_copy(monkeypatch):
     from models.processors import TaskProcessor
 
     user_client, admin_client = _same_source_env(
-        monkeypatch, visible_chunks=["a-chunk"], labels=["filter-1"]
+        monkeypatch, visible_chunks=["a-chunk"], labels=("filter-1",)
     )
     processor = TaskProcessor()
     processor.check_filename_exists = AsyncMock(return_value=True)
