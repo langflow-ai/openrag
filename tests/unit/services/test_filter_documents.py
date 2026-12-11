@@ -1,0 +1,313 @@
+"""Adding documents to a filter, or removing them, after ingestion (MF-61)."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from services import collection_membership
+from services.collection_membership import (
+    CollectionConditionError,
+    collection_label,
+    update_filter_documents,
+)
+
+LABEL = collection_label("f1")
+
+
+def _matches(query: dict, chunk: dict) -> bool:
+    """Enough of the OpenSearch query DSL for the queries the module builds."""
+    if "bool" in query:
+        clause = query["bool"]
+        if not all(_matches(q, chunk) for q in clause.get("filter", [])):
+            return False
+        must_not = clause.get("must_not")
+        if must_not is not None:
+            must_not = must_not if isinstance(must_not, list) else [must_not]
+            if any(_matches(q, chunk) for q in must_not):
+                return False
+        should = clause.get("should")
+        if should:
+            needed = clause.get("minimum_should_match", 1)
+            return sum(_matches(q, chunk) for q in should) >= needed
+        return True
+    if "term" in query:
+        ((field, value),) = query["term"].items()
+        return chunk.get(field) == value
+    if "terms" in query:
+        ((field, values),) = query["terms"].items()
+        return chunk.get(field) in values
+    if "exists" in query:
+        return query["exists"]["field"] in chunk
+    raise AssertionError(f"unsupported query clause: {query}")
+
+
+class _FakeOpenSearch:
+    """A chunk store and the knowledge_filters index, with sequence numbers."""
+
+    def __init__(self, chunks: list[dict], filters: dict[str, dict] | None = None):
+        self.chunks = chunks
+        self.filters = filters if filters is not None else {"f1": {"query_data": "{}"}}
+        self.seq_no = dict.fromkeys(self.filters, 0)
+        self.ubq_calls: list[dict] = []
+        self.filter_updates: list[tuple[str, dict]] = []
+        # Responses to return instead of running the script, in order.
+        self.forced: list[dict | Exception] = []
+
+    async def update_by_query(self, index, body, **kwargs):
+        self.ubq_calls.append({"index": index, "body": body, **kwargs})
+        if self.forced:
+            forced = self.forced.pop(0)
+            if isinstance(forced, Exception):
+                raise forced
+            return forced
+        script = body["script"]
+        labels = script["params"]["labels"]
+        removing = script["source"] == collection_membership._REMOVE_LABELS_SCRIPT
+        total = updated = 0
+        for chunk in self.chunks:
+            if not _matches(body["query"], chunk):
+                continue
+            total += 1
+            current = list(chunk.get("labels") or [])
+            if removing:
+                new = [label for label in current if label not in labels]
+            else:
+                new = current + [label for label in labels if label not in current]
+            if new != current:
+                chunk["labels"] = new
+                updated += 1
+        return {
+            "total": total,
+            "updated": updated,
+            "noops": total - updated,
+            "version_conflicts": 0,
+            "failures": [],
+        }
+
+    async def get(self, index, id):
+        assert index == "knowledge_filters"
+        if id not in self.filters:
+            return {"found": False}
+        return {
+            "found": True,
+            "_source": dict(self.filters[id]),
+            "_seq_no": self.seq_no[id],
+            "_primary_term": 1,
+        }
+
+    async def update(self, index, id, body, if_seq_no=None, if_primary_term=None, **kwargs):
+        self.filter_updates.append((id, body["doc"]))
+        self.filters[id] = {**self.filters[id], **body["doc"]}
+        self.seq_no[id] += 1
+        return {"result": "updated"}
+
+
+def _chunk(document_id, filename, owner="user-1", labels=None):
+    chunk = {"document_id": document_id, "filename": filename, "owner": owner}
+    if labels is not None:
+        chunk["labels"] = list(labels)
+    if owner is None:
+        del chunk["owner"]
+    return chunk
+
+
+@pytest.fixture
+def install(monkeypatch):
+    invalidations: list[bool] = []
+    monkeypatch.setattr(
+        "services.search_cache.invalidate_corpus_caches", lambda: invalidations.append(True)
+    )
+
+    def _install(fake):
+        monkeypatch.setattr("config.settings.clients", SimpleNamespace(opensearch=fake))
+        monkeypatch.setattr("config.settings.get_index_name", lambda: "documents")
+        return invalidations
+
+    return _install
+
+
+def _labels_condition(fake, filter_id="f1"):
+    query_data = json.loads(fake.filters[filter_id].get("query_data") or "{}")
+    return (query_data.get("filters") or {}).get("labels")
+
+
+@pytest.mark.asyncio
+async def test_add_labels_the_document_and_writes_the_filter_condition(install):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf"), _chunk("doc-a", "a.pdf")])
+    invalidations = install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert result == {"updated": ["doc-a"], "unchanged": [], "not_found": [], "failed": []}
+    assert all(chunk["labels"] == [LABEL] for chunk in fake.chunks)
+    assert _labels_condition(fake) == [LABEL]
+    assert fake.ubq_calls[0]["index"] == "documents"
+    assert fake.ubq_calls[0]["refresh"] is True
+    assert invalidations
+
+
+@pytest.mark.asyncio
+async def test_documents_resolve_by_filename_and_its_aliases(install):
+    fake = _FakeOpenSearch([_chunk("doc-a", "notes.md"), _chunk("doc-b", "b.pdf")])
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["notes.txt"], "user-1")
+
+    assert result["updated"] == ["notes.txt"]
+    assert fake.chunks[0]["labels"] == [LABEL]
+    assert "labels" not in fake.chunks[1]
+
+
+@pytest.mark.asyncio
+async def test_adding_again_is_unchanged_and_writes_nothing_new(install):
+    fake = _FakeOpenSearch(
+        [_chunk("doc-a", "a.pdf", labels=[LABEL])],
+        {"f1": {"query_data": json.dumps({"filters": {"labels": [LABEL]}})}},
+    )
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert result["unchanged"] == ["doc-a"]
+    assert result["updated"] == []
+    assert fake.chunks[0]["labels"] == [LABEL]
+    assert fake.filter_updates == []
+
+
+@pytest.mark.asyncio
+async def test_unknown_documents_are_not_found_and_leave_the_filter_alone(install):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf")])
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["missing.pdf"], "user-1")
+
+    assert result == {"updated": [], "unchanged": [], "not_found": ["missing.pdf"], "failed": []}
+    assert fake.filter_updates == []
+
+
+@pytest.mark.asyncio
+async def test_only_the_callers_own_chunks_change(install):
+    fake = _FakeOpenSearch(
+        [
+            _chunk("doc-a", "a.pdf", owner="user-1"),
+            _chunk("doc-a", "a.pdf", owner="user-2"),
+            _chunk("doc-b", "b.pdf", owner="user-2"),
+        ]
+    )
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["a.pdf", "doc-b"], "user-1")
+
+    assert result["updated"] == ["a.pdf"]
+    assert result["not_found"] == ["doc-b"]
+    assert fake.chunks[0]["labels"] == [LABEL]
+    assert "labels" not in fake.chunks[1]
+    assert "labels" not in fake.chunks[2]
+
+
+@pytest.mark.asyncio
+async def test_anonymous_caller_owns_ownerless_chunks(install):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf", owner=None)])
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a"], None)
+
+    assert result["updated"] == ["doc-a"]
+
+
+@pytest.mark.asyncio
+async def test_remove_takes_the_label_off_and_keeps_others(install):
+    other = collection_label("f2")
+    fake = _FakeOpenSearch(
+        [_chunk("doc-a", "a.pdf", labels=[LABEL, other])],
+        {"f1": {"query_data": json.dumps({"filters": {"labels": [LABEL]}})}},
+    )
+    invalidations = install(fake)
+
+    result = await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
+
+    assert result["updated"] == ["doc-a"]
+    assert fake.chunks[0]["labels"] == [other]
+    # The condition stays, so an emptied filter matches nothing rather than everything.
+    assert _labels_condition(fake) == [LABEL]
+    assert fake.filter_updates == []
+    assert invalidations
+
+
+@pytest.mark.asyncio
+async def test_removing_a_non_member_does_nothing(install):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf")])
+    invalidations = install(fake)
+
+    result = await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
+
+    assert result["unchanged"] == ["doc-a"]
+    assert "labels" not in fake.chunks[0]
+    assert fake.filter_updates == []
+    assert not invalidations
+
+
+@pytest.mark.asyncio
+async def test_version_conflicts_are_retried(install):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf")])
+    fake.forced = [{"total": 2, "updated": 1, "noops": 0, "version_conflicts": 1, "failures": []}]
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert result["updated"] == ["doc-a"]
+    assert len(fake.ubq_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_is_reported_and_the_rest_still_apply(install):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf"), _chunk("doc-b", "b.pdf")])
+    fake.forced = [RuntimeError("boom")]
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a", "doc-b"], "user-1")
+
+    assert result["failed"] == ["doc-a"]
+    assert result["updated"] == ["doc-b"]
+    assert _labels_condition(fake) == [LABEL]
+
+
+@pytest.mark.asyncio
+async def test_persistent_conflicts_are_reported_as_failed(install):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf")])
+    conflicted = {"total": 1, "updated": 0, "noops": 0, "version_conflicts": 1, "failures": []}
+    fake.forced = [conflicted] * collection_membership._MAX_WRITE_ATTEMPTS
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert result["failed"] == ["doc-a"]
+    assert fake.filter_updates == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_condition_write_raises_with_the_results(install, monkeypatch):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf")])
+    install(fake)
+
+    async def broken(os_client, filter_id):
+        raise RuntimeError("condition write failed")
+
+    monkeypatch.setattr(collection_membership, "_ensure_filter_condition", broken)
+
+    with pytest.raises(CollectionConditionError) as excinfo:
+        await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert excinfo.value.result["updated"] == ["doc-a"]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_and_blank_entries_are_dropped(install):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf")])
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a", " doc-a ", ""], "user-1")
+
+    assert result["updated"] == ["doc-a"]
+    assert len(fake.ubq_calls) == 1
