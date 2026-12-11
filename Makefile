@@ -117,7 +117,7 @@ endef
        test test-unit test-customer-connectors test-integration test-ci test-ci-local test-ci-suite test-sdk test-os-jwt lint \
        eval-validate eval-check eval-cleanup eval-run eval-answers eval-baseline eval-compare eval-scores \
        ci-build-images ci-save-images \
-       backend frontend docling docling-stop install-be install-fe build-be build-fe build-os build-lf logs-be logs-fe logs-lf logs-os \
+       backend backend-sharepoint-onprem sharepoint-onprem-requirements frontend docling docling-stop install-be install-fe build-be build-fe build-os build-lf logs-be logs-fe logs-lf logs-os \
        shell-be shell-lf shell-os restart status health db-reset clear-os-data flow-upload setup factory-reset \
        dev-branch dev-branch-cpu dev-branch-local dev-branch-local-cpu build-langflow-dev stop-dev clean-dev logs-dev logs-lf-dev shell-lf-dev restart-dev status-dev \
        ensure-langflow-data ensure-backend-volumes
@@ -863,6 +863,21 @@ backend-sharepoint-onprem: ## Run host backend with the opt-in SharePoint Server
 	@$(call fix_backend_volume_ownership)
 	OPENRAG_CONNECTOR_PLUGINS=sharepoint_onprem uv run --frozen \
 		--with-editable ./customer_connectors/sharepoint_onprem python src/main.py
+
+sharepoint-onprem-requirements: ## Regenerate the hash-pinned image requirements of the SharePoint Server NTLM package
+	@echo "$(YELLOW)Compiling customer_connectors/sharepoint_onprem/requirements.txt...$(NC)"
+	@# Resolve against uv.lock's pins, then emit only what the lock does not already
+	@# install: shared packages (requests, cryptography, ...) stay owned by uv.lock,
+	@# so a CVE bump there is never undone by a stale pin here. Dockerfile.backend
+	@# installs this file with --require-hashes --no-deps.
+	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+	uv export --frozen --all-extras --no-hashes --no-emit-project --no-header \
+		--no-annotate --format requirements-txt > "$$tmp/constraints.txt" && \
+	skip=$$(sed -n 's/^\([A-Za-z0-9_.-]*\)==.*/--no-emit-package \1/p' "$$tmp/constraints.txt") && \
+	uv pip compile customer_connectors/sharepoint_onprem/pyproject.toml \
+		-c "$$tmp/constraints.txt" --universal --python-version 3.13 --generate-hashes \
+		--custom-compile-command "make sharepoint-onprem-requirements" \
+		-q $$skip -o customer_connectors/sharepoint_onprem/requirements.txt
 
 frontend: ## Run frontend locally
 	@echo "$(YELLOW)Starting frontend locally at $(FRONTEND_LOCAL_URL)...$(NC)"
