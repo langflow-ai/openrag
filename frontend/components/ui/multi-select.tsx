@@ -1,6 +1,7 @@
 "use client";
 
 import { Check, ChevronDown } from "lucide-react";
+import { useTranslations } from "next-intl";
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -44,21 +45,30 @@ interface MultiSelectProps {
    * chosen, instead of showing a bare count. 0 always shows the count.
    */
   inlineLabelLimit?: number;
+  /**
+   * Trigger text when more options are selected than `inlineLabelLimit`
+   * names, e.g. `(count) => t("sourcesSelected", { count })`. Defaults to
+   * "{count} selected".
+   */
+  selectedCountLabel?: (count: number) => string;
 }
 
 export function MultiSelect({
   options,
   value,
   onValueChange,
-  placeholder = "Select items...",
+  placeholder,
   className,
   maxSelection,
-  searchPlaceholder = "Search options...",
+  searchPlaceholder,
   showAllOption = true,
-  allOptionLabel = "All",
+  allOptionLabel,
   disabled = false,
   inlineLabelLimit = 0,
+  selectedCountLabel,
 }: MultiSelectProps) {
+  const t = useTranslations("app.multiSelect");
+  const tCommon = useTranslations("common");
   const [open, setOpen] = React.useState(false);
   const [searchValue, setSearchValue] = React.useState("");
   const listboxId = React.useId();
@@ -103,11 +113,11 @@ export function MultiSelect({
 
   const getDisplayText = () => {
     if (isAllSelected) {
-      return allOptionLabel;
+      return allOptionLabel ?? tCommon("all");
     }
 
     if (safeValue.length === 0) {
-      return placeholder;
+      return placeholder ?? t("placeholder");
     }
 
     // A short selection reads better named than counted: "English, Japanese"
@@ -122,12 +132,9 @@ export function MultiSelect({
         .join(", ");
     }
 
-    // Extract the noun from placeholder (e.g., "Select data sources..." -> "data sources")
-    const noun = placeholder
-      .toLowerCase()
-      .replace("select ", "")
-      .replace("...", "");
-    return `${safeValue.length} ${noun}`;
+    return selectedCountLabel
+      ? selectedCountLabel(safeValue.length)
+      : t("selectedCount", { count: safeValue.length });
   };
 
   return (
@@ -152,11 +159,11 @@ export function MultiSelect({
       >
         <Command shouldFilter={false}>
           <CommandInput
-            placeholder={searchPlaceholder}
+            placeholder={searchPlaceholder ?? t("searchPlaceholder")}
             value={searchValue}
             onValueChange={setSearchValue}
           />
-          <CommandEmpty>No items found.</CommandEmpty>
+          <CommandEmpty>{t("empty")}</CommandEmpty>
           <CommandGroup id={listboxId}>
             <ScrollArea className="max-h-64">
               {showAllOption && (
@@ -166,7 +173,7 @@ export function MultiSelect({
                   className="cursor-pointer"
                 >
                   <span className="flex-1 truncate min-w-0">
-                    {allOptionLabel}
+                    {allOptionLabel ?? tCommon("all")}
                   </span>
                   <Check
                     className={cn(

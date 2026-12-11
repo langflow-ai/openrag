@@ -2,6 +2,7 @@
 
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { EvCharger, RefreshCw, XCircle } from "lucide-react";
+import { useFormatter, useTranslations } from "next-intl";
 import { useLayoutEffect, useState } from "react";
 import {
   type ComponentStatus,
@@ -92,6 +93,9 @@ export function ConsoleStatusPanel({
     refetch,
     dataUpdatedAt,
   } = useConsoleStatusQuery();
+  const t = useTranslations("app.consoleStatus");
+  const tProviders = useTranslations("app.consoleStatus.providers");
+  const format = useFormatter();
 
   // Same cache as the provider-health banner — no extra round-trip.
   const {
@@ -106,14 +110,17 @@ export function ConsoleStatusPanel({
     ? data.components
     : [];
   const components = providerHealth
-    ? [...backendComponents, providerHealthToComponent(providerHealth)]
+    ? [
+        ...backendComponents,
+        providerHealthToComponent(providerHealth, tProviders),
+      ]
     : backendComponents;
 
   const counts = countByState(components);
   const isRefreshing = isFetching || isProviderFetching;
   const lastUpdatedAt = Math.max(dataUpdatedAt, providerUpdatedAt);
   const lastUpdated = lastUpdatedAt
-    ? new Date(lastUpdatedAt).toLocaleTimeString()
+    ? format.dateTime(new Date(lastUpdatedAt), "time")
     : null;
 
   const chromeBottom = useTopChromeBottom();
@@ -177,7 +184,7 @@ export function ConsoleStatusPanel({
             <div className="flex items-center gap-2">
               <EvCharger size={15} className="text-zinc-400" />
               <DialogTitle className="text-sm font-semibold text-zinc-100">
-                Console Status
+                {t("title")}
               </DialogTitle>
               {isRefreshing && (
                 <RefreshCw size={12} className="text-zinc-500 animate-spin" />
@@ -187,7 +194,7 @@ export function ConsoleStatusPanel({
               type="button"
               onClick={onClose}
               className="text-zinc-500 hover:text-zinc-300 transition-colors p-1 rounded hover:bg-zinc-700/50"
-              aria-label="Close console status"
+              aria-label={t("close")}
             >
               <XCircle size={16} />
             </button>
@@ -196,22 +203,22 @@ export function ConsoleStatusPanel({
           <div className="flex-1 overflow-y-auto scrollbar-hide px-4 py-3 space-y-3">
             <div className="grid grid-cols-4 gap-2">
               <SummaryCard
-                label="Healthy"
+                label={t("states.healthy")}
                 count={counts.healthy}
                 state="healthy"
               />
               <SummaryCard
-                label="Degraded"
+                label={t("states.degraded")}
                 count={counts.degraded}
                 state="degraded"
               />
               <SummaryCard
-                label="Unhealthy"
+                label={t("states.unhealthy")}
                 count={counts.unhealthy}
                 state="unhealthy"
               />
               <SummaryCard
-                label="Unknown"
+                label={t("states.unknown")}
                 count={counts.unknown}
                 state="unknown"
               />
@@ -219,9 +226,7 @@ export function ConsoleStatusPanel({
 
             {isError && (
               <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-3 text-sm text-red-400">
-                {error instanceof Error
-                  ? error.message
-                  : "Failed to load status."}
+                {error instanceof Error ? error.message : t("loadFailed")}
               </div>
             )}
 
@@ -236,7 +241,7 @@ export function ConsoleStatusPanel({
               </div>
             ) : components.length === 0 ? (
               <p className="text-xs text-zinc-500 text-center py-6">
-                No components returned by status API.
+                {t("noComponents")}
               </p>
             ) : (
               <div className="space-y-2">
@@ -249,7 +254,9 @@ export function ConsoleStatusPanel({
 
           <div className="shrink-0 flex items-center justify-between px-4 py-2.5 border-t border-zinc-700/60">
             <span className="text-xs text-zinc-500">
-              {lastUpdated ? `Last updated: ${lastUpdated}` : "Loading…"}
+              {lastUpdated
+                ? t("lastUpdated", { time: lastUpdated })
+                : t("loading")}
             </span>
             <button
               type="button"
@@ -267,7 +274,7 @@ export function ConsoleStatusPanel({
                 size={11}
                 className={cn(isRefreshing && "animate-spin")}
               />
-              Refresh All
+              {t("refreshAll")}
             </button>
           </div>
         </DialogPrimitive.Content>

@@ -2,13 +2,27 @@
 
 import { Loader2 } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { Suspense, useEffect } from "react";
 import GoogleLogo from "@/components/icons/google-logo";
 import Logo from "@/components/icons/openrag-logo";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/contexts/auth-context";
 
+function LoginLoading() {
+  const tCommon = useTranslations("common");
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-background">
+      <div className="flex flex-col items-center gap-4">
+        <Loader2 className="h-8 w-8 animate-spin" />
+        <p className="text-muted-foreground">{tCommon("loading")}</p>
+      </div>
+    </div>
+  );
+}
+
 function LoginPageContent() {
+  const t = useTranslations("app.login");
   const { isLoading, isAuthenticated, isNoAuthMode, isIbmAuthMode, login } =
     useAuth();
   const router = useRouter();
@@ -30,14 +44,7 @@ function LoginPageContent() {
   ]);
 
   if (isLoading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-background">
-        <div className="flex flex-col items-center gap-4">
-          <Loader2 className="h-8 w-8 animate-spin" />
-          <p className="text-muted-foreground">Loading...</p>
-        </div>
-      </div>
-    );
+    return <LoginLoading />;
   }
 
   if (isAuthenticated || isNoAuthMode || isIbmAuthMode) {
@@ -49,12 +56,10 @@ function LoginPageContent() {
       <div className="flex flex-col items-center justify-center gap-4 z-10 ">
         <Logo className="fill-primary" width={50} height={40} />
         <div className="flex flex-col items-center justify-center gap-16">
-          <h1 className="text-2xl font-medium font-chivo">
-            Welcome to OpenRAG
-          </h1>
+          <h1 className="text-2xl font-medium font-chivo">{t("welcome")}</h1>
           <Button onClick={login} className="w-80 gap-1.5" size="lg">
             <GoogleLogo className="h-4 w-4" />
-            Continue with Google
+            {t("continueWithGoogle")}
           </Button>
         </div>
       </div>
@@ -64,16 +69,7 @@ function LoginPageContent() {
 
 export default function LoginPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="min-h-screen flex items-center justify-center bg-background">
-          <div className="flex flex-col items-center gap-4">
-            <Loader2 className="h-8 w-8 animate-spin" />
-            <p className="text-muted-foreground">Loading...</p>
-          </div>
-        </div>
-      }
-    >
+    <Suspense fallback={<LoginLoading />}>
       <LoginPageContent />
     </Suspense>
   );

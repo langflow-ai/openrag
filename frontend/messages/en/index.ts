@@ -3,6 +3,7 @@
 // different feature areas edit different files. Other locales mirror these
 // file names under messages/<locale>/ and need no index: i18n/load-messages.ts
 // loads whichever of their files exist and fills the rest from English.
+import app from "./app.json";
 import chat from "./chat.json";
 import common from "./common.json";
 import documentAccess from "./documentAccess.json";
@@ -14,6 +15,7 @@ import tasks from "./tasks.json";
 import userNav from "./userNav.json";
 
 const en = {
+  app,
   chat,
   common,
   documentAccess,

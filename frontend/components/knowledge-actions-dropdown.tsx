@@ -30,7 +30,7 @@ import {
 import { useTask } from "@/contexts/task-context";
 import { usePermissions } from "@/hooks/use-permissions";
 import { trackButton } from "@/lib/analytics";
-import { formatFilesToDelete } from "@/lib/format-files-to-delete";
+import { FilesToDeleteList } from "@/lib/format-files-to-delete";
 import { DeleteConfirmationDialog } from "./delete-confirmation-dialog";
 import { RequirePermission } from "./require-permission";
 import { SyncConfirmDialog } from "./sync-confirm-dialog";
@@ -90,7 +90,9 @@ export const KnowledgeActionsDropdown = ({
       await refreshTasks();
       if ((result.deleted_chunks || 0) > 0) {
         toast.success("Successfully deleted document", {
-          description: formatFilesToDelete([{ filename }], 1),
+          description: (
+            <FilesToDeleteList files={[{ filename }]} maxVisible={1} />
+          ),
         });
       } else {
         toast.warning(
@@ -341,7 +343,7 @@ export const KnowledgeActionsDropdown = ({
         ) : (
           <>
             <p className="my-2">Document to be deleted:</p>
-            {formatFilesToDelete([{ filename }])}
+            <FilesToDeleteList files={[{ filename }]} />
           </>
         )}
       </DeleteConfirmationDialog>

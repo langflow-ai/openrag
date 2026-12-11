@@ -1,6 +1,6 @@
-import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { renderWithProviders, screen } from "@/test-utils/render";
 import { ConsoleStatusButton } from "./button";
 
 vi.mock("@/hooks/use-narrow-layout", () => ({
@@ -14,7 +14,7 @@ describe("ConsoleStatusButton", () => {
     const user = userEvent.setup();
     const handleClick = vi.fn();
 
-    render(
+    renderWithProviders(
       <ConsoleStatusButton
         onClick={handleClick}
         isOpen={false}
@@ -33,7 +33,7 @@ describe("ConsoleStatusButton", () => {
   it("renders in narrow mode with unhealthy status dot", () => {
     vi.mocked(useNarrowLayout).mockReturnValue(true);
 
-    render(
+    renderWithProviders(
       <ConsoleStatusButton
         onClick={() => {}}
         isOpen={true}
