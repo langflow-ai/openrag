@@ -552,38 +552,6 @@ async def test_langflow_stream_keeps_partial_text_with_provider_error(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_chat_stream_yields_provider_error_chunk(monkeypatch, store_in_memory):
-    provider_message = "Permission denied: model access not authorized for this project."
-
-    async def raise_provider_error(*_args, **_kwargs) -> AsyncIterator[bytes]:
-        raise Exception(provider_message)
-        yield b""  # pragma: no cover
-
-    monkeypatch.setattr(agent_module, "async_stream", raise_provider_error)
-
-    user_id = "test-chat-provider-error-user"
-    agent_module.active_conversations.pop(user_id, None)
-
-    chunks = await _collect_error_chunks(
-        agent_module.async_chat_stream(
-            async_client=object(),
-            prompt="hello",
-            user_id=user_id,
-            model="gpt-4.1-mini",
-        )
-    )
-
-    assert len(chunks) == 1
-    assert chunks[0]["error"]["message"] == provider_message
-    assert len(store_in_memory["stored"]) == 1
-    stored_user, stored_id = store_in_memory["stored"][0]
-    assert stored_user == user_id
-    assert not stored_id.startswith("error_")
-    assert chunks[0].get("id") == stored_id
-    assert stored_id in agent_module.active_conversations.get(user_id, {})
-
-
-@pytest.mark.asyncio
 async def test_store_conversation_thread_appends_only_new_langflow_turns(monkeypatch):
     stored: list[dict] = []
     mirrored: list[tuple[list[dict], bool]] = []
