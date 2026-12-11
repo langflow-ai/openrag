@@ -303,14 +303,14 @@ describe("Navigation delete toasts", () => {
       { handlers: [http.delete("/api/sessions", response)] },
     );
 
-    await user.click(screen.getByTestId("chat-select-toggle"));
+    await user.click(screen.getByRole("button", { name: "Select" }));
     expect(screen.getByText("2 chats")).toBeInTheDocument();
     await user.click(
       screen.getByRole("checkbox", { name: "Select all conversations" }),
     );
     expect(screen.getByText("2 selected")).toBeInTheDocument();
     expect(screen.getByText("of 2")).toBeInTheDocument();
-    await user.click(screen.getByTestId("bulk-delete-confirm"));
+    await user.click(screen.getByRole("button", { name: "Delete 2 chats" }));
   }
 
   it("counts bulk-deleted conversations", async () => {
