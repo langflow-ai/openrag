@@ -73,6 +73,13 @@ DUPLICATE_SKIP_ACTIONS = ("skip", "skip_in_flight", "skip_not_permitted")
 DUPLICATE_NOT_PERMITTED_WARNING = (
     "A file with this name already exists and you do not have permission to replace it."
 )
+# Connectors whose file ids cannot collide across sources: Graph and Google
+# Drive ids are globally unique, and SharePoint on-prem ids carry the server
+# origin. A bucket id is only "bucket::key", the same on two endpoints, so a
+# replace matched by it could delete an unrelated file another user indexed.
+CROSS_OWNER_REPLACE_CONNECTOR_TYPES = frozenset(
+    {"sharepoint", "onedrive", "google_drive", "sharepoint_onprem"}
+)
 DUPLICATE_CONTENT_WARNING = (
     "Identical content already exists in the knowledge base under a different filename."
 )
@@ -1636,6 +1643,7 @@ class ConnectorFileProcessor(TaskProcessor):
             # The replacement is indexed with this ACL, so a fallback would
             # take the other user's copy away from its original readers.
             acl_read = document.acl is not None and not document.acl.read_failed
+            unique_id = connector_type in CROSS_OWNER_REPLACE_CONNECTOR_TYPES
             if self.allow_any_delete and not acl_read:
                 logger.warning(
                     "Source permissions could not be read; not replacing other users' copies",
@@ -1653,7 +1661,9 @@ class ConnectorFileProcessor(TaskProcessor):
                 allow_anonymous_delete=self.allow_anonymous_delete,
                 file_task=file_task,
                 same_source=(
-                    (document.id, connector_type) if self.allow_any_delete and acl_read else None
+                    (document.id, connector_type)
+                    if self.allow_any_delete and acl_read and unique_id
+                    else None
                 ),
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:

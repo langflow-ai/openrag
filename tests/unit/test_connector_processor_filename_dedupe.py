@@ -364,7 +364,11 @@ async def test_connector_processor_proceeds_when_filename_absent(monkeypatch):
     mock_process.assert_awaited_once()
 
 
-def _wire_delete_any_sync(processor: ConnectorFileProcessor, document: ConnectorDocument):
+def _wire_delete_any_sync(
+    processor: ConnectorFileProcessor,
+    document: ConnectorDocument,
+    connector_type: str = "sharepoint",
+):
     """Another user already indexed this source file, and its ACL shares it
     with the syncing user."""
     opensearch_client = AsyncMock()
@@ -398,7 +402,7 @@ def _wire_delete_any_sync(processor: ConnectorFileProcessor, document: Connector
     connector.get_file_content = AsyncMock(return_value=document)
     processor.connector_service.get_connector = AsyncMock(return_value=connector)
     connection = MagicMock()
-    connection.connector_type = "sharepoint"
+    connection.connector_type = connector_type
     processor.connector_service.connection_manager = MagicMock()
     processor.connector_service.connection_manager.get_connection = AsyncMock(
         return_value=connection
@@ -449,6 +453,31 @@ async def test_delete_any_sync_keeps_another_users_copy_when_source_acl_read_fai
     document = _make_document()
     document.acl = DocumentACL(read_failed=True)
     _wire_delete_any_sync(processor, document)
+
+    file_task = _make_file_task()
+    upload_task = _make_upload_task()
+    with patch.object(processor, "process_document_standard", new=AsyncMock()) as mock_process:
+        await processor.process_item(upload_task, "file-id-1", file_task)
+
+    assert file_task.status == TaskStatus.SKIPPED
+    assert file_task.result["warning"] == (
+        "A file with this name already exists and you do not have permission to replace it."
+    )
+    backend_write_client.delete.assert_not_awaited()
+    mock_process.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_any_bucket_sync_cannot_replace_another_users_copy(
+    monkeypatch, backend_write_client
+):
+    """A bucket file id is only "bucket::key", so the same id on another
+    endpoint is a different file and must not replace another user's copy."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    processor.allow_any_delete = True
+    document = _make_document()
+    _wire_delete_any_sync(processor, document, connector_type="aws_s3")
 
     file_task = _make_file_task()
     upload_task = _make_upload_task()
