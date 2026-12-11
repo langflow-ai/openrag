@@ -84,23 +84,81 @@ kubectl cp migrate_secret_key.py <REPLACE_WITH_OPENRAG_LF_POD_NAME>:/app/langflo
 
 Step 7 rewrites encrypted values in place. The old key alone cannot undo a partial or incorrect migration, so take a consistent copy of the database first. Do not proceed to step 6 until the backup is verified.
 
-In the pod shell. The copy uses the SQLite online backup API, which is safe while Langflow is running (a plain `cp` of a live SQLite file is not). The backup is written to the same persistent volume as the database, because `/tmp` is lost if the pod restarts. It is created with mode 600 because it contains the encrypted secrets:
+### 5.1 Install the `sqlite3` command on the pod (if it is missing)
+
+The Langflow image has no `sqlite3` command, and the container user cannot install packages, so `microdnf install` alone does not work. Instead, download the RPM into a cache directory under `/tmp` and extract the one binary from it. The image has no `cpio` tool, so a short Python script unpacks the archive.
+
+In the pod shell. First check that the pod is x86_64 (the commands below fetch the matching package), and whether `sqlite3` already exists:
+
+```
+uname -m
+command -v sqlite3 || echo "sqlite3 not installed"
+```
+
+If `sqlite3` is already installed, use it in place of `/tmp/sqlite3` below and skip the rest of this section. Otherwise:
+
+```
+mkdir -p /tmp/yum-cache
+microdnf --setopt=cachedir=/tmp/yum-cache install -y sqlite
+```
+
+The install itself may fail because the user is not root. That is fine: all you need is the downloaded RPM. Check that it is there, then extract the binary:
+
+```
+RPM=$(find /tmp/yum-cache -name 'sqlite-3*.rpm' | head -n 1)
+echo "$RPM"
+rpm2cpio "$RPM" > /tmp/sqlite.cpio
+
+python3 - <<'PY'
+import os
+
+with open("/tmp/sqlite.cpio", "rb") as f:
+    while True:
+        header = f.read(110)
+        if len(header) != 110:
+            break
+        if header[:6] not in (b"070701", b"070702"):
+            raise ValueError("Unsupported CPIO format")
+
+        size = int(header[54:62], 16)
+        namesize = int(header[94:102], 16)
+
+        name = f.read(namesize).rstrip(b"\0").decode()
+        f.read(-(110 + namesize) % 4)
+        if name == "TRAILER!!!":
+            break
+
+        data = f.read(size)
+        f.read(-size % 4)
+
+        if name.lstrip("./") == "usr/bin/sqlite3":
+            with open("/tmp/sqlite3", "wb") as out:
+                out.write(data)
+            os.chmod("/tmp/sqlite3", 0o755)
+            break
+
+if not os.path.isfile("/tmp/sqlite3"):
+    raise RuntimeError("sqlite3 executable not found")
+PY
+
+/tmp/sqlite3 --version
+rm -rf /tmp/yum-cache /tmp/sqlite.cpio
+```
+
+`/tmp/sqlite3` is lost if the pod restarts. Repeat this section if you need it again (for example for a rollback after a restart).
+
+### 5.2 Take the backup
+
+In the pod shell. `.backup` uses the SQLite online backup API, which is safe while Langflow is running (a plain `cp` of a live SQLite file is not). The backup is written to the same persistent volume as the database, because `/tmp` is lost if the pod restarts. It is created with mode 600 because it contains the encrypted secrets:
 
 ```
 B=/app/data/langflow.db.pre-rotation
 [ -e "$B" ] && echo "STOP: $B already exists; move or remove it first"
 
-(umask 077; python3 -c '
-import sqlite3
-src = sqlite3.connect("/app/data/langflow.db")
-dst = sqlite3.connect("/app/data/langflow.db.pre-rotation")
-src.backup(dst)
-dst.close()
-src.close()
-')
+(umask 077; /tmp/sqlite3 /app/data/langflow.db ".backup '$B'")
 
 ls -l $B
-python3 -c 'import sqlite3; print(sqlite3.connect("/app/data/langflow.db.pre-rotation").execute("PRAGMA integrity_check").fetchone()[0])'
+/tmp/sqlite3 $B "PRAGMA integrity_check;"
 sha256sum $B | cut -c1-12
 ```
 
@@ -285,18 +343,11 @@ Never run data encrypted with one key against the other key: the key in `openrag
 
 `openrag-lf-env` still holds the old key, so only the database needs restoring (and only if step 7 started, because step 6 is a dry run and changes nothing).
 
-In the pod shell, restore the backup into the live database with the SQLite backup API (do not overwrite the file with `cp`: Langflow has it open):
+In the pod shell, restore the backup into the live database with the SQLite backup API (do not overwrite the file with `cp`: Langflow has it open). If `/tmp/sqlite3` is gone because the pod restarted, repeat step 5.1 first:
 
 ```
-python3 -c '
-import sqlite3
-src = sqlite3.connect("/app/data/langflow.db.pre-rotation")
-dst = sqlite3.connect("/app/data/langflow.db")
-src.backup(dst)
-dst.close()
-src.close()
-'
-python3 -c 'import sqlite3; print(sqlite3.connect("/app/data/langflow.db").execute("PRAGMA integrity_check").fetchone()[0])'
+/tmp/sqlite3 /app/data/langflow.db ".restore '/app/data/langflow.db.pre-rotation'"
+/tmp/sqlite3 /app/data/langflow.db "PRAGMA integrity_check;"
 ```
 
 The check must print `ok`. If the restore reports `database is locked`, or the pod cannot be reached, restore from your volume snapshot instead.
@@ -348,7 +399,7 @@ Once the system is stable, write down why the rotation failed before you try aga
 When the rollback window has closed and Langflow runs normally on the new key, delete the database backups and the old-key backup:
 
 ```
-rm -f /app/data/langflow.db.pre-rotation
+rm -f /app/data/langflow.db.pre-rotation /tmp/sqlite3
 rm -f <CONFIG_DIR>/secret_key.backup.*
 ```
 
