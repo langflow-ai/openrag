@@ -51,7 +51,7 @@ class ConnectorService:
 
     def __init__(
         self,
-        patched_async_client=None,
+        app_clients=None,
         embed_model: str = "",
         index_name: str = "",
         task_service=None,
@@ -62,7 +62,7 @@ class ConnectorService:
         flows_service=None,
         langflow_service=None,
     ):
-        self.clients = patched_async_client
+        self.clients = app_clients
         self.embed_model = embed_model
         self.index_name = index_name
         self.task_service = task_service

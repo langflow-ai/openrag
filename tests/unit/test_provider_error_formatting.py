@@ -19,6 +19,14 @@ from api.provider_validation import (
 )
 
 
+def test_sanitize_provider_error_extracts_embedded_json():
+    raw = (
+        'Provider request failed: {"error": {"message": '
+        '"Incorrect API key provided", "type": "invalid_request_error"}}'
+    )
+    assert sanitize_provider_error_content(raw) == "Incorrect API key provided"
+
+
 def test_parse_ibm_iam_error_message():
     raw = (
         'Failed to authenticate with IBM Watson: {"errorCode":"BXNIM0415E",'

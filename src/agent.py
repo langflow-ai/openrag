@@ -16,13 +16,6 @@ logger = get_logger(__name__)
 active_conversations: dict[str, dict[str, Any]] = {}
 
 
-def _format_provider_error_message(exc: BaseException) -> str:
-    """Return a concise, user-facing provider error string from an exception."""
-    from api.provider_validation import sanitize_provider_error_content
-
-    return sanitize_provider_error_content(str(exc))
-
-
 def _provider_error_display_text(error_text: str, partial_response: str = "") -> str:
     """Combine any streamed partial answer with the provider error for display/history.
 
@@ -81,24 +74,6 @@ def _conversation_ended_with_error(user_id: str, response_id: str | None) -> boo
         if message.get("role") == "assistant":
             return bool(message.get("error"))
     return False
-
-
-async def _persist_error_conversation(
-    user_id: str, store_id: str, conversation_state: dict
-) -> None:
-    """Store a failed turn and claim session ownership.
-
-    Claiming is required: otherwise the client may retry with this response_id and
-    ``_assert_owns`` returns 404 (session_not_found) for an unclaimed session.
-    """
-    from datetime import UTC, datetime
-
-    from services.session_ownership_service import session_ownership_service
-
-    if not await session_ownership_service.claim_session(user_id, store_id):
-        raise RuntimeError("Unable to establish chat session ownership")
-    conversation_state["last_activity"] = datetime.now(UTC)
-    await store_conversation_thread(user_id, store_id, conversation_state)
 
 
 def _stream_error_chunk(message: str, response_id: str | None = None) -> bytes:
@@ -223,31 +198,6 @@ async def store_conversation_thread(user_id: str, response_id: str, conversation
             )
         else:
             conversation_state["_mirrored_message_count"] = len(user_assistant_messages)
-
-
-# Legacy function for backward compatibility
-def get_user_conversation(user_id: str):
-    """Get the most recent conversation for a user (for backward compatibility)"""
-    # Check in-memory conversations first (with function calls)
-    if user_id in active_conversations and active_conversations[user_id]:
-        latest_response_id = max(
-            active_conversations[user_id].keys(),
-            key=lambda k: active_conversations[user_id][k]["last_activity"],
-        )
-        return active_conversations[user_id][latest_response_id]
-
-    # Fallback to metadata-only conversations. This is a SYNC legacy
-    # caller, so we read the eagerly-loaded JSON cache directly instead
-    # of awaiting the async service. The dict is populated in the
-    # service's __init__ for all storage modes; in `db` mode it stays
-    # empty but `active_conversations` above already covered fresh data.
-    conversations = conversation_persistence._conversations.get(user_id, {})
-    if not conversations:
-        return get_conversation_thread(user_id)
-
-    # Return the most recently active conversation metadata
-    latest_conversation = max(conversations.values(), key=lambda c: c["last_activity"])
-    return latest_conversation
 
 
 # Generic async response function for streaming
@@ -565,205 +515,6 @@ async def async_langflow(
     return response_text, response_id
 
 
-# Async langflow function for streaming (alias for compatibility)
-async def async_langflow_stream(
-    langflow_client,
-    flow_id: str,
-    prompt: str,
-    extra_headers: dict = None,
-    previous_response_id: str = None,
-):
-    logger.debug("Starting langflow stream", prompt=prompt)
-    try:
-        async for chunk in async_stream(
-            langflow_client,
-            prompt,
-            flow_id,
-            extra_headers=extra_headers,
-            previous_response_id=previous_response_id,
-            log_prefix="langflow",
-        ):
-            logger.debug(
-                "Yielding chunk from langflow stream",
-                chunk_preview=chunk[:100].decode("utf-8", errors="replace"),
-            )
-            yield chunk
-        logger.debug("Langflow stream completed")
-    except Exception:
-        logger.exception("[AGENT] Langflow stream failed")
-        raise
-
-
-# Async chat function (non-streaming only)
-async def async_chat(
-    async_client,
-    prompt: str,
-    user_id: str,
-    model: str = "gpt-4.1-mini",
-    previous_response_id: str = None,
-    filter_id: str = None,
-):
-    logger.debug("async_chat called", user_id=user_id, previous_response_id=previous_response_id)
-
-    # Get the specific conversation thread (or create new one)
-    conversation_state = get_conversation_thread(user_id, previous_response_id)
-    logger.debug("Got conversation state", message_count=len(conversation_state["messages"]))
-
-    # Add user message to conversation with timestamp
-    from datetime import datetime
-
-    user_message = {"role": "user", "content": prompt, "timestamp": datetime.now()}
-    conversation_state["messages"].append(user_message)
-    logger.debug("Added user message", message_count=len(conversation_state["messages"]))
-
-    # Store filter_id in conversation state if provided
-    if filter_id:
-        conversation_state["filter_id"] = filter_id
-
-    response_text, response_id, response_obj = await async_response(
-        async_client,
-        prompt,
-        model,
-        previous_response_id=previous_response_id,
-        log_prefix="agent",
-    )
-    logger.debug("Got response", response_preview=response_text[:50], response_id=response_id)
-
-    # Add assistant response to conversation with response_id, timestamp, and full response object
-    assistant_message = {
-        "role": "assistant",
-        "content": response_text,
-        "response_id": response_id,
-        "timestamp": datetime.now(),
-        "response_data": response_obj.model_dump()
-        if hasattr(response_obj, "model_dump")
-        else str(response_obj),  # Store complete response for function calls
-    }
-    conversation_state["messages"].append(assistant_message)
-    logger.debug("Added assistant message", message_count=len(conversation_state["messages"]))
-
-    # Store the conversation thread with its response_id
-    if response_id:
-        conversation_state["last_activity"] = datetime.now()
-        await store_conversation_thread(user_id, response_id, conversation_state)
-        logger.debug("Stored conversation thread", user_id=user_id, response_id=response_id)
-
-        # Debug: Check what's in user_conversations now
-        conversations = await get_user_conversations(user_id)
-        logger.debug(
-            "User conversations updated",
-            user_id=user_id,
-            conversation_count=len(conversations),
-            conversation_ids=list(conversations.keys()),
-        )
-    else:
-        logger.warning("No response_id received, conversation not stored")
-
-    return response_text, response_id
-
-
-# Async chat function for streaming (alias for compatibility)
-async def async_chat_stream(
-    async_client,
-    prompt: str,
-    user_id: str,
-    model: str = "gpt-4.1-mini",
-    previous_response_id: str = None,
-    filter_id: str = None,
-):
-    previous_loaded_from_memory = _conversation_thread_in_memory(user_id, previous_response_id)
-    # Get the specific conversation thread (or create new one)
-    conversation_state = get_conversation_thread(user_id, previous_response_id)
-
-    # Add user message to conversation with timestamp
-    from datetime import datetime
-
-    user_message = {"role": "user", "content": prompt, "timestamp": datetime.now()}
-    conversation_state["messages"].append(user_message)
-
-    # Store filter_id in conversation state if provided
-    if filter_id:
-        conversation_state["filter_id"] = filter_id
-
-    full_response = ""
-    response_id = None
-    usage_data = None
-    try:
-        async for chunk in async_stream(
-            async_client,
-            prompt,
-            model,
-            previous_response_id=previous_response_id,
-            log_prefix="agent",
-        ):
-            # Extract text content to build full response for history
-            try:
-                import json
-
-                chunk_data = json.loads(chunk.decode("utf-8"))
-                if "delta" in chunk_data and "content" in chunk_data["delta"]:
-                    full_response += chunk_data["delta"]["content"]
-                # Extract response_id from chunk
-                if "id" in chunk_data:
-                    response_id = chunk_data["id"]
-                elif "response_id" in chunk_data:
-                    response_id = chunk_data["response_id"]
-                # Capture usage from response.completed event
-                if chunk_data.get("type") == "response.completed":
-                    response_obj = chunk_data.get("response", {})
-                    usage_data = response_obj.get("usage")
-            except Exception:
-                pass
-            yield chunk
-
-        # Add the complete assistant response to message history with response_id and timestamp
-        assistant_message = {
-            "role": "assistant",
-            "content": full_response,
-            "response_id": response_id,
-            "timestamp": datetime.now(),
-        }
-        # Store usage data if available (from response.completed event)
-        if usage_data:
-            assistant_message["response_data"] = {"usage": usage_data}
-        conversation_state["messages"].append(assistant_message)
-
-        # Store the conversation thread with its response_id
-        if response_id:
-            conversation_state["last_activity"] = datetime.now()
-            await store_conversation_thread(user_id, response_id, conversation_state)
-            logger.debug(
-                f"Stored conversation thread for user {user_id} with response_id: {response_id}"
-            )
-    except Exception as e:
-        logger.error(f"Error in chat stream: {e}", exc_info=True)
-        from api.provider_validation import resolve_chat_stream_error_message_async
-
-        error_text = await resolve_chat_stream_error_message_async(e)
-        display_text = _provider_error_display_text(error_text, full_response)
-        conversation_state["messages"].append(
-            {
-                "role": "assistant",
-                "content": display_text,
-                "timestamp": datetime.now(),
-                "error": True,
-            }
-        )
-        store_id = _resolve_conversation_store_id(
-            response_id,
-            previous_response_id,
-            previous_loaded_from_memory=previous_loaded_from_memory,
-            mint_if_missing=True,
-        )
-        try:
-            await _persist_error_conversation(user_id, store_id, conversation_state)
-        except Exception as store_error:
-            logger.error(f"Failed to store error conversation: {store_error}")
-            store_id = None
-        yield _stream_error_chunk(display_text, store_id)
-
-
-# Async langflow function with conversation storage (non-streaming)
 async def async_langflow_chat(
     langflow_client,
     flow_id: str,
