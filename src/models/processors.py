@@ -324,6 +324,8 @@ class TaskProcessor:
         claim_holder: str | None = None,
         file_task: FileTask | None = None,
         same_source: tuple[str, str | None] | None = None,
+        source: tuple[str, str | None] | None = None,
+        replacement_acl: "DocumentACL | None" = None,
     ) -> Literal["proceed", "skip", "skip_in_flight", "skip_not_permitted", "replaced"]:
         """Single duplicate-filename policy shared by every processor.
 
@@ -367,9 +369,15 @@ class TaskProcessor:
         replacement is written with the source's ACL, so the original readers
         keep access. Uploads never pass it; for them another user's document
         stays out of scope and the file resolves as ``"skip_not_permitted"``.
-        A same-source replace claims the name as contending with every write
-        of it, so two users replacing the same file at once do not both delete
-        it and leave neither copy indexed.
+        ``replacement_acl`` is the ACL the replacement will be written with;
+        another user's copy is only deleted when it does not narrow that copy's
+        access lists (a non-owner's permissions read can be partial).
+
+        ``source`` is ``(connector_file_id, connector_type)`` for any connector
+        sync. A same-source replace claims the name as contending with every
+        write of that source file, so two users replacing the same file at once
+        do not both delete it and leave neither copy indexed, while unrelated
+        private files that share the name still ingest side by side.
 
         On replace, the filters the old chunks belonged to are merged into
         ``file_task.filter_ids`` before they are deleted, so the replacement
@@ -380,7 +388,9 @@ class TaskProcessor:
             claim_holder,
             filename,
             owner_user_id=owner_user_id,
-            shared=shared or cross_owner,
+            shared=shared,
+            source=source or same_source,
+            cross_owner=cross_owner,
         ):
             # Another file in flight is already heading for this name; whichever
             # of them lands first is the one this name belongs to.
@@ -411,6 +421,7 @@ class TaskProcessor:
                 connector_file_id=same_source[0],
                 connector_type=same_source[1],
                 include_ownerless=allow_anonymous_delete,
+                replacement_acl=replacement_acl,
             )
         if deleted == 0:
             logger.warning(
@@ -444,6 +455,7 @@ class TaskProcessor:
         connector_file_id: str,
         connector_type: str | None,
         include_ownerless: bool,
+        replacement_acl: "DocumentACL | None" = None,
     ) -> int:
         """Delete every visible copy of one connector source file indexed under
         ``filename``, whoever owns it. See ``resolve_duplicate_filename``.
@@ -466,6 +478,14 @@ class TaskProcessor:
             connector_type=connector_type,
             include_ownerless=include_ownerless,
         )
+        if await self._replacement_narrows_access(opensearch_client, query, replacement_acl):
+            logger.warning(
+                "Not replacing other owners' copies: the source permissions read "
+                "does not include everyone who can access them",
+                filename=filename,
+                connector_type=connector_type,
+            )
+            return 0
         if file_task is not None:
             from services.collection_membership import carry_over_memberships
 
@@ -485,6 +505,33 @@ class TaskProcessor:
             deleted_count=deleted,
         )
         return deleted
+
+    @staticmethod
+    async def _replacement_narrows_access(
+        opensearch_client, query: dict, replacement_acl: "DocumentACL | None"
+    ) -> bool:
+        """Whether writing the replacement with ``replacement_acl`` would drop
+        anyone the existing copies grant access to. Unknown counts as narrowing."""
+        from config.settings import get_index_name
+
+        fields = ("allowed_users", "allowed_groups", "allowed_principals")
+        response = await opensearch_client.search(
+            index=get_index_name(),
+            body={
+                "query": query,
+                "size": 0,
+                "aggs": {name: {"terms": {"field": name, "size": 1000}} for name in fields},
+            },
+        )
+        aggregations = response.get("aggregations") or {}
+        for name in fields:
+            agg = aggregations.get(name)
+            if agg is None or agg.get("sum_other_doc_count", 0):
+                return True
+            granted = set(getattr(replacement_acl, name, None) or [])
+            if any(bucket["key"] not in granted for bucket in agg.get("buckets", [])):
+                return True
+        return False
 
     def mark_duplicate_skipped(
         self, upload_task: UploadTask, file_task: FileTask, action: str = "skip"
@@ -1674,9 +1721,11 @@ class ConnectorFileProcessor(TaskProcessor):
                 file_task=file_task,
                 same_source=(
                     (document.id, connector_type)
-                    if self.allow_any_delete and acl_read and unique_id
+                    if self.allow_any_delete and acl_read and unique_id and not self.preview_mode
                     else None
                 ),
+                source=(document.id, connector_type),
+                replacement_acl=document.acl,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
                 # Only for a real duplicate. The reconcile rewrites owner fields

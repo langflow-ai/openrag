@@ -413,9 +413,16 @@ async def test_shared_does_not_stand_in_for_the_permission(monkeypatch):
     assert query == build_owned_filename_query("report.pdf", "user-123")
 
 
-def _same_source_env(monkeypatch, *, visible_chunks: list[str], labels: tuple[str, ...] = ()):
-    """User client that reports ``visible_chunks`` for the same-source query and
-    ``labels`` as their filter memberships; admin client for writes/refresh."""
+def _same_source_env(
+    monkeypatch,
+    *,
+    visible_chunks: list[str],
+    labels: tuple[str, ...] = (),
+    allowed_users: tuple[str, ...] = (),
+):
+    """User client that reports ``visible_chunks`` for the same-source query,
+    ``labels`` as their filter memberships and ``allowed_users`` as their
+    access list; admin client for writes/refresh."""
     from types import SimpleNamespace
 
     admin_client = AsyncMock()
@@ -430,7 +437,10 @@ def _same_source_env(monkeypatch, *, visible_chunks: list[str], labels: tuple[st
             "_scroll_id": None,
             "hits": {"hits": [{"_id": chunk} for chunk in visible_chunks]},
             "aggregations": {
-                "labels": {"buckets": [{"key": f"collection:{label}"} for label in labels]}
+                "labels": {"buckets": [{"key": f"collection:{label}"} for label in labels]},
+                "allowed_users": {"buckets": [{"key": user} for user in allowed_users]},
+                "allowed_groups": {"buckets": []},
+                "allowed_principals": {"buckets": []},
             },
         }
     )
@@ -470,7 +480,7 @@ async def test_same_source_replace_reaches_another_users_copy(monkeypatch):
         "Policy.docx", "file-1", connector_type="sharepoint", include_ownerless=True
     )
     queries = [call.kwargs["body"]["query"] for call in user_client.search.await_args_list]
-    assert queries == [expected, expected]
+    assert queries == [expected, expected, expected]
     admin_client.delete.assert_awaited_once_with(index="test-index", id="a-chunk", refresh=True)
     assert "filter-1" in file_task.filter_ids
 
@@ -571,6 +581,106 @@ async def test_concurrent_same_source_replaces_contend(monkeypatch):
         filename_claims.clear()
 
     assert results == ["replaced", "skip_in_flight"]
+
+
+@pytest.mark.asyncio
+async def test_same_source_replace_never_narrows_access(monkeypatch):
+    """A non-owner's permissions read can list only their own grant. Replacing
+    another user's copy with it would drop the copy's other readers, so the
+    copy is kept and the replace is reported as not permitted."""
+    from connectors.base import DocumentACL
+    from models.processors import TaskProcessor
+
+    user_client, admin_client = _same_source_env(
+        monkeypatch, visible_chunks=["a-chunk"], allowed_users=("b@x.com", "c@x.com")
+    )
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(return_value=True)
+    processor.delete_document_by_filename = AsyncMock(return_value=0)
+
+    result = await processor.resolve_duplicate_filename(
+        "Policy.docx",
+        user_client,
+        replace=True,
+        owner_user_id="user-b",
+        allow_anonymous_delete=True,
+        same_source=("file-1", "sharepoint"),
+        replacement_acl=DocumentACL(allowed_users=["b@x.com"]),
+    )
+
+    assert result == "skip_not_permitted"
+    admin_client.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_same_source_replace_proceeds_when_access_is_kept(monkeypatch):
+    from connectors.base import DocumentACL
+    from models.processors import TaskProcessor
+
+    user_client, admin_client = _same_source_env(
+        monkeypatch, visible_chunks=["a-chunk"], allowed_users=("b@x.com", "c@x.com")
+    )
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(return_value=True)
+    processor.delete_document_by_filename = AsyncMock(return_value=0)
+
+    result = await processor.resolve_duplicate_filename(
+        "Policy.docx",
+        user_client,
+        replace=True,
+        owner_user_id="user-b",
+        allow_anonymous_delete=True,
+        same_source=("file-1", "sharepoint"),
+        replacement_acl=DocumentACL(allowed_users=["b@x.com", "c@x.com", "d@x.com"]),
+    )
+
+    assert result == "replaced"
+    admin_client.delete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cross_owner_replace_leaves_unrelated_private_files_alone(monkeypatch):
+    """Two users syncing different private files that share a name both ingest;
+    only the same source file is held off while a cross-owner replace runs."""
+    from models.processors import TaskProcessor
+    from utils.filename_claims import filename_claims
+
+    user_client, _ = _same_source_env(monkeypatch, visible_chunks=[])
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(return_value=False)
+    filename_claims.clear()
+    try:
+        first = await processor.resolve_duplicate_filename(
+            "report.pdf",
+            user_client,
+            replace=True,
+            owner_user_id="user-b",
+            allow_anonymous_delete=True,
+            claim_holder="task-b:file-1",
+            same_source=("file-1", "google_drive"),
+        )
+        unrelated = await processor.resolve_duplicate_filename(
+            "report.pdf",
+            user_client,
+            replace=True,
+            owner_user_id="user-c",
+            allow_anonymous_delete=True,
+            claim_holder="task-c:file-2",
+            source=("file-2", "google_drive"),
+        )
+        same_file = await processor.resolve_duplicate_filename(
+            "report.pdf",
+            user_client,
+            replace=True,
+            owner_user_id="user-a",
+            allow_anonymous_delete=True,
+            claim_holder="task-a:file-1",
+            source=("file-1", "google_drive"),
+        )
+    finally:
+        filename_claims.clear()
+
+    assert (first, unrelated, same_file) == ("proceed", "proceed", "skip_in_flight")
 
 
 @pytest.mark.asyncio

@@ -379,6 +379,8 @@ def _wire_delete_any_sync(
         aggs = body.get("aggs") or {}
         if "labels" in aggs:
             return {"aggregations": {"labels": {"buckets": []}}}
+        if "allowed_users" in aggs:
+            return {"aggregations": {name: {"buckets": []} for name in aggs}}
         if aggs:
             return _make_filename_agg_response(True)
         if "connector_file_id" in query_str:
@@ -534,6 +536,29 @@ async def test_delete_any_sync_cannot_replace_by_a_graph_item_id_without_its_dri
 )
 def test_has_unique_source_id(connector_type, file_id, expected):
     assert has_unique_source_id(connector_type, file_id) is expected
+
+
+@pytest.mark.asyncio
+async def test_delete_any_preview_sync_does_not_replace_another_users_copy(
+    monkeypatch, backend_write_client
+):
+    """A preview is not committed yet, so it must not delete another user's copy."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_connector_processor(replace_duplicates=True)
+    processor.allow_any_delete = True
+    processor.preview_mode = True
+    document = _make_document()
+    document.id = "drive-1!item-1"
+    _wire_delete_any_sync(processor, document)
+
+    file_task = _make_file_task()
+    upload_task = _make_upload_task()
+    with patch.object(processor, "process_document_standard", new=AsyncMock()) as mock_process:
+        await processor.process_item(upload_task, "file-id-1", file_task)
+
+    assert file_task.status == TaskStatus.SKIPPED
+    backend_write_client.delete.assert_not_awaited()
+    mock_process.assert_not_called()
 
 
 @pytest.mark.asyncio
