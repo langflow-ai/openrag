@@ -14,7 +14,7 @@ from utils.logging_config import get_logger
 logger = get_logger(__name__)
 
 
-def _is_permanent_refresh_failure(error: BaseException) -> bool:
+def is_permanent_refresh_failure(error: BaseException) -> bool:
     """Whether a token refresh failure means the stored refresh token is dead.
 
     google-auth raises ``RefreshError`` for an error response from the token
@@ -116,6 +116,17 @@ class GoogleDriveOAuth:
             except Exception:
                 logger.debug("[GoogleDrive] load_credentials: failed to remove token file")
 
+    def discard_stored_credentials(self) -> None:
+        """Forget the in-memory credentials and delete the stored token file.
+
+        Used when Google has permanently rejected the grant (revoked or expired
+        refresh token). Unlike ``revoke_credentials`` it makes no network call:
+        the grant is already dead. The next ``authenticate()`` then finds no
+        token file, which lets the connection manager deactivate the connection.
+        """
+        self.creds = None
+        self._remove_token_file()
+
     async def load_credentials(self) -> Credentials | None:
         """Load existing credentials from token file"""
         from utils.encryption import read_encrypted_file
@@ -181,7 +192,7 @@ class GoogleDriveOAuth:
                 await self.save_credentials()
             except Exception as e:
                 self.creds = None
-                if _is_permanent_refresh_failure(e):
+                if is_permanent_refresh_failure(e):
                     # The refresh token is revoked/expired (e.g. invalid_grant):
                     # it can never work again, so drop it and force a reconnect.
                     logger.warning(
