@@ -33,6 +33,17 @@ def _plugin_secret_keys(cls: type[BaseConnector] | None) -> set[str]:
     }
 
 
+def _reencrypt_record(raw: Any) -> Any:
+    """Move a quarantined record's envelopes to the primary key; everything else stays verbatim."""
+    from utils.encryption import reencrypt_tree_to_primary
+
+    settings = raw.get("config") if isinstance(raw, dict) else None
+    if not isinstance(settings, dict):
+        return raw
+    updated = reencrypt_tree_to_primary(settings, raw.get("user_id") or "openrag")
+    return raw if updated is settings else {**raw, "config": updated}
+
+
 class _UnloadableConnection(Exception):
     """A stored connection that must not be loaded; its raw record is preserved."""
 
@@ -227,7 +238,7 @@ class ConnectionManager:
 
     async def save_connections(self):
         """Save connections to persistent storage"""
-        from utils.encryption import encrypt_secret
+        from utils.encryption import encrypt_secret, reencrypt_tree_to_primary
 
         secret_keys = get_all_secret_keys()
         # Keep plugin secret declarations scoped to their own connection type.
@@ -241,9 +252,19 @@ class ConnectionManager:
 
             # Encrypt sensitive fields in config
             if "config" in conn_data and isinstance(conn_data["config"], dict):
+                tenant_id = conn_data.get("user_id") or "openrag"
                 for k, v in conn_data["config"].items():
-                    if (k in secret_keys or k in plugin_keys) and isinstance(v, str):
-                        tenant_id = conn_data.get("user_id") or "openrag"
+                    if isinstance(v, (dict, list)) and not (
+                        plugin_cls is not None and k in plugin_keys
+                    ):
+                        # Opaque values (e.g. an uninstalled connector's settings) may hold
+                        # envelopes at any depth: keep them on the primary key during a key
+                        # rotation, and cache the result so later saves skip the work.
+                        rotated = reencrypt_tree_to_primary(v, tenant_id)
+                        if rotated is not v:
+                            config.config[k] = rotated
+                        conn_data["config"][k] = rotated
+                    elif (k in secret_keys or k in plugin_keys) and isinstance(v, str):
                         conn_data["config"][k] = encrypt_secret(v, tenant_id=tenant_id)
                         if (
                             plugin_cls is not None
@@ -269,6 +290,7 @@ class ConnectionManager:
 
         # Records that could not be loaded are written back verbatim (already in
         # their at-rest form), unless a loaded connection now owns that id.
+        self._unloadable_records = [_reencrypt_record(raw) for raw in self._unloadable_records]
         for raw in self._unloadable_records:
             raw_id = raw.get("connection_id") if isinstance(raw, dict) else None
             if raw_id is None or raw_id not in self.connections:
