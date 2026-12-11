@@ -15,6 +15,7 @@ import OpenShiftAILogo from "@/components/icons/openshift-ai-logo";
 import {
   canRemoveProvider,
   EMBEDDING_PROVIDER_ORDER,
+  getFallbackModels,
   getModelLogo,
   getProviderChrome,
   isProviderConfigured,
@@ -204,5 +205,13 @@ describe("requiresExplicitModelSelection", () => {
     assert.equal(requiresExplicitModelSelection("openai"), false);
     assert.equal(requiresExplicitModelSelection("anthropic"), false);
     assert.equal(requiresExplicitModelSelection(undefined), false);
+  });
+});
+
+describe("getFallbackModels", () => {
+  // claude-sonnet-5-5 replaces the retired Sonnet 4.5 as the default (#2634).
+  it("offers Claude Sonnet 5.5 for Anthropic", () => {
+    const values = getFallbackModels("anthropic").language.map((m) => m.value);
+    assert.ok(values.includes("claude-sonnet-5-5"));
   });
 });

@@ -352,6 +352,7 @@ export function getFallbackModels(provider: ModelProvider) {
           // Claude 5 family (current)
           { value: "claude-fable-5", label: "Claude Fable 5" },
           { value: "claude-opus-5", label: "Claude Opus 5" },
+          { value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
           { value: "claude-sonnet-5", label: "Claude Sonnet 5" },
           // Claude 4.x (still functional)
           { value: "claude-opus-4-8", label: "Claude Opus 4.8" },
