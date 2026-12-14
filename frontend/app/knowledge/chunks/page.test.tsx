@@ -168,7 +168,10 @@ describe("ChunksPage — highlight wiring", () => {
  * The query aggregates these onto the File object, making them visible in the
  * detail panel when chunkCount > 0.
  */
-function searchHandler(chunkOverrides: Partial<ChunkResult>) {
+function searchHandler(
+  chunkOverrides: Partial<ChunkResult>,
+  sharePointGroupMemberDetailsEnabled?: boolean,
+) {
   const baseChunk: ChunkResult = {
     filename: "access-test.pdf",
     mimetype: "application/pdf",
@@ -181,6 +184,8 @@ function searchHandler(chunkOverrides: Partial<ChunkResult>) {
     HttpResponse.json({
       results: [{ ...baseChunk, ...chunkOverrides }],
       warnings: [],
+      sharepoint_group_member_details_enabled:
+        sharePointGroupMemberDetailsEnabled,
     }),
   );
 }
@@ -275,13 +280,14 @@ describe("ChunksPage — access-control sections", () => {
   // Alice: direct and via Members; Bob: via Members only; Carol: a label with
   // no direct/via (written before grants were recorded); finance: an AD group
   // with no listed members.
-  const serveGroupedFile = () => {
+  const serveGroupedFile = (enabled?: boolean, memberLabelsRecorded = true) => {
     setMockLocation({
       pathname: "/knowledge/chunks",
       searchParams: { filename: "access-test.pdf" },
     });
-    const handler = searchHandler({
+    const file: Partial<ChunkResult> = {
       filename: "access-test.pdf",
+      connector_type: "sharepoint_onprem",
       allowed_users: [
         "alice@corp.example",
         "bob@corp.example",
@@ -315,16 +321,20 @@ describe("ChunksPage — access-control sections", () => {
           display_name: "Alice",
           email: "alice@corp.example",
           direct: true,
-          via: [members],
+          via: memberLabelsRecorded ? [members] : undefined,
         },
-        {
-          principal: "u:sp:farm:bob",
-          kind: "user",
-          display_name: "Bob",
-          email: "bob@corp.example",
-          direct: false,
-          via: [members],
-        },
+        ...(memberLabelsRecorded
+          ? [
+              {
+                principal: "u:sp:farm:bob",
+                kind: "user",
+                display_name: "Bob",
+                email: "bob@corp.example",
+                direct: false,
+                via: [members],
+              },
+            ]
+          : []),
         {
           principal: "u:sp:farm:carol",
           kind: "user",
@@ -332,16 +342,41 @@ describe("ChunksPage — access-control sections", () => {
           email: "carol@corp.example",
         },
       ],
-    });
+    };
     renderWithProviders(<ProtectedChunksPage />, {
       providers: ["tooltip", "auth", "knowledgeFilter"],
       auth: authPresets.admin,
-      handlers: [handler],
+      handlers: [searchHandler(file, enabled)],
     });
   };
 
+  it.each([
+    undefined,
+    false,
+  ])("shows only direct grants with member details = %s", async (enabled) => {
+    serveGroupedFile(enabled);
+
+    await screen.findByText("Direct access", {}, { timeout: 5000 });
+    expect(screen.getByText("Alice")).toBeTruthy();
+    expect(screen.getByText("Alpha Members")).toBeTruthy();
+    expect(screen.getByText("CORP\\finance")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Alpha Members/ })).toBeNull();
+    expect(screen.queryByText(/bob|carol/i)).toBeNull();
+    expect(screen.queryByText("no members listed")).toBeNull();
+  });
+
+  it("does not show unlabelled members as direct after opting in before re-sync", async () => {
+    serveGroupedFile(true, false);
+
+    await screen.findByText("Direct access", {}, { timeout: 5000 });
+    expect(screen.getByText("Alice")).toBeTruthy();
+    expect(screen.getByText("Alpha Members")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Alpha Members/ })).toBeNull();
+    expect(screen.queryByText(/bob/i)).toBeNull();
+  });
+
   it("groups members under the group that granted them when labels say how", async () => {
-    serveGroupedFile();
+    serveGroupedFile(true);
 
     await screen.findByText("Direct access", {}, { timeout: 5000 });
     expect(screen.queryByText("Allowed principals")).toBeNull();
@@ -364,7 +399,7 @@ describe("ChunksPage — access-control sections", () => {
 
   it("expands a group and explains a memberless group from the keyboard", async () => {
     const user = userEvent.setup();
-    serveGroupedFile();
+    serveGroupedFile(true);
 
     const button = await screen.findByRole(
       "button",

@@ -660,11 +660,53 @@ def test_download_records_who_sharepoint_lets_read_the_file(connector):
         user_principal(ALICE["LoginName"]),
         group_role(FINANCE["LoginName"]),
     ]
-    assert reader_names(acl) == EVERY_READER
+    assert reader_names(acl) == {"Alice", "Alpha Members", "Alpha Owners", "CORP\\finance"}
     assert acl.owner is None
 
 
-def test_labels_say_whether_access_is_direct_or_through_a_group(connector):
+def test_large_group_member_details_are_opt_in_without_changing_grants(connector, monkeypatch):
+    monkeypatch.delenv("OPENRAG_SHAREPOINT_GROUP_MEMBER_DETAILS_ENABLED", raising=False)
+    adapter, server = connector
+    server.group_members[7].extend(
+        {
+            **BOB,
+            "Id": 100 + i,
+            "LoginName": f"i:0#.w|corp\\member{i}",
+            "Title": f"Member {i}",
+            "Email": f"member{i}@corp.example",
+        }
+        for i in range(1000)
+    )
+    server.role_assignments.append({"Member": BOB, "RoleDefinitionBindings": READ})
+    file_id = first_file(adapter)
+    default_acl = run(adapter.get_file_content(file_id)).acl
+    monkeypatch.setenv("OPENRAG_SHAREPOINT_GROUP_MEMBER_DETAILS_ENABLED", "false")
+    assert run(adapter.get_file_content(file_id)).acl == default_acl
+    assert reader_names(default_acl) == {
+        "Alice",
+        "Alpha Members",
+        "Alpha Owners",
+        "Bob",
+        "CORP\\finance",
+    }
+    assert all("via" not in label for label in default_acl.allowed_principal_labels)
+
+    monkeypatch.setenv("OPENRAG_SHAREPOINT_GROUP_MEMBER_DETAILS_ENABLED", "true")
+    enabled_acl = run(adapter.get_file_content(file_id)).acl
+    assert "member999@corp.example" in default_acl.allowed_users
+    assert enabled_acl.allowed_users == default_acl.allowed_users
+    assert enabled_acl.allowed_groups == default_acl.allowed_groups
+    assert enabled_acl.allowed_principals == default_acl.allowed_principals
+    member_labels = {
+        label["display_name"]
+        for label in enabled_acl.allowed_principal_labels
+        if sharepoint_group_role(7) in label.get("via", [])
+    }
+    assert member_labels == {"Bob", "CORP\\engineering", *(f"Member {i}" for i in range(1000))}
+
+
+def test_labels_say_whether_access_is_direct_or_through_a_group(connector, monkeypatch):
+    monkeypatch.setenv("OPENRAG_SHAREPOINT_GROUP_MEMBER_DETAILS_ENABLED", "true")
     adapter, server = connector
     # Bob is a member of Alpha Members and is also granted directly.
     server.role_assignments.append({"Member": BOB, "RoleDefinitionBindings": READ})
@@ -702,7 +744,10 @@ def test_user_without_email_is_listed_by_full_login(connector, login):
         (2, {"Alpha Owners", "Alice"}),  # approvers and the item's author
     ],
 )
-def test_draft_version_is_readable_only_by_who_may_see_drafts(connector, visibility, readers):
+def test_draft_version_is_readable_only_by_who_may_see_drafts(
+    connector, monkeypatch, visibility, readers
+):
+    monkeypatch.setenv("OPENRAG_SHAREPOINT_GROUP_MEMBER_DETAILS_ENABLED", "true")
     adapter, server = connector
     server.file_metadata = {"Level": 2}
     server.draft_visibility = visibility

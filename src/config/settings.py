@@ -605,6 +605,13 @@ RBAC_PERMISSION_CACHE_TTL_SECONDS = get_env_int("OPENRAG_PERM_CACHE_TTL", 60)
 # request unless an operator explicitly accepts bounded staleness.
 GROUP_ACL_CACHE_TTL_SECONDS = get_env_int("OPENRAG_GROUP_ACL_CACHE_TTL", 0)
 
+
+def is_sharepoint_group_member_details_enabled() -> bool:
+    """Opt in to recording and displaying SharePoint on-prem group member details."""
+    raw = os.getenv("OPENRAG_SHAREPOINT_GROUP_MEMBER_DETAILS_ENABLED", "false").strip().lower()
+    return raw in ("true", "1", "yes", "on")
+
+
 # Minimum interval (seconds) between DLS principal lookup-index refreshes for
 # the same effective OpenSearch user. This bounds connector directory calls and
 # lookup-index writes on authenticated request paths. Group/alias changes can be

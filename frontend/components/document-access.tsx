@@ -2,7 +2,10 @@
 
 import { ChevronDown, Search, Star } from "lucide-react";
 import { useMemo, useState } from "react";
-import type { File as KnowledgeFile } from "@/app/api/queries/useGetSearchQuery";
+import type {
+  File as KnowledgeFile,
+  PrincipalLabel,
+} from "@/app/api/queries/useGetSearchQuery";
 import {
   Collapsible,
   CollapsibleContent,
@@ -36,12 +39,15 @@ type Access = Pick<
   | "allowed_groups"
   | "allowed_principals"
   | "allowed_principal_labels"
+  | "connector_type"
+  | "sharepoint_group_member_details_enabled"
 >;
 
 type AccessView =
-  | { grouped: false; users: Entry[]; principals: Entry[]; groups: Entry[] }
+  | { layout: "flat"; users: Entry[]; principals: Entry[]; groups: Entry[] }
+  | { layout: "group-names"; direct: Entry[]; groups: Entry[] }
   | {
-      grouped: true;
+      layout: "group-members";
       direct: Entry[];
       groups: { group: Entry; members: Entry[] }[];
     };
@@ -57,7 +63,7 @@ type AccessView =
 export function DocumentAccess({ file }: { file: Access | undefined }) {
   // Groups can list thousands of members; rebuild only when the file changes.
   const access = useMemo(() => buildAccess(file), [file]);
-  if (!access.grouped) {
+  if (access.layout === "flat") {
     return (
       <>
         <EntryList title="Allowed users" entries={access.users} />
@@ -69,7 +75,9 @@ export function DocumentAccess({ file }: { file: Access | undefined }) {
   return (
     <>
       <EntryList title="Direct access" entries={access.direct} />
-      {access.groups.length > 0 && (
+      {access.layout === "group-names" ? (
+        <EntryList title="Groups" entries={access.groups} />
+      ) : access.groups.length > 0 ? (
         <Row title="Groups">
           <div className="space-y-1">
             {access.groups.map(({ group, members }) => (
@@ -77,13 +85,43 @@ export function DocumentAccess({ file }: { file: Access | undefined }) {
             ))}
           </div>
         </Row>
-      )}
+      ) : null}
     </>
   );
 }
 
+function namedEntry(
+  principal: string,
+  tone: Entry["tone"],
+  label?: PrincipalLabel,
+): Entry {
+  return {
+    key: principal,
+    name: label?.display_name || label?.external_id || principal,
+    detail: [label?.external_id, principal].filter(Boolean).join(" · "),
+    tone,
+  };
+}
+
 function buildAccess(file: Access | undefined): AccessView {
   const labels = file?.allowed_principal_labels ?? [];
+  const sharePointOnPrem = file?.connector_type === "sharepoint_onprem";
+  if (sharePointOnPrem && !file.sharepoint_group_member_details_enabled) {
+    // Enforcement lists include expanded members; only proven direct grants
+    // can be shown without falling back to member names, logins or groups.
+    const direct: Entry[] = [];
+    const groups: Entry[] = [];
+    for (const label of labels) {
+      if (label.direct !== true) continue;
+      if (label.kind === "group") {
+        groups.push(namedEntry(label.principal, "group", label));
+      } else {
+        direct.push(namedEntry(label.principal, "user", label));
+      }
+    }
+    return { layout: "group-names", direct, groups };
+  }
+
   const byPrincipal = new Map(labels.map((label) => [label.principal, label]));
   // allowed_users holds e-mails or connector logins; labels carry both.
   const byIdentifier = new Map(
@@ -94,15 +132,8 @@ function buildAccess(file: Access | undefined): AccessView {
     ),
   );
   const groupIds = new Set(file?.allowed_groups ?? []);
-  const named = (principal: string, tone: Entry["tone"]): Entry => {
-    const label = byPrincipal.get(principal);
-    return {
-      key: principal,
-      name: label?.display_name || label?.external_id || principal,
-      detail: [label?.external_id, principal].filter(Boolean).join(" · "),
-      tone,
-    };
-  };
+  const named = (principal: string, tone: Entry["tone"]) =>
+    namedEntry(principal, tone, byPrincipal.get(principal));
   // One row per person: an e-mail stored as sent and lower-cased resolves to
   // the same label, so rows are keyed by label (else by the raw value).
   const users = new Map<string, Entry>();
@@ -129,7 +160,7 @@ function buildAccess(file: Access | undefined): AccessView {
   );
   if (!recordsGrants) {
     return {
-      grouped: false,
+      layout: "flat",
       users: [...users.values()],
       principals: userPrincipals.map((p) => named(p, "user")),
       groups: [...groupIds].map((g) => named(g, "group")),
@@ -160,21 +191,27 @@ function buildAccess(file: Access | undefined): AccessView {
       else membersByGroup.set(group, [member]);
     }
   }
-  // Values no label explains are still access: show them as they are.
-  direct.push(...unlabelledUsers);
-  for (const principal of userPrincipals) {
-    if (!byPrincipal.has(principal)) direct.push(named(principal, "user"));
+  // A SharePoint file indexed with the flag off can have unlabelled
+  // group members. After enabling, wait for a re-sync to display them.
+  if (!sharePointOnPrem) {
+    direct.push(...unlabelledUsers);
+    for (const principal of userPrincipals) {
+      if (!byPrincipal.has(principal)) direct.push(named(principal, "user"));
+    }
   }
   // Top-level groups: granted on the file, not only nested inside another group.
   const groups: { group: Entry; members: Entry[] }[] = [];
   for (const group of groupIds) {
-    if (byPrincipal.get(group)?.direct === false) continue;
+    const grantedDirectly = byPrincipal.get(group)?.direct;
+    if (grantedDirectly === false || (sharePointOnPrem && !grantedDirectly)) {
+      continue;
+    }
     groups.push({
       group: named(group, "group"),
       members: membersByGroup.get(group) ?? [],
     });
   }
-  return { grouped: true, direct, groups };
+  return { layout: "group-members", direct, groups };
 }
 
 function GroupRow({ group, members }: { group: Entry; members: Entry[] }) {

@@ -100,6 +100,7 @@ export interface File {
   allowed_groups?: string[];
   allowed_principals?: string[];
   allowed_principal_labels?: PrincipalLabel[];
+  sharepoint_group_member_details_enabled?: boolean;
 }
 
 // Non-fatal signal from the backend — e.g. an embedding provider was removed
@@ -277,6 +278,8 @@ export const useGetSearchQuery = (
         allowed_groups: file.allowed_groups || [],
         allowed_principals: file.allowed_principals || [],
         allowed_principal_labels: file.allowed_principal_labels || [],
+        sharepoint_group_member_details_enabled:
+          data.sharepoint_group_member_details_enabled === true,
       }));
 
       const warnings: SearchWarning[] = Array.isArray(data.warnings)
