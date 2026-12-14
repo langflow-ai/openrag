@@ -29,6 +29,11 @@ const connector: Connector = {
   ],
 };
 
+const directoryUnavailable = http.get(
+  "/api/connectors/sharepoint_onprem/directory",
+  () => new HttpResponse(null, { status: 403 }),
+);
+
 describe("PluginSettingsDialog", () => {
   it("tests credentials without saving, then saves the edited config against the existing connection", async () => {
     const tested: unknown[] = [];
@@ -38,6 +43,7 @@ describe("PluginSettingsDialog", () => {
       {
         providers: ["auth"],
         handlers: [
+          directoryUnavailable,
           http.get("/api/connectors/sharepoint_onprem/plugin-defaults", () =>
             HttpResponse.json({
               connection_id: "existing-id",
@@ -104,6 +110,7 @@ describe("PluginSettingsDialog", () => {
       {
         providers: ["auth"],
         handlers: [
+          directoryUnavailable,
           http.get("/api/connectors/sharepoint_onprem/plugin-defaults", () =>
             HttpResponse.json({
               connection_id: null,
@@ -150,6 +157,7 @@ describe("PluginSettingsDialog", () => {
       {
         providers: ["auth"],
         handlers: [
+          directoryUnavailable,
           http.get("/api/connectors/sharepoint_onprem/plugin-defaults", () =>
             HttpResponse.json({
               connection_id: "existing-id",

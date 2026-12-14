@@ -302,6 +302,24 @@ def register_internal_routes(app: FastAPI):
     for cls in get_route_connector_classes():
         cls.register_routes(app)
     app.add_api_route(
+        "/connectors/{connector_type}/directory",
+        plugin_connectors.directory_settings,
+        methods=["GET"],
+        tags=["internal"],
+    )
+    app.add_api_route(
+        "/connectors/{connector_type}/directory",
+        plugin_connectors.save_directory_settings,
+        methods=["PUT"],
+        tags=["internal"],
+    )
+    app.add_api_route(
+        "/connectors/{connector_type}/directory/test",
+        plugin_connectors.test_directory_connection,
+        methods=["POST"],
+        tags=["internal"],
+    )
+    app.add_api_route(
         "/connectors/{connector_type}/plugin-defaults",
         plugin_connectors.plugin_defaults,
         methods=["GET"],

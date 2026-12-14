@@ -4,16 +4,25 @@ import asyncio
 import base64
 import io
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
+import httpx
 import pytest
 import requests
 import sharepoint_onprem
+from fastapi import FastAPI
 from ldap3.core.exceptions import LDAPSocketOpenError
 from requests_ntlm import HttpNtlmAuth
 from sharepoint_onprem import SharePointOnPremConnector, _directory
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
+from api import plugin_connectors
+from auth import permission_dependencies
+from db.models import WorkspaceConfig
+from dependencies import get_current_user, get_db_session, get_rbac_service
+from session_manager import User
 from utils.group_acl import canonical_group_role, canonical_user_principal
 
 ORIGIN = "https://sharepoint.example.test"
@@ -919,6 +928,25 @@ def test_ad_only_document_matches_connected_reader_and_revokes_without_reingest(
     server.current_user = BOB
     password_file = tmp_path / "bind-password"
     password_file.write_text("fixture-password\n")
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'settings.db'}", poolclass=NullPool
+    )
+    make_session = async_sessionmaker(engine)
+
+    async def prepare_database():
+        async with engine.begin() as db:
+            await db.run_sync(WorkspaceConfig.__table__.create)
+
+    async def get_session():
+        async with make_session() as session:
+            yield session
+
+    async def select_profile(profile):
+        async with asynccontextmanager(get_session)() as session:
+            return await adapter.save_directory_settings(session, profile, None)
+
+    run(prepare_database())
+    monkeypatch.setattr(_directory, "get_session", get_session)
     for name, value in {
         "ORIGIN": ORIGIN,
         "DOMAIN": "CORP",
@@ -947,6 +975,9 @@ def test_ad_only_document_matches_connected_reader_and_revokes_without_reingest(
             return False
 
         def search(self, base, query, *, attributes=(), **options):
+            if query == "(objectClass=*)":
+                self.entries = [SimpleNamespace(entry_dn=base)]
+                return True
             if "(sAMAccountName=bob)" not in query:
                 self.entries = []
                 return
@@ -965,6 +996,63 @@ def test_ad_only_document_matches_connected_reader_and_revokes_without_reingest(
         return set(run(adapter.get_current_user_group_roles())) & set(acl.allowed_principals)
 
     assert acl.allowed_users == []
+    assert not matching_roles()
+    approved = {"origin": ORIGIN, "domain": "CORP"}
+
+    async def configure_from_admin_api():
+        app = FastAPI()
+        endpoint = "/connectors/{connector_type}/directory"
+        app.add_api_route(endpoint, plugin_connectors.directory_settings)
+        app.add_api_route(endpoint, plugin_connectors.save_directory_settings, methods=["PUT"])
+        app.add_api_route(
+            endpoint + "/test", plugin_connectors.test_directory_connection, methods=["POST"]
+        )
+
+        async def resolve_user_id(user):
+            return user.user_id
+
+        async def current_user():
+            return User(user_id=role, email=f"{role}@example.test", name=role)
+
+        async def permissions(user_id, *, role_override=None):
+            return {"connectors:manage:access"} if user_id == "admin" else set()
+
+        async def audit_denied(*args):
+            pass
+
+        app.dependency_overrides[get_current_user] = current_user
+        app.dependency_overrides[get_db_session] = get_session
+        app.dependency_overrides[get_rbac_service] = lambda: SimpleNamespace(
+            get_user_permissions=permissions, audit_denied=audit_denied
+        )
+        monkeypatch.setattr(permission_dependencies, "_resolve_db_user_id", resolve_user_id)
+        monkeypatch.setattr(
+            plugin_connectors, "get_plugin_connector_class", lambda _: type(adapter)
+        )
+        monkeypatch.setenv("OPENRAG_RBAC_ENFORCE", "false")
+        url = "/connectors/sharepoint_onprem/directory"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            role = "reader"
+            assert (await client.get(url)).status_code == 403
+            assert (await client.put(url, json={"profile": approved})).status_code == 403
+            assert (await client.post(url + "/test")).status_code == 403
+            role = "admin"
+            assert (await client.get(url)).json() == {"profile": approved, "enabled": False}
+            assert (await client.post(url + "/test")).json() == {"verified": True}
+            assert (
+                await client.put(
+                    url, json={"profile": {**approved, "origin": "https://other.example"}}
+                )
+            ).status_code == 422
+            assert (await client.put(url, json={"profile": approved})).json() == {
+                "profile": approved,
+                "enabled": True,
+            }
+            assert (await client.get(url)).json() == {"profile": approved, "enabled": True}
+
+    run(configure_from_admin_api())
     assert matching_roles() == {group_role(ENGINEERING["LoginName"])}
     assert group_role("c:0+.w|s-1-5-21-4-5-6-1105") not in run(
         adapter.get_current_user_group_roles()
@@ -983,8 +1071,14 @@ def test_ad_only_document_matches_connected_reader_and_revokes_without_reingest(
     assert not matching_roles()
     monkeypatch.setenv("OPENRAG_SHAREPOINT_AD_ORIGIN", ORIGIN)
 
+    run(select_profile(None))
+    assert not matching_roles()
+    run(select_profile(approved))
+    assert matching_roles()
+
     Directory.sid = None
     assert not matching_roles()
+    run(engine.dispose())
 
 
 @pytest.mark.parametrize(

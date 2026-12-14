@@ -60,7 +60,7 @@ Not read: site collection administrators, web-application user policies (includi
 
 ### Optional AD authorization for CPD
 
-Configure these backend environment variables for one trusted Windows-claims farm and its directory domain. Leave `OPENRAG_SHAREPOINT_AD_ORIGIN` unset to keep current direct and SharePoint site-group access without AD lookup.
+The deployment operator provides one approved directory profile for a Windows-claims farm. An OpenRAG administrator then opens **Settings → Connectors → SharePoint Server → Configure → Advanced**, tests the connection, and selects the approved profile to enable group lookups. The **Advanced** tab is visible only to administrators when an approved profile exists. Direct and SharePoint site-group access keep working when the profile is off. Users still enter only their own SharePoint account in the connection popup.
 
 | Variable | Value |
 |---|---|
@@ -71,6 +71,8 @@ Configure these backend environment variables for one trusted Windows-claims far
 | `OPENRAG_SHAREPOINT_AD_BIND_DN` | Read-only identity permitted to search the users and read `tokenGroups`. |
 | `OPENRAG_SHAREPOINT_AD_PASSWORD_FILE` | Path to the mounted bind-password secret; never put the password in a ticket or connection form. |
 | `OPENRAG_SHAREPOINT_AD_CA_BUNDLE` | CA bundle for the directory certificate if not already in backend trust. |
+
+The connection test verifies the LDAPS bind and search base. Test an AD-only reader separately to confirm group permissions. The admin page shows only the approved farm and domain; directory credentials remain deployment-managed.
 
 Verify the farm-to-domain mapping and Global Catalog availability before enabling the lookup. The connector uses the account returned by SharePoint and accepts only security-group SIDs from that account's AD domain. An unavailable directory supplies no AD grants on refresh; direct and SharePoint site-group grants still apply. AD membership changes take effect when the reader's DLS lookup row next refreshes successfully (`OPENRAG_DLS_PRINCIPAL_REFRESH_TTL`, 60 seconds by default). If OpenSearch cannot update that row, existing grants can persist until a write succeeds. Existing files that already carry the matching group claim do not require reingestion for membership changes.
 

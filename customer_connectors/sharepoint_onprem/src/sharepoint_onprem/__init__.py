@@ -40,7 +40,7 @@ from utils.group_acl import (
     unique_acl_principals,
 )
 
-from ._directory import current_user_group_claims
+from . import _directory
 
 # Stdlib logging is bridged into the host's structlog pipeline. The host drops
 # sub-ERROR records from installed packages, so operator-actionable
@@ -308,6 +308,10 @@ class SharePointOnPremConnector(BaseConnector):
     # A removed site or a permission-trimmed library also drops files from the
     # listing; only a 404 at the file endpoint proves a deletion.
     REQUIRES_CONFIRMED_DELETION = True
+    WORKSPACE_DIRECTORY_SETTINGS = True
+    get_directory_settings = staticmethod(_directory.get_directory_settings)
+    save_directory_settings = staticmethod(_directory.save_directory_settings)
+    test_directory_connection = staticmethod(_directory.test_directory_connection)
     CONFIG_FIELDS = (
         {"name": "root_url", "label": "Server URL (HTTPS)", "type": "text", "required": True},
         {"name": "username", "label": "Username", "type": "secret", "required": True},
@@ -1348,8 +1352,8 @@ class SharePointOnPremConnector(BaseConnector):
         groups = set(identity.allowed_groups)
         return [principal for principal in identity.allowed_principals if principal not in groups]
 
-    def _current_user_group_roles(self) -> list[str]:
-        identity = self._current_identity()
+    async def get_current_user_group_roles(self) -> list[str]:
+        identity = await asyncio.to_thread(self._current_identity)
         login = next(
             (
                 label["external_id"]
@@ -1361,18 +1365,13 @@ class SharePointOnPremConnector(BaseConnector):
         # Directory memberships are not cached with the SharePoint identity.
         # Each DLS refresh must be able to replace revoked or unavailable grants.
         origin = self._approved_origin
+        claims = await _directory.current_user_group_claims(origin, login)
         return unique_acl_principals(
             [
                 *identity.allowed_groups,
-                *(
-                    canonical_group_role(_PROVIDER, origin, claim)
-                    for claim in current_user_group_claims(origin, login)
-                ),
+                *(canonical_group_role(_PROVIDER, origin, claim) for claim in claims),
             ]
         )
-
-    async def get_current_user_group_roles(self) -> list[str]:
-        return await asyncio.to_thread(self._current_user_group_roles)
 
     async def get_current_user_principal_labels(self) -> list[dict]:
         return list((await asyncio.to_thread(self._current_identity)).allowed_principal_labels)

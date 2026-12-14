@@ -14,8 +14,18 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "@/components/ui/settings-tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { apiClient } from "@/lib/api-client";
+import {
+  SharePointDirectorySettings,
+  useSharePointDirectorySettings,
+} from "./sharepoint-directory-settings";
 
 interface Defaults {
   connection_id?: string | null;
@@ -52,6 +62,9 @@ export default function PluginSettingsDialog({
   setOpen: (open: boolean) => void;
 }) {
   const queryClient = useQueryClient();
+  const { data: directory } = useSharePointDirectorySettings(
+    connector.type === "sharepoint_onprem",
+  );
   const {
     data: defaults,
     isLoading,
@@ -164,105 +177,126 @@ export default function PluginSettingsDialog({
     }
   }
 
+  const connectionSettings = isLoading ? (
+    <p role="status">Loading settings…</p>
+  ) : defaultsError ? (
+    <div role="alert">
+      <p>
+        {defaultsError instanceof Error
+          ? defaultsError.message
+          : "Could not load settings"}
+      </p>
+      <Button type="button" variant="outline" onClick={() => refetch()}>
+        Retry
+      </Button>
+    </div>
+  ) : (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submit("save");
+      }}
+      className="space-y-4"
+    >
+      {fields.map((field) => (
+        <div key={field.name} className="space-y-2">
+          <Label htmlFor={`plugin-${field.name}`}>{field.label}</Label>
+          {field.name === "site_paths" && field.type === "text" ? (
+            <Textarea
+              id={`plugin-${field.name}`}
+              rows={4}
+              required={field.required}
+              value={config[field.name]}
+              onChange={(event) => {
+                setDraft((current) => ({
+                  ...current,
+                  [field.name]: event.target.value,
+                }));
+                setTested(false);
+              }}
+            />
+          ) : (
+            <Input
+              id={`plugin-${field.name}`}
+              type={field.type === "secret" ? "password" : "text"}
+              autoComplete="off"
+              required={
+                field.required &&
+                !(
+                  field.type === "secret" &&
+                  connectionId &&
+                  defaults?.secrets_set?.[field.name]
+                )
+              }
+              value={config[field.name]}
+              onChange={(event) => {
+                setDraft((current) => ({
+                  ...current,
+                  [field.name]: event.target.value,
+                }));
+                setTested(false);
+              }}
+            />
+          )}
+          {field.type === "secret" &&
+            Boolean(defaults?.secrets_set?.[field.name]) && (
+              <p className="text-xs text-muted-foreground">
+                Saved secret available. Leave blank to keep it.
+              </p>
+            )}
+        </div>
+      ))}
+      {error && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
+      {tested && (
+        <p role="status" className="text-sm">
+          Connection tested; save to persist these settings.
+        </p>
+      )}
+      <DialogFooter>
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() => void submit("test")}
+          disabled={busy !== null}
+        >
+          Test connection
+        </Button>
+        <Button type="submit" disabled={busy !== null}>
+          {busy === "save" ? "Saving…" : "Save"}
+        </Button>
+      </DialogFooter>
+    </form>
+  );
+
   return (
     <Dialog open onOpenChange={setOpen}>
       <DialogContent className="max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Configure {connector.name}</DialogTitle>
         </DialogHeader>
-        {isLoading ? (
-          <p role="status">Loading settings…</p>
-        ) : defaultsError ? (
-          <div role="alert">
-            <p>
-              {defaultsError instanceof Error
-                ? defaultsError.message
-                : "Could not load settings"}
-            </p>
-            <Button type="button" variant="outline" onClick={() => refetch()}>
-              Retry
-            </Button>
-          </div>
+        {directory?.profile ? (
+          <Tabs defaultValue="connection">
+            <TabsList aria-label="SharePoint Server settings">
+              <TabsTrigger value="connection">Connection</TabsTrigger>
+              <TabsTrigger value="advanced">Advanced</TabsTrigger>
+            </TabsList>
+            <TabsContent value="connection" className="mt-2">
+              {connectionSettings}
+            </TabsContent>
+            <TabsContent value="advanced" className="mt-2">
+              <SharePointDirectorySettings
+                key={`${directory.profile.origin}|${directory.profile.domain}`}
+                profile={directory.profile}
+                enabled={directory.enabled}
+              />
+            </TabsContent>
+          </Tabs>
         ) : (
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              void submit("save");
-            }}
-            className="space-y-4"
-          >
-            {fields.map((field) => (
-              <div key={field.name} className="space-y-2">
-                <Label htmlFor={`plugin-${field.name}`}>{field.label}</Label>
-                {field.name === "site_paths" && field.type === "text" ? (
-                  <Textarea
-                    id={`plugin-${field.name}`}
-                    rows={4}
-                    required={field.required}
-                    value={config[field.name]}
-                    onChange={(event) => {
-                      setDraft((current) => ({
-                        ...current,
-                        [field.name]: event.target.value,
-                      }));
-                      setTested(false);
-                    }}
-                  />
-                ) : (
-                  <Input
-                    id={`plugin-${field.name}`}
-                    type={field.type === "secret" ? "password" : "text"}
-                    autoComplete="off"
-                    required={
-                      field.required &&
-                      !(
-                        field.type === "secret" &&
-                        connectionId &&
-                        defaults?.secrets_set?.[field.name]
-                      )
-                    }
-                    value={config[field.name]}
-                    onChange={(event) => {
-                      setDraft((current) => ({
-                        ...current,
-                        [field.name]: event.target.value,
-                      }));
-                      setTested(false);
-                    }}
-                  />
-                )}
-                {field.type === "secret" &&
-                  Boolean(defaults?.secrets_set?.[field.name]) && (
-                    <p className="text-xs text-muted-foreground">
-                      Saved secret available. Leave blank to keep it.
-                    </p>
-                  )}
-              </div>
-            ))}
-            {error && (
-              <p role="alert" className="text-sm text-destructive">
-                {error}
-              </p>
-            )}
-            {tested && (
-              <p role="status" className="text-sm">
-                Connection tested; save to persist these settings.
-              </p>
-            )}
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => void submit("test")}
-                disabled={busy !== null}
-              >
-                Test connection
-              </Button>
-              <Button type="submit" disabled={busy !== null}>
-                {busy === "save" ? "Saving…" : "Save"}
-              </Button>
-            </DialogFooter>
-          </form>
+          connectionSettings
         )}
       </DialogContent>
     </Dialog>
