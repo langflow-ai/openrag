@@ -40,6 +40,8 @@ from utils.group_acl import (
     unique_acl_principals,
 )
 
+from ._directory import current_user_group_claims
+
 # Stdlib logging is bridged into the host's structlog pipeline. The host drops
 # sub-ERROR records from installed packages, so operator-actionable
 # configuration errors are logged at ERROR, as are denied access, timeouts and
@@ -1346,8 +1348,31 @@ class SharePointOnPremConnector(BaseConnector):
         groups = set(identity.allowed_groups)
         return [principal for principal in identity.allowed_principals if principal not in groups]
 
+    def _current_user_group_roles(self) -> list[str]:
+        identity = self._current_identity()
+        login = next(
+            (
+                label["external_id"]
+                for label in identity.allowed_principal_labels
+                if label["kind"] == "user"
+            ),
+            None,
+        )
+        # Directory memberships are not cached with the SharePoint identity.
+        # Each DLS refresh must be able to replace revoked or unavailable grants.
+        origin = self._approved_origin
+        return unique_acl_principals(
+            [
+                *identity.allowed_groups,
+                *(
+                    canonical_group_role(_PROVIDER, origin, claim)
+                    for claim in current_user_group_claims(origin, login)
+                ),
+            ]
+        )
+
     async def get_current_user_group_roles(self) -> list[str]:
-        return list((await asyncio.to_thread(self._current_identity)).allowed_groups)
+        return await asyncio.to_thread(self._current_user_group_roles)
 
     async def get_current_user_principal_labels(self) -> list[dict]:
         return list((await asyncio.to_thread(self._current_identity)).allowed_principal_labels)

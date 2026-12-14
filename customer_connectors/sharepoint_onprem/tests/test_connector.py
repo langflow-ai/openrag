@@ -10,8 +10,9 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 import pytest
 import requests
 import sharepoint_onprem
+from ldap3.core.exceptions import LDAPSocketOpenError
 from requests_ntlm import HttpNtlmAuth
-from sharepoint_onprem import SharePointOnPremConnector
+from sharepoint_onprem import SharePointOnPremConnector, _directory
 
 from utils.group_acl import canonical_group_role, canonical_user_principal
 
@@ -905,6 +906,85 @@ def test_connected_user_matches_the_principals_recorded_at_ingest(connector):
     labels = run(adapter.get_current_user_principal_labels())
     assert {label["display_name"] for label in labels} == {"Alice", "Alpha Members"}
     assert len(server.calls) == before  # one lookup serves every hook
+
+
+def test_ad_only_document_matches_connected_reader_and_revokes_without_reingest(
+    connector, monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    adapter, server = connector
+    server.role_assignments = [{"Member": ENGINEERING, "RoleDefinitionBindings": READ}]
+    acl = run(adapter.get_file_content(first_file(adapter))).acl
+    server.current_user = BOB
+    password_file = tmp_path / "bind-password"
+    password_file.write_text("fixture-password\n")
+    for name, value in {
+        "ORIGIN": ORIGIN,
+        "DOMAIN": "CORP",
+        "HOST": "dc.corp.example",
+        "BASE_DN": "DC=corp,DC=example",
+        "BIND_DN": "CN=Reader,DC=corp,DC=example",
+        "PASSWORD_FILE": str(password_file),
+    }.items():
+        monkeypatch.setenv(f"OPENRAG_SHAREPOINT_AD_{name}", value)
+
+    class Directory:
+        sid = bytes.fromhex("01050000000000051500000001000000020000000300000051040000")
+        user_sid = bytes.fromhex("01050000000000051500000001000000020000000300000052040000")
+        foreign_sid = bytes.fromhex("01050000000000051500000004000000050000000600000051040000")
+        unavailable = False
+
+        def __init__(self, server, **options):
+            self.entries = []
+
+        def __enter__(self):
+            if self.unavailable:
+                raise LDAPSocketOpenError("directory offline")
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def search(self, base, query, *, attributes=(), **options):
+            if "(sAMAccountName=bob)" not in query:
+                self.entries = []
+                return
+            raw = {"objectSid": [self.user_sid]}
+            if "tokenGroups" in attributes:
+                raw["tokenGroups"] = (
+                    [self.sid, self.foreign_sid] if self.sid else [self.foreign_sid]
+                )
+            self.entries = [
+                SimpleNamespace(entry_dn="CN=Bob,DC=corp,DC=example", entry_raw_attributes=raw)
+            ]
+
+    monkeypatch.setattr(_directory, "Connection", Directory)
+
+    def matching_roles():
+        return set(run(adapter.get_current_user_group_roles())) & set(acl.allowed_principals)
+
+    assert acl.allowed_users == []
+    assert matching_roles() == {group_role(ENGINEERING["LoginName"])}
+    assert group_role("c:0+.w|s-1-5-21-4-5-6-1105") not in run(
+        adapter.get_current_user_group_roles()
+    )
+
+    Directory.unavailable = True
+    assert not matching_roles()
+    assert sharepoint_group_role(7) in run(adapter.get_current_user_group_roles())
+    Directory.unavailable = False
+    assert matching_roles()
+
+    monkeypatch.setenv("OPENRAG_SHAREPOINT_AD_DOMAIN", "OTHER")
+    assert not matching_roles()
+    monkeypatch.setenv("OPENRAG_SHAREPOINT_AD_DOMAIN", "CORP")
+    monkeypatch.setenv("OPENRAG_SHAREPOINT_AD_ORIGIN", "https://other.example")
+    assert not matching_roles()
+    monkeypatch.setenv("OPENRAG_SHAREPOINT_AD_ORIGIN", ORIGIN)
+
+    Directory.sid = None
+    assert not matching_roles()
 
 
 @pytest.mark.parametrize(

@@ -50,13 +50,29 @@ Each download reads the file's SharePoint permissions and indexes them with the 
 - **What is read:** the role assignments on the file's list item (`ListItemAllFields/RoleAssignments`). For a file that inherits, SharePoint returns the folder's, library's or site's assignments, so inherited and unique permissions both work. Only permission levels that include *View Items* count; *Limited Access* grants nothing.
 - **Users** granted directly: their SharePoint e-mail goes into `allowed_users` (as sent and lower-cased), or their full claims login (e.g. `i:0#.w|corp\alice`) when SharePoint has no e-mail, and a `u:spserver:…` principal built from their login name into `allowed_principals`. A bare account name is deliberately not used: it could alias an unrelated OpenRAG user. The Knowledge chunks page shows users, principals and groups by display name (`allowed_principal_labels`).
 - **SharePoint groups** (site groups such as Owners, Members and Visitors): recorded as a `g:spserver:…` group and expanded to their member users and AD groups through `sitegroups/getbyid(<id>)/users`.
-- **AD security groups and distribution lists**, including claims such as *All Authenticated Users* and *Everyone*: recorded as `g:spserver:…` groups with display labels. SharePoint REST cannot list their members, so they do not yet grant access to anyone in OpenRAG. Grant users directly or through a SharePoint group.
+- **AD security groups**: recorded as `g:spserver:…` groups. For the configured Windows domain, OpenRAG can match direct and nested security-group membership through LDAPS. It does not list AD group members in Document Details. Distribution lists and broad SharePoint claims such as *Everyone* are not resolved as AD memberships.
 - **Drafts:** when the version the account downloads is a draft (`File.Level` 2), only principals with *Edit Items* (library draft visibility "Author") count, or principals with *Approve Items* plus the item's author when SharePoint's `GetUserEffectivePermissions` says the author can still view the item ("Approver"), following the library's `DraftVersionVisibility`. A checked-out file (`File.Level` 255) is not downloaded: SharePoint does not say whether its last checked-in version is published or a draft, so its readers are unknown. The sync reports the file as failed and keeps the version and permissions already indexed (a file never synced before is not indexed) until it is checked in and re-synced. If the file changes between reading its metadata and downloading it, the download fails and the next sync retries it.
 - **Owner:** the indexed `owner` is the OpenRAG user who ran the sync, and that user can always find the file. The SharePoint author is not recorded as an owner.
 
 A user finds a document when their OpenRAG sign-in e-mail equals a SharePoint e-mail in `allowed_users`, or when they connect their own SharePoint account in OpenRAG: the connector then resolves their login and SharePoint group memberships on every nominated site (`currentuser`, `currentuser/groups`) to the same principals. A site that denies the account, or no longer exists, contributes no groups and the other sites still count; a timeout fails the lookup and is retried on the next refresh. The OpenRAG user who saves the service-account connection receives that account's principals in the same way.
 
-Not read: site collection administrators, web-application user policies (including *Deny* policies) and anonymous access. Do not ingest from a web application whose policies deny or grant access beyond site permissions. Permission changes take effect on the next sync of the file.
+Not read: site collection administrators, web-application user policies (including *Deny* policies) and anonymous access. Do not ingest from a web application whose policies deny or grant access beyond site permissions. SharePoint file permission changes take effect on the next sync of the file.
+
+### Optional AD authorization for CPD
+
+Configure these backend environment variables for one trusted Windows-claims farm and its directory domain. Leave `OPENRAG_SHAREPOINT_AD_ORIGIN` unset to keep current direct and SharePoint site-group access without AD lookup.
+
+| Variable | Value |
+|---|---|
+| `OPENRAG_SHAREPOINT_AD_ORIGIN` | Exact HTTPS origin from `OPENRAG_SHAREPOINT_ALLOWED_ORIGINS`. |
+| `OPENRAG_SHAREPOINT_AD_DOMAIN` | Domain prefix that the farm returns in `DOMAIN\account` Windows claims. |
+| `OPENRAG_SHAREPOINT_AD_HOST` | Approved AD domain controller hostname, reachable on LDAPS port 636. |
+| `OPENRAG_SHAREPOINT_AD_BASE_DN` | Search base in that same domain, covering the SharePoint users. |
+| `OPENRAG_SHAREPOINT_AD_BIND_DN` | Read-only identity permitted to search the users and read `tokenGroups`. |
+| `OPENRAG_SHAREPOINT_AD_PASSWORD_FILE` | Path to the mounted bind-password secret; never put the password in a ticket or connection form. |
+| `OPENRAG_SHAREPOINT_AD_CA_BUNDLE` | CA bundle for the directory certificate if not already in backend trust. |
+
+Verify the farm-to-domain mapping and Global Catalog availability before enabling the lookup. The connector uses the account returned by SharePoint and accepts only security-group SIDs from that account's AD domain. An unavailable directory supplies no AD grants on refresh; direct and SharePoint site-group grants still apply. AD membership changes take effect when the reader's DLS lookup row next refreshes successfully (`OPENRAG_DLS_PRINCIPAL_REFRESH_TTL`, 60 seconds by default). If OpenSearch cannot update that row, existing grants can persist until a write succeeds. Existing files that already carry the matching group claim do not require reingestion for membership changes.
 
 If SharePoint refuses a file's permissions or returns an unusable answer (403 without Enumerate Permissions, a group that disappeared, a malformed response), the file is indexed for the connection owner only and the backend logs `Failed to read SharePoint permissions for a file` at ERROR. A re-sync after the fix restores the grants. Timeouts and connection failures fail the file instead and leave the index unchanged.
 
