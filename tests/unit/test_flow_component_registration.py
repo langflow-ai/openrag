@@ -7,12 +7,13 @@ even when the node is OpenRAG's own component, and whatever its code says.
 
 OpenRAG's components reach that registry one way: the image copies
 ``custom_components/`` to ``LANGFLOW_COMPONENTS_PATH``, and Langflow loads each
-subfolder as an inline bundle keyed ``ext:<bundle>:<ClassName>@extra``. It then
-accepts a node type that equals that key, the bare class name, the class name
-without its ``Component`` suffix, or the component's ``name`` attribute
-(``lfx.utils.component_aliases``). This test applies the same rules, so renaming
-a class, a ``name`` or the bundle folder without updating the flows fails here
-rather than at chat or ingest time.
+subfolder as an inline bundle keyed ``ext:<bundle>:<ClassName>@extra``. From that
+key, ``lfx.utils.component_aliases`` derives the other node types it accepts: the
+bare class name and the class name without its ``Component`` suffix. It can also
+match a component's ``name`` or ``display_name``, but bundled templates carry
+``name=None``, so this test accepts only the key-derived types. Renaming a class or
+the bundle folder without updating the flows therefore fails here rather than at
+chat or ingest time.
 
 Code drift is a separate failure mode, covered by test_flow_component_sync.py.
 """
@@ -35,23 +36,6 @@ CLASS_RE = re.compile(r"^class\s+(\w+)\s*\(", re.MULTILINE)
 MINIMUM_OPENRAG_NODES = 12
 
 
-def _class_attr(node: ast.ClassDef, attr: str) -> str | None:
-    for stmt in node.body:
-        if isinstance(stmt, ast.Assign):
-            targets = stmt.targets
-        elif isinstance(stmt, ast.AnnAssign):
-            targets = [stmt.target]
-        else:
-            continue
-        if (
-            any(isinstance(t, ast.Name) and t.id == attr for t in targets)
-            and isinstance(stmt.value, ast.Constant)
-            and isinstance(stmt.value.value, str)
-        ):
-            return stmt.value.value
-    return None
-
-
 def _is_component_class(node: ast.ClassDef) -> bool:
     """Langflow registers classes that inherit from a component base, e.g.
     ``Component``, ``LCModelComponent`` or ``LCEmbeddingsModel``. Helper classes in
@@ -72,21 +56,20 @@ def _bundled_components() -> dict[str, frozenset[str]]:
             for node in tree.body:
                 if not isinstance(node, ast.ClassDef) or not _is_component_class(node):
                     continue
-                aliases = {
-                    f"ext:{bundle_dir.name}:{node.name}@extra",
-                    node.name,
-                    node.name.removesuffix("Component"),
-                }
-                if name := _class_attr(node, "name"):
-                    aliases.add(name)
-                components[node.name] = frozenset(aliases)
+                components[node.name] = frozenset(
+                    {
+                        f"ext:{bundle_dir.name}:{node.name}@extra",
+                        node.name,
+                        node.name.removesuffix("Component"),
+                    }
+                )
     return components
 
 
 BUNDLED = _bundled_components()
 
 
-def _openrag_nodes() -> list[tuple[str, str, str, str | None]]:
+def _openrag_nodes(flow_dir: Path = FLOW_DIR) -> list[tuple[str, str, str, str | None]]:
     """Find (flow, node id, node type, bundled class) for every OpenRAG node.
 
     A node is OpenRAG's if its type names the OpenRAG bundle or its embedded code
@@ -94,7 +77,7 @@ def _openrag_nodes() -> list[tuple[str, str, str, str | None]]:
     bundle but its class is not in it.
     """
     found = []
-    for flow_path in sorted(FLOW_DIR.glob("*.json")):
+    for flow_path in sorted(flow_dir.glob("*.json")):
         flow = json.loads(flow_path.read_text(encoding="utf-8"))
         for node in flow.get("data", {}).get("nodes", []):
             data = node.get("data", {})
@@ -155,9 +138,9 @@ def test_openrag_node_type_resolves_to_a_bundled_component(
 
 
 @pytest.mark.parametrize(
-    ("node_type", "bundled_class"),
+    ("node_type", "code_class"),
     [
-        # Type no longer matches after the component's ``name`` was renamed.
+        # The node still uses an old type after its class was renamed.
         ("OpenAICompatibleEmbeddingV2", "OpenAICompatibleEmbeddingComponent"),
         # A bundle key whose class was removed or renamed.
         ("ext:openrag:OpenAICompatibleRerankerComponent@extra", None),
@@ -165,6 +148,25 @@ def test_openrag_node_type_resolves_to_a_bundled_component(
         ("ext:openrag_old:OpenAICompatibleLLMComponent@extra", "OpenAICompatibleLLMComponent"),
     ],
 )
-def test_unresolvable_node_types_are_caught(node_type, bundled_class):
-    """Proves the check fails on the drift that produced #2363's error."""
-    assert unresolved_reason(node_type, bundled_class) is not None
+def test_unresolvable_node_types_are_caught(tmp_path, node_type, code_class):
+    """Proves the check fails on the drift that produced #2363's error.
+
+    Each case goes through flow discovery, so a discovery bug that skipped the
+    node would fail here instead of letting the check pass for free.
+    """
+    code = f"class {code_class}(Component):\n    pass\n" if code_class else "print('hi')\n"
+    node = {
+        "data": {
+            "id": "fixture",
+            "type": node_type,
+            "node": {"template": {"code": {"value": code}}},
+        }
+    }
+    (tmp_path / "fixture.json").write_text(
+        json.dumps({"data": {"nodes": [node]}}), encoding="utf-8"
+    )
+
+    discovered = _openrag_nodes(tmp_path)
+
+    assert [(t, c) for _, _, t, c in discovered] == [(node_type, code_class)]
+    assert unresolved_reason(node_type, code_class) is not None
