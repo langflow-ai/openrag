@@ -12,6 +12,18 @@ Migrated database fields:
 - variable.value: All encrypted variable values
 - folder.auth_settings: MCP oauth_client_secret and api_key fields
 - sso_config.client_secret_encrypted: SSO/OIDC client secrets
+- apikey.api_key: stored API key values
+- deployment_provider_account.api_key: deployment provider credentials
+- connection_secret.encrypted_payload: connection credentials (when the table exists)
+- trigger.signing_secret_encrypted: webhook trigger signing secrets (when the table exists)
+- mcp_server.config: secret values in the env and headers maps, and the
+  --headers values in args
+
+Values that already decrypt under the new key are left as they are, so a rerun
+with the same old and new keys finishes a rotation that skipped some fields.
+
+Run it with Langflow stopped and no background jobs queued or running: queued
+jobs' request overrides are encrypted under the key and are not rotated.
 
 Usage:
     uv run python scripts/migrate_secret_key.py --help
@@ -22,17 +34,18 @@ Usage:
 import argparse
 import base64
 import binascii
+import hashlib
 import json
 import os
 import platform
 import random
 import secrets
 import sys
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -40,7 +53,19 @@ from platformdirs import user_cache_dir
 from sqlalchemy import create_engine, inspect, text
 
 MINIMUM_KEY_LENGTH = 32
+# Columns that hold a single Fernet token: (table, primary key, column, description).
+FERNET_TOKEN_COLUMNS = [
+    # Authentication uses apikey.api_key_hash, but the stored value is lost if not rotated.
+    ("apikey", "id", "api_key", "stored API key values"),
+    ("deployment_provider_account", "id", "api_key", "deployment provider API keys"),
+    ("connection_secret", "connection_id", "encrypted_payload", "connection credentials"),
+    ("trigger", "id", "signing_secret_encrypted", "trigger signing secrets"),
+]
 SENSITIVE_AUTH_FIELDS = ["oauth_client_secret", "api_key"]
+# Must match langflow.services.auth.mcp_encryption.MCP_SECRET_CONFIG_MAPS
+MCP_SECRET_CONFIG_MAPS = ("env", "headers")
+FERNET_VERSION_BYTE = 0x80
+FERNET_MIN_TOKEN_BYTES = 73  # version + timestamp + IV + one AES block + HMAC
 # Must match langflow.services.variable.constants.CREDENTIAL_TYPE
 CREDENTIAL_TYPE = "Credential"
 SSO_ENVELOPE_HEADER = "lf-sso:v1:hkdf-sha256-v1:aes-256-gcm"
@@ -120,27 +145,34 @@ def write_secret_key_to_file(config_dir: Path, key: str, filename: str = "secret
 
 
 def ensure_valid_key(s: str) -> bytes:
-    """Convert a secret key string to valid Fernet key bytes.
+    """Convert a secret key string to the Fernet key Langflow encrypts with.
 
-    For keys shorter than MINIMUM_KEY_LENGTH (32), generates a deterministic
-    key by seeding random with the input string. For longer keys, pads with
-    '=' to ensure valid base64 encoding.
+    For keys shorter than MINIMUM_KEY_LENGTH (32), the key is the SHA-256 digest
+    of the secret, as Langflow has done since 1.10.1. For longer keys, pads with
+    '=' only when the length is not a multiple of 4.
 
-    NOTE: This function is duplicated from langflow.services.auth.utils.ensure_valid_key
-    to keep the migration script self-contained (can run without full Langflow installation).
-    Keep in sync if encryption logic changes.
+    NOTE: This mirrors langflow.services.auth.utils.ensure_fernet_key so the
+    script runs without a Langflow installation. Keep in sync if encryption logic changes.
     """
     if len(s) < MINIMUM_KEY_LENGTH:
-        random.seed(s)
-        key = bytes(random.getrandbits(8) for _ in range(32))
-        return base64.urlsafe_b64encode(key)
-    padding_needed = 4 - len(s) % 4
-    return (s + "=" * padding_needed).encode()
+        return base64.urlsafe_b64encode(hashlib.sha256(s.encode()).digest())
+    return (s + "=" * (-len(s) % 4)).encode()
+
+
+def legacy_short_key(s: str) -> bytes:
+    """The pre-1.10.1 key for a short secret, used only to read values written back then.
+
+    Mirrors langflow.services.auth.utils._ensure_legacy_fernet_key.
+    """
+    legacy_random = random.Random(s)  # noqa: S311 - reproduces a historical derivation, never encrypts
+    return base64.urlsafe_b64encode(bytes(legacy_random.getrandbits(8) for _ in range(32)))
 
 
 def decrypt_with_key(encrypted: str, key: str) -> str:
-    """Decrypt data with the given key."""
+    """Decrypt data with the given key, reading pre-1.10.1 values of short keys too."""
     fernet = Fernet(ensure_valid_key(key))
+    if len(key) < MINIMUM_KEY_LENGTH:
+        fernet = MultiFernet([fernet, Fernet(legacy_short_key(key))])
     return fernet.decrypt(encrypted.encode()).decode()
 
 
@@ -154,13 +186,20 @@ def migrate_value(encrypted: str, old_key: str, new_key: str) -> str | None:
     """Decrypt with old key and re-encrypt with new key.
 
     Returns:
-        The re-encrypted value, or None if decryption fails (invalid key or corrupted data).
+        The re-encrypted value, the value unchanged if it already decrypts under
+        the new key, or None if neither key decrypts it (wrong key or corrupted data).
     """
     try:
         plaintext = decrypt_with_key(encrypted, old_key)
         return encrypt_with_key(plaintext, new_key)
+    # ValueError: the old key cannot build a Fernet, so no value can be under it.
+    except (InvalidToken, ValueError):
+        pass
+    try:
+        decrypt_with_key(encrypted, new_key)
     except InvalidToken:
         return None
+    return encrypted
 
 
 def _derive_sso_key(master_key: str) -> bytes:
@@ -216,12 +255,20 @@ def encrypt_sso_secret_with_key(plaintext: str, key: str) -> str:
 
 
 def migrate_sso_secret(envelope: str, old_key: str, new_key: str) -> str | None:
-    """Rewrap an SSO client-secret envelope under a replacement master key."""
+    """Rewrap an SSO client-secret envelope under a replacement master key.
+
+    Returns the envelope unchanged if it already decrypts under the new key.
+    """
     try:
         plaintext = decrypt_sso_secret_with_key(envelope, old_key)
         return encrypt_sso_secret_with_key(plaintext, new_key)
     except (InvalidTag, UnicodeDecodeError, ValueError):
+        pass
+    try:
+        decrypt_sso_secret_with_key(envelope, new_key)
+    except (InvalidTag, UnicodeDecodeError, ValueError):
         return None
+    return envelope
 
 
 def migrate_auth_settings(
@@ -243,6 +290,85 @@ def migrate_auth_settings(
             else:
                 failed_fields.append(field)
     return result, failed_fields
+
+
+def looks_like_fernet_token(value: object) -> bool:
+    """Tell a Fernet token from a plaintext value without knowing the key.
+
+    mcp_server.config and apikey.api_key can hold plaintext values written before
+    encryption shipped, and those must be left alone rather than counted as failures.
+    """
+    if not isinstance(value, str):
+        return False
+    try:
+        raw = base64.urlsafe_b64decode(value.encode() + b"=" * (-len(value) % 4))
+    except (binascii.Error, ValueError):
+        return False
+    return len(raw) >= FERNET_MIN_TOKEN_BYTES and raw[0] == FERNET_VERSION_BYTE
+
+
+def mcp_header_arg_positions(args: object) -> list[int]:
+    """Indices of the values in repeated mcp-proxy ``--headers NAME VALUE`` arguments.
+
+    Mirrors langflow.services.auth.mcp_encryption._header_arg_positions.
+    """
+    if not isinstance(args, list):
+        return []
+    positions = []
+    index = 0
+    while index + 2 < len(args):
+        if args[index] == "--headers":
+            positions.append(index + 2)
+            index += 3
+        else:
+            index += 1
+    return positions
+
+
+def migrate_mcp_config(config: dict, old_key: str, new_key: str) -> tuple[dict, list[str]]:
+    """Re-encrypt the secret values inside an mcp_server.config entry.
+
+    Returns:
+        Tuple of (migrated_config, failed_fields) where failed_fields names
+        values that look encrypted but decrypt under neither key.
+    """
+    result = json.loads(json.dumps(config))
+    failed_fields = []
+    for map_name in MCP_SECRET_CONFIG_MAPS:
+        values = result.get(map_name)
+        if not isinstance(values, dict):
+            continue
+        for name, value in values.items():
+            if not looks_like_fernet_token(value):
+                continue
+            new_value = migrate_value(value, old_key, new_key)
+            if new_value:
+                values[name] = new_value
+            else:
+                failed_fields.append(f"{map_name}.{name}")
+    args = result.get("args")
+    for position in mcp_header_arg_positions(args):
+        if not looks_like_fernet_token(args[position]):
+            continue
+        new_value = migrate_value(args[position], old_key, new_key)
+        if new_value:
+            args[position] = new_value
+        else:
+            failed_fields.append(f"args[{position}]")
+    return result, failed_fields
+
+
+def mcp_config_tokens(config: dict) -> list[str]:
+    """Every Fernet token stored in an mcp_server.config entry."""
+    tokens = [
+        value
+        for map_name in MCP_SECRET_CONFIG_MAPS
+        if isinstance(config.get(map_name), dict)
+        for value in config[map_name].values()
+    ]
+    args = config.get("args")
+    tokens += [args[position] for position in mcp_header_arg_positions(args)]
+    return [token for token in tokens if looks_like_fernet_token(token)]
 
 
 def verify_migration(conn, new_key: str) -> tuple[int, int]:
@@ -304,6 +430,36 @@ def verify_migration(conn, new_key: str) -> tuple[int, int]:
         except (InvalidToken, json.JSONDecodeError):
             failed += 1
 
+    for table, key, column, _ in FERNET_TOKEN_COLUMNS:
+        if not inspect(conn).has_table(table):
+            continue
+        rows = conn.execute(
+            text(f"SELECT {key}, {column} FROM {table} WHERE {column} IS NOT NULL LIMIT 3")  # noqa: S608
+        ).fetchall()
+        for _, encrypted_value in rows:
+            if not looks_like_fernet_token(encrypted_value):
+                continue
+            try:
+                decrypt_with_key(encrypted_value, new_key)
+                verified += 1
+            except InvalidToken:
+                failed += 1
+
+    if inspect(conn).has_table("mcp_server"):
+        servers = conn.execute(
+            text("SELECT id, config FROM mcp_server WHERE config IS NOT NULL LIMIT 3")
+        ).fetchall()
+        for _, raw_config in servers:
+            try:
+                config = raw_config if isinstance(raw_config, dict) else json.loads(raw_config)
+                if not isinstance(config, dict):
+                    continue
+                for token in mcp_config_tokens(config):
+                    decrypt_with_key(token, new_key)
+                    verified += 1
+            except (InvalidToken, json.JSONDecodeError):
+                failed += 1
+
     if inspect(conn).has_table("sso_config"):
         configs = conn.execute(
             text(
@@ -326,6 +482,32 @@ def get_default_database_url(config_dir: Path) -> str | None:
     if default_db.exists():
         return f"sqlite:///{default_db}"
     return None
+
+
+def ensure_no_pending_encrypted_work(conn) -> None:
+    """Refuse rotation while jobs or OAuth callbacks may still need the old key."""
+    if inspect(conn).has_table("job"):
+        active_job = conn.execute(
+            text("SELECT 1 FROM job WHERE status IN ('queued', 'in_progress', 'suspended') LIMIT 1")
+        ).first()
+        if active_job:
+            print(
+                "Error: Queued, running, or suspended jobs must finish before rotating the secret key."
+            )
+            sys.exit(1)
+
+    if inspect(conn).has_table("connection_oauth"):
+        pending_oauth = conn.execute(
+            text(
+                "SELECT 1 FROM connection_oauth WHERE encrypted_verifier IS NOT NULL AND expires_at > :now LIMIT 1"
+            ),
+            {"now": datetime.now(UTC)},
+        ).first()
+        if pending_oauth:
+            print(
+                "Error: Pending OAuth connection flows must finish before rotating the secret key."
+            )
+            sys.exit(1)
 
 
 DATABASE_URL_DISPLAY_LENGTH = 50
@@ -369,6 +551,14 @@ def migrate(
         print(f"Using provided new key: {new_key}")
     print("  (Save this key - you'll need it if the migration fails after database commit)")
 
+    try:
+        Fernet(ensure_valid_key(new_key))
+    except ValueError:
+        print(
+            "Error: The new secret key is not usable: 32+ characters must be url-safe base64 of 32 bytes"
+        )
+        sys.exit(1)
+
     if old_key == new_key:
         print("Error: Old and new secret keys are the same")
         sys.exit(1)
@@ -392,6 +582,8 @@ def migrate(
 
     # Use begin() for atomic transaction - all changes commit together or rollback on failure
     with engine.begin() as conn:
+        ensure_no_pending_encrypted_work(conn)
+
         # Migrate user.store_api_key (empty strings mean "unset" and are not encrypted)
         print("\n1. Migrating user.store_api_key...")
         users = conn.execute(
@@ -404,7 +596,7 @@ def migrate(
         for user_id, encrypted_key in users:
             new_encrypted = migrate_value(encrypted_key, old_key, new_key)
             if new_encrypted:
-                if not dry_run:
+                if not dry_run and new_encrypted != encrypted_key:
                     conn.execute(
                         text('UPDATE "user" SET store_api_key = :val WHERE id = :id'),
                         {"val": new_encrypted, "id": user_id},
@@ -432,7 +624,7 @@ def migrate(
                 continue
             new_encrypted = migrate_value(encrypted_value, old_key, new_key)
             if new_encrypted:
-                if not dry_run:
+                if not dry_run and new_encrypted != encrypted_value:
                     conn.execute(
                         text("UPDATE variable SET value = :val WHERE id = :id"),
                         {"val": new_encrypted, "id": var_id},
@@ -476,7 +668,7 @@ def migrate(
                         f"   Warning: Could not migrate folder '{folder_name}' fields: {', '.join(failed_fields)}"
                     )
                     continue
-                if not dry_run:
+                if not dry_run and new_settings != settings_dict:
                     conn.execute(
                         text("UPDATE folder SET auth_settings = :val WHERE id = :id"),
                         {"val": json.dumps(new_settings), "id": folder_id},
@@ -502,7 +694,7 @@ def migrate(
             for config_id, encrypted_secret in configs:
                 new_encrypted = migrate_sso_secret(encrypted_secret, old_key, new_key)
                 if new_encrypted:
-                    if not dry_run:
+                    if not dry_run and new_encrypted != encrypted_secret:
                         conn.execute(
                             text(
                                 "UPDATE sso_config SET client_secret_encrypted = :secret WHERE id = :id"
@@ -517,6 +709,69 @@ def migrate(
         total_migrated += migrated
         total_failed += failed
 
+        step = 5
+        for table, key, column, description in FERNET_TOKEN_COLUMNS:
+            print(f"\n{step}. Migrating {description}...")
+            step += 1
+            migrated, failed = 0, 0
+            if inspect(conn).has_table(table):
+                rows = conn.execute(
+                    text(f"SELECT {key}, {column} FROM {table} WHERE {column} IS NOT NULL")  # noqa: S608
+                ).fetchall()
+                for row_id, encrypted_value in rows:
+                    # apikey rows written before encryption shipped hold the plaintext key.
+                    if not looks_like_fernet_token(encrypted_value):
+                        continue
+                    new_encrypted = migrate_value(encrypted_value, old_key, new_key)
+                    if new_encrypted:
+                        if not dry_run and new_encrypted != encrypted_value:
+                            conn.execute(
+                                text(f"UPDATE {table} SET {column} = :val WHERE {key} = :id"),  # noqa: S608
+                                {"val": new_encrypted, "id": row_id},
+                            )
+                        migrated += 1
+                    else:
+                        failed += 1
+                        print(f"   Warning: Could not decrypt {table}.{column} for {row_id}")
+            print(f"   {'Would migrate' if dry_run else 'Migrated'}: {migrated}, Failed: {failed}")
+            total_migrated += migrated
+            total_failed += failed
+
+        print(f"\n{step}. Migrating MCP server config secrets...")
+        step += 1
+        migrated, failed = 0, 0
+        if inspect(conn).has_table("mcp_server"):
+            servers = conn.execute(
+                text("SELECT id, name, config FROM mcp_server WHERE config IS NOT NULL")
+            ).fetchall()
+            for server_id, server_name, raw_config in servers:
+                try:
+                    config = raw_config if isinstance(raw_config, dict) else json.loads(raw_config)
+                    if not isinstance(config, dict):
+                        msg = f"config must be a JSON object, got {type(config).__name__}"
+                        raise TypeError(msg)
+                    new_config, failed_fields = migrate_mcp_config(config, old_key, new_key)
+                except (json.JSONDecodeError, TypeError) as e:
+                    failed += 1
+                    print(f"   Warning: Could not parse MCP server '{server_name}' config: {e}")
+                    continue
+                if failed_fields:
+                    failed += 1
+                    print(
+                        f"   Warning: Could not migrate MCP server '{server_name}' fields: {', '.join(failed_fields)}"
+                    )
+                    continue
+                if mcp_config_tokens(config):
+                    if not dry_run and new_config != config:
+                        conn.execute(
+                            text("UPDATE mcp_server SET config = :val WHERE id = :id"),
+                            {"val": json.dumps(new_config), "id": server_id},
+                        )
+                    migrated += 1
+        print(f"   {'Would migrate' if dry_run else 'Migrated'}: {migrated}, Failed: {failed}")
+        total_migrated += migrated
+        total_failed += failed
+
         if total_failed > 0 and not dry_run:
             print(f"\nERROR: {total_failed} values could not be migrated.")
             print("Rolling back all database changes; the secret key was not changed.")
@@ -526,7 +781,7 @@ def migrate(
         # Verify migrated data can be decrypted with new key.
         # Skipped on dry run: nothing was written, so the DB still holds old-key ciphertext.
         if total_migrated > 0 and not dry_run:
-            print("\n5. Verifying migration...")
+            print(f"\n{step}. Verifying migration...")
             verified, verify_failed = verify_migration(conn, new_key)
             if verify_failed > 0:
                 print(f"   ERROR: {verify_failed} records failed verification!")
@@ -548,12 +803,12 @@ def migrate(
             config_dir / f"secret_key.backup.{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
         )
         write_secret_key_to_file(config_dir, old_key, backup_file.name)
-        print(f"\n6. Backed up old key to: {backup_file}")
+        print(f"\nBacked up old key to: {backup_file}")
         write_secret_key_to_file(config_dir, new_key)
-        print(f"7. Saved new secret key to: {config_dir / 'secret_key'}")
+        print(f"Saved new secret key to: {config_dir / 'secret_key'}")
     else:
-        print("\n6. [DRY RUN] Would backup old key")
-        print(f"7. [DRY RUN] Would save new key to: {config_dir / 'secret_key'}")
+        print("\n[DRY RUN] Would backup old key")
+        print(f"[DRY RUN] Would save new key to: {config_dir / 'secret_key'}")
 
     # Summary
     print("\n" + "=" * 50)
