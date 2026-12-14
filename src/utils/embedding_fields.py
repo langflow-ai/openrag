@@ -19,8 +19,11 @@ EMBEDDING_SPACE_SEPARATOR = ":"
 LEGACY_EMBEDDING_ROUTE_PREFIX = "legacy:"
 INDEXED_EMBEDDING_ROUTE_PREFIX = "space:"
 
-# Stable marker the task failure classifier matches on.
-EMBEDDING_DIMENSION_MISMATCH_MARKER = "Embedding dimension mismatch"
+# Stable marker the task failure classifier matches on. It must stay specific to
+# a stored-field conflict: DocumentIndexWriter raises "Embedding dimension
+# mismatch in batch: ..." for a provider returning mixed vector lengths, which
+# is a different failure and must not match.
+EMBEDDING_DIMENSION_MISMATCH_MARKER = "Embedding dimension mismatch: the index field"
 
 
 class EmbeddingDimensionMismatchError(RuntimeError):
@@ -31,7 +34,7 @@ class EmbeddingDimensionMismatchError(RuntimeError):
         self.existing_dimension = existing_dimension
         self.requested_dimension = requested_dimension
         super().__init__(
-            f"{EMBEDDING_DIMENSION_MISMATCH_MARKER}: the index field '{field_name}' for this "
+            f"{EMBEDDING_DIMENSION_MISMATCH_MARKER} '{field_name}' for this "
             f"embedding model stores {existing_dimension}-dimension vectors, but the selected "
             f"embedding model produces {requested_dimension}. Switch back to a configuration "
             f"that produces {existing_dimension}-dimension vectors or choose a different "
