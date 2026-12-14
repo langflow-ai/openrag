@@ -21,6 +21,7 @@ Code drift is a separate failure mode, covered by test_flow_component_sync.py.
 import ast
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,20 @@ CLASS_RE = re.compile(r"^class\s+(\w+)\s*\(", re.MULTILINE)
 # Guards against discovery silently finding nothing. Raise it if more OpenRAG
 # nodes are added to the flows.
 MINIMUM_OPENRAG_NODES = 12
+
+# Node types the shipped flows use for OpenRAG components without the bundle
+# prefix. Kept independent of BUNDLED on purpose: a bare alias carries no marker
+# that it is OpenRAG's, so if this list were derived from the current class names,
+# renaming a bundled class would drop its nodes from discovery and the check would
+# pass. test_every_bare_openrag_node_type_is_listed keeps the list complete.
+EXPECTED_BARE_ALIASES = frozenset(
+    {
+        "DoclingRemote",
+        "ExportDoclingDocument",
+        "OpenAICompatibleEmbedding",
+        "OpenAICompatibleLLM",
+    }
+)
 
 
 def _is_component_class(node: ast.ClassDef) -> bool:
@@ -72,9 +87,9 @@ BUNDLED = _bundled_components()
 def _openrag_nodes(flow_dir: Path = FLOW_DIR) -> list[tuple[str, str, str, str | None]]:
     """Find (flow, node id, node type, bundled class) for every OpenRAG node.
 
-    A node is OpenRAG's if its type names the OpenRAG bundle or its embedded code
-    defines a bundled component class. The class is None when a node claims the
-    bundle but its class is not in it.
+    A node is OpenRAG's if its type names the OpenRAG bundle, is one of the
+    expected bare aliases, or its embedded code defines a bundled component class.
+    The class is None when a node is OpenRAG's but no bundled class matches its code.
     """
     found = []
     for flow_path in sorted(flow_dir.glob("*.json")):
@@ -87,7 +102,7 @@ def _openrag_nodes(flow_dir: Path = FLOW_DIR) -> list[tuple[str, str, str, str |
             bundled = next((c for c in defined if c in BUNDLED), None)
             ext = EXT_KEY_RE.match(node_type)
             claims_bundle = ext is not None and (COMPONENTS_PATH / ext["bundle"]).is_dir()
-            if bundled or claims_bundle:
+            if bundled or claims_bundle or node_type in EXPECTED_BARE_ALIASES:
                 found.append((flow_path.name, data.get("id", "?"), node_type, bundled))
     return found
 
@@ -98,7 +113,9 @@ OPENRAG_NODES = _openrag_nodes()
 def unresolved_reason(node_type: str, bundled_class: str | None) -> str | None:
     """Why Langflow would not match this node type to its bundled component, if it wouldn't."""
     if bundled_class is None:
-        return f"{node_type!r} names the OpenRAG bundle, but no bundled class matches it"
+        if any(node_type in aliases for aliases in BUNDLED.values()):
+            return None
+        return f"{node_type!r} is an OpenRAG node type, but no bundled class matches it"
     if node_type not in BUNDLED[bundled_class]:
         accepted = ", ".join(sorted(BUNDLED[bundled_class]))
         return f"{node_type!r} is not a registry alias of {bundled_class} (accepted: {accepted})"
@@ -120,6 +137,16 @@ def test_discovery_found_the_openrag_nodes():
         if p.name != "__init__.py"
     ]
     assert len(BUNDLED) == len(bundle_files), sorted(BUNDLED)
+
+
+def test_every_bare_openrag_node_type_is_listed():
+    """EXPECTED_BARE_ALIASES must match the bare types the flows actually use.
+
+    A bare type missing from the list would lose its rename protection; a listed
+    alias no flow uses is stale.
+    """
+    bare = {t for _, _, t, _ in OPENRAG_NODES if not EXT_KEY_RE.match(t)}
+    assert bare == EXPECTED_BARE_ALIASES
 
 
 @pytest.mark.parametrize(
@@ -170,3 +197,34 @@ def test_unresolvable_node_types_are_caught(tmp_path, node_type, code_class):
 
     assert [(t, c) for _, _, t, c in discovered] == [(node_type, code_class)]
     assert unresolved_reason(node_type, code_class) is not None
+
+
+def test_detects_stale_bare_alias_after_bundled_class_rename(tmp_path, monkeypatch):
+    """Renaming a bundled class must not let a flow that still uses its old bare
+    alias drop out of discovery and pass the count check unnoticed."""
+    renamed = dict(BUNDLED)
+    renamed.pop("DoclingRemoteComponent", None)
+    renamed["DoclingServeComponent"] = frozenset(
+        {"ext:openrag:DoclingServeComponent@extra", "DoclingServeComponent", "DoclingServe"}
+    )
+    monkeypatch.setattr(sys.modules[__name__], "BUNDLED", renamed)
+    # The flow is unchanged: old type, old class in its embedded code.
+    node = {
+        "data": {
+            "id": "DoclingRemote-fixture",
+            "type": "DoclingRemote",
+            "node": {
+                "template": {
+                    "code": {"value": "class DoclingRemoteComponent(Component):\n    pass\n"}
+                }
+            },
+        }
+    }
+    (tmp_path / "ingestion_flow.json").write_text(
+        json.dumps({"data": {"nodes": [node]}}), encoding="utf-8"
+    )
+
+    discovered = _openrag_nodes(tmp_path)
+
+    assert [(t, c) for _, _, t, c in discovered] == [("DoclingRemote", None)]
+    assert unresolved_reason("DoclingRemote", None) is not None
