@@ -1,13 +1,14 @@
-# Key rotation guide (OpenRAG tenant on Kubernetes)
+# Key rotation guide (OpenRAG on Kubernetes)
 
-High-level starting point for an SRE rotating the two independent encryption keys of one OpenRAG tenant. This guide is an overview only. Run the detailed commands from the linked runbooks.
+High-level starting point for an SRE rotating the independent keys of an OpenRAG deployment: two encryption keys per tenant (sections A and B) and the OpenSearch JWT keys shared by all tenants (section C). This guide is an overview only. Run the detailed commands from the linked runbooks.
 
 | Key | Protects | Stored in | Runbook |
 | --- | --- | --- | --- |
 | Langflow Fernet key (`LANGFLOW_SECRET_KEY`) | Langflow `Credential` global variables (`langflow.db`) | K8s secret `openrag-lf-env`, IBM Secrets Manager `<tenant-namespace>-langflow-fernet-key` | [scripts/migration/langflow/langflow-key-rotation-secure.md](langflow/langflow-key-rotation-secure.md) |
 | OpenRAG backend key (`OPENRAG_ENCRYPTION_KEY`) | Backend SQLite data, `connections.json`, OAuth token caches, `config.yaml` provider keys | `.env` entry of the backend key secret | [scripts/migration/full-restore-runbook.md](full-restore-runbook.md) |
+| OpenSearch JWT key pair (public / private) | JWT authentication between the OpenRAG backend and OpenSearch | JWT secret in the `opensearch-control` namespace, and the `c-xxx-opensearch-jwt` secret in each tenant namespace | [Official runbook](https://github.ibm.com/lakehouse/nexus/blob/wxd_main/runbooks/OpenSearchTechpreview/runbook-opensearch-traefik-jwt-keys-rotation.md), simplified in [scripts/migration/opensearch-key-rotation.md](opensearch-key-rotation.md) |
 
-The two keys are unrelated. Rotate them one at a time, each in its own change window, and smoke test after each.
+The keys are unrelated. Rotate them one at a time, each in its own change window, and smoke test after each. The OpenSearch JWT rotation (section C) is cluster-wide and affects all tenants. Sections A and B are per tenant.
 
 ## Before you start
 
@@ -50,7 +51,24 @@ Follow [scripts/migration/full-restore-runbook.md](full-restore-runbook.md) in o
 
 **Rollback (step 11 of [scripts/migration/full-restore-runbook.md](full-restore-runbook.md)):** scale to 0, restore the on-volume copy, tar, or snapshot, put the old key back in the secret, and scale up. Never run old data with the new key, or rotated data with the old key.
 
-## After both rotations
+## C. Rotate the OpenSearch JWT keys (all tenants)
 
-- Confirm both new keys are in the secrets manager and match what the pods use.
+This is the simplified procedure from [scripts/migration/opensearch-key-rotation.md](opensearch-key-rotation.md). The official runbook is [runbook-opensearch-traefik-jwt-keys-rotation.md](https://github.ibm.com/lakehouse/nexus/blob/wxd_main/runbooks/OpenSearchTechpreview/runbook-opensearch-traefik-jwt-keys-rotation.md). If the two differ, the official runbook wins.
+
+1. Delete the JWT secret in the `opensearch-control` namespace. It is recreated with a new JWT public and private key pair.
+2. Deleting the secret triggers a Job that cycles through each OpenRAG tenant namespace and updates the OpenSearch pods with the new JWT public key. The Job sometimes does not run. If so, go into each tenant namespace and re-create the existing Job that updates the OpenSearch pods with the public key.
+3. Test the connection to OpenSearch in each tenant namespace. Get a token, then use `curl` against the OpenSearch service in that namespace.
+4. Repeat steps 2 and 3 for **all** OpenRAG tenant namespaces, then, in the `openrag-control` namespace:
+   - Restart the `auth-server` deployment.
+   - Restart the `intermediate-operator` deployment.
+5. In **each** tenant namespace, run the following twice (a known bug requires two passes):
+   - Delete the `c-xxx-opensearch-jwt` secret.
+   - Rollout restart the `openrag-be` deployment. Wait until the pod is Ready and logs no OpenSearch connection errors.
+
+**Verify:** each `openrag-be` pod is Ready and connects to OpenSearch without errors, and the `curl` test from step 3 succeeds.
+
+## After all rotations
+
+- Confirm the new Langflow and backend keys are in the secrets manager and match what the pods use.
+- Confirm every tenant `openrag-be` pod is Ready and connected to OpenSearch after the JWT rotation.
 - Record the rotation date, operator, and keys' secrets-manager versions in your change record. Schedule the next rotation.
