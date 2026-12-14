@@ -353,3 +353,72 @@ async def test_each_collection_filter_searches_only_its_own_members():
         clauses = _build_search_filter_clauses(service.search.await_args.kwargs["filters"])
         assert clauses == [{"term": {"labels": f"collection:{filter_id}"}}]
         assert f"collection:{other}" not in json.dumps(clauses)
+
+
+ID_SCOPED_FILTERS = _FilterService(
+    {
+        "docs": {
+            "query": "",
+            "filters": {"document_ids": ["d1"], "web_source_ids": ["w1"]},
+        }
+    }
+)
+
+
+@pytest.mark.asyncio
+async def test_list_files_endpoint_forwards_id_scopes():
+    from api.files import list_files
+
+    file_service = MagicMock()
+    file_service.list_files = AsyncMock(return_value={"files": []})
+
+    response = await list_files(
+        page=1,
+        page_size=25,
+        sort_by="filename",
+        sort_order="asc",
+        connector_type=None,
+        mimetype=None,
+        owner=None,
+        search=None,
+        after_key=None,
+        data_sources=None,
+        created_after=None,
+        created_before=None,
+        filter_id="docs",
+        file_service=file_service,
+        knowledge_filter_service=ID_SCOPED_FILTERS,
+        user=USER,
+    )
+
+    assert response.status_code == 200
+    kwargs = file_service.list_files.await_args.kwargs
+    assert kwargs["document_ids"] == ["d1"]
+    assert kwargs["web_source_ids"] == ["w1"]
+
+
+@pytest.mark.asyncio
+async def test_upload_histogram_endpoint_forwards_id_scopes():
+    from api.files import upload_histogram
+
+    file_service = MagicMock()
+    file_service.upload_histogram = AsyncMock(return_value={"total": 0, "days": {}})
+
+    response = await upload_histogram(
+        start="2024-05-01T00:00:00Z",
+        end="2024-06-01T00:00:00Z",
+        tz="UTC",
+        connector_type=None,
+        mimetype=None,
+        owner=None,
+        data_sources=None,
+        filter_id="docs",
+        file_service=file_service,
+        knowledge_filter_service=ID_SCOPED_FILTERS,
+        user=USER,
+    )
+
+    assert response.status_code == 200
+    kwargs = file_service.upload_histogram.await_args.kwargs
+    assert kwargs["document_ids"] == ["d1"]
+    assert kwargs["web_source_ids"] == ["w1"]

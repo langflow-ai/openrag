@@ -226,3 +226,30 @@ def test_service_query_paths_do_not_apply_document_visibility_filters():
     for source_file in query_path_files:
         source = source_file.read_text()
         assert helper_name not in source
+
+
+def test_file_service_v2_id_scopes_emit_term_and_terms():
+    from src.services.file_service_v2 import FileServiceV2
+
+    query = FileServiceV2()._build_filter_query(
+        user_id="user-123",
+        document_ids=["d1"],
+        web_source_ids=["w1", "w2"],
+    )
+    filters = query["bool"]["filter"]
+    assert {"term": {"document_id": "d1"}} in filters
+    assert {"terms": {"web_source_id": ["w1", "w2"]}} in filters
+
+
+def test_file_service_v2_id_scopes_ignore_wildcard_and_empty():
+    from src.services.file_service_v2 import FileServiceV2
+
+    query = FileServiceV2()._build_filter_query(
+        user_id="user-123",
+        document_ids=["*"],
+        web_source_ids=[],
+    )
+    assert not any(
+        "document_id" in str(clause) or "web_source_id" in str(clause)
+        for clause in query["bool"]["filter"]
+    )

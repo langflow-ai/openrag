@@ -107,6 +107,8 @@ class FileServiceV2:
         created_after: str | None = None,
         created_before: str | None = None,
         labels: list[str] | None = None,
+        document_ids: list[str] | None = None,
+        web_source_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         """
         List files with server-side pagination via composite aggregation.
@@ -132,6 +134,8 @@ class FileServiceV2:
             created_after,
             created_before,
             labels=labels,
+            document_ids=document_ids,
+            web_source_ids=web_source_ids,
         )
         total, is_approximate = await self._get_file_count(opensearch_client, query)
 
@@ -215,11 +219,21 @@ class FileServiceV2:
         owner: list[str] | None = None,
         data_sources: list[str] | None = None,
         labels: list[str] | None = None,
+        document_ids: list[str] | None = None,
+        web_source_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         """Distinct files (filename + document_id, like the file list) per calendar day (in *time_zone*) within [start, end], plus the all-time total."""
         opensearch_client = self.session_manager.get_user_opensearch_client(user_id, jwt_token)
         query = self._build_filter_query(
-            user_id, connector_type, mimetype, owner, None, data_sources, labels=labels
+            user_id,
+            connector_type,
+            mimetype,
+            owner,
+            None,
+            data_sources,
+            labels=labels,
+            document_ids=document_ids,
+            web_source_ids=web_source_ids,
         )
         # The window is a filter sub-agg rather than part of the query so the
         # same request also yields the all-time total.
@@ -357,11 +371,14 @@ class FileServiceV2:
         created_after: str | None = None,
         created_before: str | None = None,
         labels: list[str] | None = None,
+        document_ids: list[str] | None = None,
+        web_source_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         """Build the bool query (filters, filename search, date range) for file views.
 
         ``labels`` restricts to chunks carrying any of those labels, such as the
         ``collection:<filter id>`` membership a collection filter scopes by.
+        ``document_ids``/``web_source_ids`` restrict to those documents or sources.
         """
 
         def _effective_values(values: str | list[str] | None) -> list[str]:
@@ -418,6 +435,19 @@ class FileServiceV2:
                 else {"terms": {"labels": effective_labels}}
             )
             filter_clauses.append(clause)
+
+        for field, scope_values in (
+            ("document_id", document_ids),
+            ("web_source_id", web_source_ids),
+        ):
+            effective_scope = _effective_values(scope_values)
+            if effective_scope:
+                clause = (
+                    {"term": {field: effective_scope[0]}}
+                    if len(effective_scope) == 1
+                    else {"terms": {field: effective_scope}}
+                )
+                filter_clauses.append(clause)
 
         date_range_clause = build_date_range_query(
             "indexed_time", gte=created_after, lte=created_before

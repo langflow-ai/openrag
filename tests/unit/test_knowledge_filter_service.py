@@ -242,3 +242,29 @@ async def test_get_knowledge_filter_keeps_other_errors():
     result = await KnowledgeFilterService(SessionManager()).get_knowledge_filter("f1", user_id="u1")
 
     assert result == {"success": False, "error": "connection refused"}
+
+
+@pytest.mark.asyncio
+async def test_update_reports_committed_state_when_readback_fails(monkeypatch):
+    service = KnowledgeFilterService(SimpleNamespace())
+    existing = {"id": "f1", "name": "Old", "owner": "user-1"}
+    reads = [{"success": True, "filter": existing}, {"success": False, "error": "boom"}]
+
+    async def fake_get(*_a, **_k):
+        return reads.pop(0)
+
+    class Client:
+        indices = _Indices()
+
+        async def update(self, **_kwargs):
+            return {"result": "updated"}
+
+    monkeypatch.setattr(service, "get_knowledge_filter", fake_get)
+    monkeypatch.setattr(service, "_write_client", lambda *_a, **_k: Client())
+
+    result = await service.update_knowledge_filter("f1", {"name": "New"}, user_id="user-1")
+
+    # The write was acknowledged, so it must not surface as a failed write.
+    assert result["success"] is True
+    assert result["filter"]["name"] == "New"
+    assert result["filter"]["owner"] == "user-1"
