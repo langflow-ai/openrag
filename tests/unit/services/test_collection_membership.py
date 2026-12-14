@@ -993,8 +993,9 @@ def _update_service(existing_filters: dict):
         }
     )
     service.delete_knowledge_filter = AsyncMock(return_value={"success": True})
-    service.create_knowledge_filter = AsyncMock(
-        side_effect=lambda doc, **_: {"success": True, "filter": doc}
+    service.create_knowledge_filter = AsyncMock(return_value={"success": True})
+    service.update_knowledge_filter = AsyncMock(
+        side_effect=lambda fid, updates, **_: {"success": True, "filter": updates}
     )
     return service
 
@@ -1010,7 +1011,10 @@ async def _update(service, query_data):
         user=USER,
     )
     assert response.status_code == 200
-    saved = service.create_knowledge_filter.await_args.args[0]
+    # Edits must update in place, never delete + recreate.
+    service.delete_knowledge_filter.assert_not_awaited()
+    service.create_knowledge_filter.assert_not_awaited()
+    saved = service.update_knowledge_filter.await_args.args[1]
     return json.loads(saved["query_data"])["filters"]
 
 
@@ -1047,3 +1051,52 @@ async def test_update_without_query_data_keeps_the_saved_membership():
     filters = await _update(service, None)
 
     assert filters["labels"] == ["collection:f1"]
+
+
+@pytest.mark.asyncio
+async def test_failed_update_does_not_delete_the_filter():
+    service = _update_service({"data_sources": ["*"]})
+    service.update_knowledge_filter = AsyncMock(return_value={"success": False, "error": "boom"})
+    from api.knowledge_filter import UpdateFilterBody, update_knowledge_filter
+
+    response = await update_knowledge_filter(
+        "f1",
+        UpdateFilterBody(name="Renamed"),
+        knowledge_filter_service=service,
+        session_manager=MagicMock(),
+        user=USER,
+    )
+
+    assert response.status_code != 200
+    service.delete_knowledge_filter.assert_not_awaited()
+
+
+def test_normalization_keeps_document_and_web_source_id_scopes():
+    from api.knowledge_filter import normalize_query_data
+
+    data = {"filters": {"document_ids": ["d1"], "web_source_ids": ["w1"]}}
+
+    filters = json.loads(normalize_query_data(data))["filters"]
+
+    assert filters["document_ids"] == ["d1"]
+    assert filters["web_source_ids"] == ["w1"]
+
+
+@pytest.mark.asyncio
+async def test_update_without_id_scopes_keeps_the_saved_ones():
+    service = _update_service({"document_ids": ["d1"], "web_source_ids": ["w1"]})
+
+    filters = await _update(service, {"filters": {"owners": ["alice"]}})
+
+    assert filters["document_ids"] == ["d1"]
+    assert filters["web_source_ids"] == ["w1"]
+    assert filters["owners"] == ["alice"]
+
+
+@pytest.mark.asyncio
+async def test_update_with_explicit_empty_id_scopes_clears_them():
+    service = _update_service({"document_ids": ["d1"]})
+
+    filters = await _update(service, {"filters": {"document_ids": []}})
+
+    assert "document_ids" not in filters
