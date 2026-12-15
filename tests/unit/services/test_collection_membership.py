@@ -1100,3 +1100,83 @@ async def test_update_with_explicit_empty_id_scopes_clears_them():
     filters = await _update(service, {"filters": {"document_ids": []}})
 
     assert "document_ids" not in filters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["internal", "v1"])
+async def test_update_response_keeps_the_top_level_id(route):
+    service = _update_service({"data_sources": ["*"]})
+    from api.knowledge_filter import UpdateFilterBody
+
+    body = UpdateFilterBody(name="Renamed")
+    if route == "internal":
+        from api.knowledge_filter import update_knowledge_filter as handler
+    else:
+        from api.v1.knowledge_filters import update_endpoint as handler
+
+    response = await handler(
+        "f1", body, knowledge_filter_service=service, session_manager=MagicMock(), user=USER
+    )
+
+    assert response.status_code == 200
+    assert json.loads(response.body)["id"] == "f1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["internal", "v1"])
+async def test_update_keeps_the_id_when_only_the_readback_failed(route, monkeypatch):
+    from services.knowledge_filter_service import KnowledgeFilterService
+
+    service = KnowledgeFilterService(MagicMock())
+    existing = {"id": "f1", "name": "Legal", "description": "", "query_data": "{}", "owner": "u"}
+    reads = [{"success": True, "filter": existing}, {"success": True, "filter": existing}]
+    reads.append({"success": False, "error": "boom"})
+
+    async def fake_get(*_a, **_k):
+        return reads.pop(0)
+
+    client = MagicMock()
+    client.update = AsyncMock(return_value={"result": "updated"})
+    client.indices.refresh = AsyncMock()
+    monkeypatch.setattr(service, "get_knowledge_filter", fake_get)
+    monkeypatch.setattr(service, "_write_client", lambda *_a, **_k: client)
+
+    from api.knowledge_filter import UpdateFilterBody
+
+    if route == "internal":
+        from api.knowledge_filter import update_knowledge_filter as handler
+    else:
+        from api.v1.knowledge_filters import update_endpoint as handler
+
+    response = await handler(
+        "f1",
+        UpdateFilterBody(name="Renamed"),
+        knowledge_filter_service=service,
+        session_manager=MagicMock(),
+        user=USER,
+    )
+
+    payload = json.loads(response.body)
+    assert response.status_code == 200
+    assert payload["id"] == "f1"
+    assert payload["filter"]["name"] == "Renamed"
+
+
+@pytest.mark.asyncio
+async def test_update_write_errors_keep_their_status_and_have_no_id():
+    service = _update_service({"data_sources": ["*"]})
+    service.update_knowledge_filter = AsyncMock(
+        return_value={"success": False, "error": "Failed to update knowledge filter"}
+    )
+    from api.knowledge_filter import UpdateFilterBody, update_knowledge_filter
+
+    response = await update_knowledge_filter(
+        "f1",
+        UpdateFilterBody(name="Renamed"),
+        knowledge_filter_service=service,
+        session_manager=MagicMock(),
+        user=USER,
+    )
+
+    assert response.status_code == 500
+    assert "id" not in json.loads(response.body)

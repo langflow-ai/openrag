@@ -352,7 +352,9 @@ async def update_knowledge_filter(
     )
 
     if result.get("success"):
-        return JSONResponse(result, status_code=200)
+        # The in-place update service doesn't echo the id; clients (and the old
+        # delete + recreate response) rely on a top-level ``id``.
+        return JSONResponse({**result, "id": filter_id}, status_code=200)
     return _error_response(result)
 
 

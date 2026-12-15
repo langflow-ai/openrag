@@ -41,6 +41,22 @@ describe("parseRealtimeChunk repeated tool calls", () => {
     assert.ok(calls.every((c) => c.status === "completed"));
   });
 
+  it("keeps results on the right call when the second call finishes first", () => {
+    const calls = run([
+      added("call-1"),
+      added("call-2"),
+      done("call-2", [{ text: "second" }]),
+      done("call-1", [{ text: "first" }]),
+    ]);
+
+    assert.deepEqual(
+      calls.map((c) => c.id),
+      ["call-1", "call-2"],
+    );
+    assert.deepEqual(calls[0].result, [{ text: "first" }]);
+    assert.deepEqual(calls[1].result, [{ text: "second" }]);
+  });
+
   it("falls back to a pending call with the same name when ids are unknown", () => {
     const calls = run([
       added("call-1"),
@@ -86,6 +102,22 @@ describe("parseRealtimeChunk repeated *_call items", () => {
     ]);
 
     assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0].result, [{ text: "first" }]);
+    assert.deepEqual(calls[1].result, [{ text: "second" }]);
+  });
+
+  it("keeps results on the right call when the second call finishes first", () => {
+    const calls = run([
+      callAdded("ws-1"),
+      callAdded("ws-2"),
+      callDone("ws-2", [{ text: "second" }]),
+      callDone("ws-1", [{ text: "first" }]),
+    ]);
+
+    assert.deepEqual(
+      calls.map((c) => c.id),
+      ["ws-1", "ws-2"],
+    );
     assert.deepEqual(calls[0].result, [{ text: "first" }]);
     assert.deepEqual(calls[1].result, [{ text: "second" }]);
   });
