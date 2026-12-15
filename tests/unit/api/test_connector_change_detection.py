@@ -1487,8 +1487,8 @@ async def test_plain_sync_selects_only_documents_the_user_may_replace(
             rbac=_rbac_allowing(*granted),
         )
 
-    # The first lookup selects the files; connector_sync makes a second,
-    # unscoped one only to word its "nothing to sync" message.
+    # The first lookup selects the files; both entry points make a second,
+    # unscoped one only to word their "nothing to sync" message.
     assert synced_ids.await_args_list[0].kwargs["scope_filter"] == expected_scope
     service.sync_specific_files.assert_not_awaited()
 
@@ -1538,6 +1538,69 @@ async def test_plain_sync_with_nothing_in_scope_explains_why(
     assert expected_fragment in body["message"]
     assert synced_ids.await_args_list[0].kwargs["scope_filter"] == {"term": {"owner": "alice"}}
     assert synced_ids.await_args_list[1].kwargs.get("scope_filter") is None
+    service.sync_specific_files.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("visible_types", "expected_out_of_scope", "expected_fragment"),
+    [
+        ({"azure_blob"}, ["azure_blob"], "The indexed azure_blob files are outside"),
+        (
+            {"azure_blob", "aws_s3"},
+            ["azure_blob", "aws_s3"],
+            "The indexed azure_blob, aws_s3 files are outside",
+        ),
+        (set(), None, "Add files from cloud connectors first"),
+    ],
+    ids=["one_type", "two_types", "nothing_visible"],
+)
+async def test_sync_all_with_nothing_in_scope_explains_why(
+    monkeypatch, visible_types, expected_out_of_scope, expected_fragment
+):
+    """gh-123552 (review 2d): sync-all, which the Knowledge page's Sync button
+    calls, told a user whose visible documents are all outside their replace
+    scope to "add files first", while Knowledge listed those files. It now
+    gives the same explanation as the per-connector sync. With nothing visible
+    at all, the original message stands."""
+    from api import connectors as connectors_api
+
+    monkeypatch.setattr(connectors_api.TelemetryClient, "send_event", AsyncMock())
+    monkeypatch.setattr(
+        connectors_api,
+        "_allowed_connector_types_for_request",
+        AsyncMock(return_value=["azure_blob", "aws_s3"]),
+    )
+
+    async def _synced_ids(**kwargs):
+        if kwargs.get("scope_filter") is not None:
+            return [], [], "connector_file_id"
+        if kwargs["connector_type"] in visible_types:
+            return ["c::theirs"], [], "connector_file_id"
+        return [], [], "connector_file_id"
+
+    synced_ids = AsyncMock(side_effect=_synced_ids)
+    monkeypatch.setattr(connectors_api, "get_synced_file_ids_for_connector", synced_ids)
+    service = _bucket_sync_service([])
+
+    response = await connectors_api.sync_all_connectors(
+        request=MagicMock(),
+        connector_service=service,
+        session_manager=MagicMock(),
+        user=SimpleNamespace(user_id="alice", jwt_token="token", db_user_id="alice"),
+        session=MagicMock(),
+        rbac=_rbac_allowing(),
+    )
+
+    assert response.status_code == 200
+    body = _json(response)
+    assert body["status"] == "no_files"
+    assert expected_fragment in body["message"]
+    assert body["skipped_connectors"] == ["azure_blob", "aws_s3"]
+    assert body["out_of_scope_connectors"] == expected_out_of_scope
+    if expected_out_of_scope:
+        assert "knowledge:delete:anonymous" in body["message"]
+        assert "Add files" not in body["message"]
     service.sync_specific_files.assert_not_awaited()
 
 

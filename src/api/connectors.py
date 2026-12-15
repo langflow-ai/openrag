@@ -396,6 +396,42 @@ async def get_synced_id_to_filename_map(
         return {}
 
 
+def _out_of_scope_explanation(connector_label: str) -> str:
+    """Why a sync found nothing to do although the user can see indexed files."""
+    return (
+        f"The indexed {connector_label} files are outside what you can replace: "
+        f"they were {_NOT_REPLACEABLE_REASON}"
+    )
+
+
+async def _has_visible_out_of_scope_files(
+    connector_type: str,
+    user_id: str,
+    session_manager,
+    jwt_token: str | None,
+) -> bool:
+    """Whether the user can see indexed files of this connector type.
+
+    Call it only once the scoped lookup (``_sync_scope_filter``) came back
+    empty: anything visible then lies outside the user's replace scope, and a
+    "no files, add some first" answer would contradict what Knowledge lists.
+    """
+    visible_ids, visible_filenames, _ = await get_synced_file_ids_for_connector(
+        connector_type=connector_type,
+        user_id=user_id,
+        session_manager=session_manager,
+        jwt_token=jwt_token,
+    )
+    if not visible_ids and not visible_filenames:
+        return False
+    logger.info(
+        "Skipped connector sync; every indexed file is outside the user's replace scope",
+        connector_type=connector_type,
+        visible_count=len(visible_ids) or len(visible_filenames),
+    )
+    return True
+
+
 class SyncedFileState(NamedTuple):
     """What the index knows about an already-ingested connector file.
 
@@ -2434,24 +2470,13 @@ async def connector_sync(
                 # Nothing in this user's scope. If the user can still *see*
                 # files from this connector, they are outside that scope:
                 # "add files first" would contradict what Knowledge shows.
-                visible_ids, visible_filenames, _ = await get_synced_file_ids_for_connector(
-                    connector_type=connector_type,
-                    user_id=user.user_id,
-                    session_manager=session_manager,
-                    jwt_token=jwt_token,
-                )
                 message = f"No {connector_type} files to sync. Add files from the connector first."
-                if visible_ids or visible_filenames:
-                    logger.info(
-                        "Skipped connector sync; every indexed file is outside the "
-                        "user's replace scope",
-                        connector_type=connector_type,
-                        visible_count=len(visible_ids) or len(visible_filenames),
-                    )
+                if await _has_visible_out_of_scope_files(
+                    connector_type, user.user_id, session_manager, jwt_token
+                ):
                     message = (
-                        f"No {connector_type} files to sync. The indexed {connector_type} "
-                        "files are outside what you can replace: they were "
-                        f"{_NOT_REPLACEABLE_REASON}"
+                        f"No {connector_type} files to sync. "
+                        f"{_out_of_scope_explanation(connector_type)}"
                     )
                 return JSONResponse(
                     {"status": "no_files", "message": message},
@@ -2962,6 +2987,9 @@ async def sync_all_connectors(
         all_task_ids = []
         synced_connectors = []
         skipped_connectors = []
+        # Subset of skipped_connectors: nothing in the user's replace scope,
+        # but indexed files the user can see (see _sync_scope_filter).
+        out_of_scope_connectors: list[str] = []
         deleted_only_connectors = []
         errors = []
 
@@ -2992,6 +3020,10 @@ async def sync_all_connectors(
                         connector_type=connector_type,
                     )
                     skipped_connectors.append(connector_type)
+                    if await _has_visible_out_of_scope_files(
+                        connector_type, user.user_id, session_manager, jwt_token
+                    ):
+                        out_of_scope_connectors.append(connector_type)
                     continue
 
                 # Get all active connections for this connector type and user
@@ -3082,11 +3114,20 @@ async def sync_all_connectors(
                     status_code=200,
                 )
             if skipped_connectors:
+                message = "No files to sync. Add files from cloud connectors first."
+                if out_of_scope_connectors:
+                    # Same explanation as the per-connector sync: "add files
+                    # first" would contradict the files Knowledge lists.
+                    message = (
+                        "No files to sync. "
+                        f"{_out_of_scope_explanation(', '.join(out_of_scope_connectors))}"
+                    )
                 return JSONResponse(
                     {
                         "status": "no_files",
-                        "message": "No files to sync. Add files from cloud connectors first.",
+                        "message": message,
                         "skipped_connectors": skipped_connectors,
+                        "out_of_scope_connectors": out_of_scope_connectors or None,
                     },
                     status_code=200,
                 )
