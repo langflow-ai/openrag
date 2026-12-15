@@ -1000,16 +1000,18 @@ async def delete_orphan_documents(
     Without it this stays owner-scoped, even on a re-sync that would otherwise
     widen to "owned by me OR ownerless".
 
-    That gate is not paranoia about the caller's own files. The orphan id set
-    comes from ``get_synced_file_ids_for_connector``, which filters only on
-    ``connector_type`` and reads through the user-scoped client — and DLS makes
-    every ownerless chunk visible to every authenticated user
-    (securityconfig/roles.yml). So the set can include shared files ingested by
-    a *different* user's connection, which this user's own remote listing will
-    not contain and orphan detection will therefore classify as deleted at
-    source. Widening the delete scope without the permission would let any
-    authenticated user erase another connection's shared documents by running
-    an ordinary sync.
+    The sync paths that reach here already narrow the orphan id set to the
+    user's replace scope (``_sync_scope_filter``), which admits ownerless chunks
+    only with this same permission. The gate stays as defence in depth, because
+    ``get_synced_file_ids_for_connector`` is unscoped by default: it then
+    filters only on ``connector_type`` and reads through the user-scoped
+    client, and DLS makes every ownerless chunk visible to every authenticated
+    user (securityconfig/roles.yml). A caller that omits ``scope_filter`` would
+    hand in shared files ingested by a *different* user's connection, which
+    this user's own remote listing will not contain and orphan detection will
+    therefore classify as deleted at source. Widening the delete scope without
+    the permission would then let any authenticated user erase another
+    connection's shared documents by running an ordinary sync.
     """
     if not orphan_ids:
         return 0
