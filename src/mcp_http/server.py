@@ -202,6 +202,19 @@ COMPONENT_CUSTOMIZATIONS: dict[tuple[str, str], dict[str, str]] = {
         "name": "openrag_delete_knowledge_filter",
         "description": "Delete a knowledge filter by ID.",
     },
+    ("/v1/knowledge-filters/{filter_id}/documents", "POST"): {
+        "name": "openrag_update_filter_documents",
+        "description": (
+            "Add already-ingested documents to a knowledge filter, or remove them. "
+            "Pass `action` (`add` or `remove`) and `documents`, a list of document "
+            "IDs or filenames of documents you own. Search and chat with the "
+            "filter's `filter_id` then return only its member documents. The "
+            "response lists each document as updated, unchanged, not_found or "
+            "failed; repeating a request is safe. Documents can't be added to a "
+            "filter that also has other conditions (such as data_sources or "
+            "document_types)."
+        ),
+    },
     # files endpoints (v1 — offset pagination)
     ("/v1/files/get_all", "GET"): {
         "name": "openrag_get_all_files",
