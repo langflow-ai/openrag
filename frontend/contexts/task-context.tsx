@@ -43,6 +43,7 @@ import {
   getDuplicateContentFileCount,
   getEnhancedListDisappearedFilePaths,
   getFailedFileCount,
+  getNotReplaceableFileCount,
   getSkippedFileCount,
   getSuccessfulFileCount,
   hasFailedFileEntries,
@@ -566,6 +567,7 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
           const successfulFiles = getSuccessfulFileCount(currentTask);
           const skippedFiles = getSkippedFileCount(currentTask);
           const duplicateFiles = getDuplicateContentFileCount(currentTask);
+          const notReplaceableFiles = getNotReplaceableFileCount(currentTask);
           const failedFiles = getFailedFileCount(currentTask);
           const isTotalFailure = failedFiles > 0 && successfulFiles === 0;
 
@@ -628,6 +630,32 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
                 failedFiles !== 1 ? "s" : ""
               } failed`;
             }
+          } else if (notReplaceableFiles > 0) {
+            // A requested overwrite was refused: the existing document stays as
+            // it was, so this must not read as a successful upload.
+            const parts: string[] = [];
+            if (successfulFiles > 0) {
+              parts.push(
+                `${successfulFiles} file${
+                  successfulFiles !== 1 ? "s" : ""
+                } uploaded successfully`,
+              );
+            }
+            if (duplicateFiles > 0) {
+              parts.push(
+                `${duplicateFiles} file${
+                  duplicateFiles !== 1 ? "s" : ""
+                } skipped (duplicate content)`,
+              );
+            }
+            parts.push(
+              `${notReplaceableFiles} file${
+                notReplaceableFiles !== 1 ? "s" : ""
+              } not replaced — you don't have permission to replace the existing document${
+                notReplaceableFiles !== 1 ? "s" : ""
+              }`,
+            );
+            description = parts.join(", ");
           } else if (duplicateFiles > 0 && successfulFiles === 0) {
             // All files were duplicate-skipped — no new content was indexed.
             description = `${duplicateFiles} file${
@@ -664,6 +692,16 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
                 description,
                 action: toastAction,
               });
+            } else if (notReplaceableFiles > 0 && failedFiles === 0) {
+              toast.warning(
+                notReplaceableFiles === 1
+                  ? "Existing document not replaced"
+                  : "Existing documents not replaced",
+                {
+                  description,
+                  action: toastAction,
+                },
+              );
             } else if (
               duplicateFiles > 0 &&
               successfulFiles === 0 &&

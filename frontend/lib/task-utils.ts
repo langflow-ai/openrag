@@ -337,6 +337,22 @@ export function getDuplicateContentFileCount(task: Task): number {
   }).length;
 }
 
+/**
+ * Count files whose requested overwrite was refused (reason =
+ * "duplicate_not_replaceable"): a document with the same name is indexed, but
+ * it belongs to another user, or is shared and the user lacks
+ * knowledge:delete:anonymous. Nothing was replaced, so these must not be
+ * reported as uploaded.
+ */
+export function getNotReplaceableFileCount(task: Task): number {
+  return Object.values(task.files || {}).filter((fileInfo) => {
+    if (fileInfo?.status !== "skipped") return false;
+    const reason = (fileInfo.result as Record<string, unknown> | undefined)
+      ?.reason;
+    return reason === "duplicate_not_replaceable";
+  }).length;
+}
+
 export function getFailedFileCount(task: Task): number {
   if (typeof task.failed_files === "number") {
     return task.failed_files;

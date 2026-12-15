@@ -599,6 +599,113 @@ describe("TaskProvider — skipped files (duplicate detection)", () => {
     );
   });
 
+  const refusedOverwriteCases: Array<{
+    name: string;
+    files: NonNullable<Task["files"]>;
+    successful_files: number;
+    title: string;
+    description: string;
+  }> = [
+    {
+      name: "every file was refused",
+      files: {
+        "theirs.pdf": {
+          status: "skipped",
+          error: "",
+          result: {
+            reason: "duplicate_not_replaceable",
+            warning:
+              "A document with this name already exists, and you don't have permission to replace it.",
+          },
+        },
+      },
+      successful_files: 1,
+      title: "Existing document not replaced",
+      description:
+        "1 file not replaced — you don't have permission to replace the existing document",
+    },
+    {
+      name: "some files uploaded, some refused, some duplicate content",
+      files: {
+        "new.pdf": { status: "completed", error: "" },
+        "same.pdf": {
+          status: "skipped",
+          error: "",
+          result: { reason: "duplicate_content", warning: "Duplicate" },
+        },
+        "a.pdf": {
+          status: "skipped",
+          error: "",
+          result: { reason: "duplicate_not_replaceable" },
+        },
+        "b.pdf": {
+          status: "skipped",
+          error: "",
+          result: { reason: "duplicate_not_replaceable" },
+        },
+      },
+      // Backend counts every skip in successful_files: 1 real + 3 skipped.
+      successful_files: 4,
+      title: "Existing documents not replaced",
+      description:
+        "1 file uploaded successfully, 1 file skipped (duplicate content), 2 files not replaced — you don't have permission to replace the existing documents",
+    },
+  ];
+
+  it.each(
+    refusedOverwriteCases,
+  )("emits a warning toast, not 'Task completed', when $name", async ({
+    files,
+    successful_files,
+    title,
+    description,
+  }) => {
+    // gh-123552: an overwrite the user explicitly asked for was refused, so
+    // the existing document is unchanged. A green "Task completed — 0 files
+    // uploaded successfully" hid that.
+    const qc = createTestQueryClient();
+
+    let callCount = 0;
+    const runningTask: Task = makeTask({
+      task_id: "task-nr",
+      status: "running",
+      files: Object.fromEntries(
+        Object.keys(files).map((name) => [
+          name,
+          { status: "running", error: "" },
+        ]),
+      ),
+    });
+    const completedTask: Task = {
+      ...runningTask,
+      status: "completed",
+      successful_files,
+      failed_files: 0,
+      files,
+    };
+
+    server.use(
+      http.get("/api/tasks/enhanced", () => {
+        callCount++;
+        return HttpResponse.json({
+          tasks: [callCount === 1 ? runningTask : completedTask],
+        });
+      }),
+    );
+
+    renderHook(() => useTask(), { wrapper: wrapper(qc) });
+
+    await waitFor(
+      () =>
+        expect(toast.warning).toHaveBeenCalledWith(
+          title,
+          expect.objectContaining({ description }),
+        ),
+      { timeout: 5000 },
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
   it("keeps skipped file overlays in the table after task completion", async () => {
     const qc = createTestQueryClient();
 

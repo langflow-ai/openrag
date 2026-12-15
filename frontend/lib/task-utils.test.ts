@@ -4,6 +4,8 @@ import {
   countTaskFileEntriesByCategory,
   finalizeProcessingOverlaysForEnhancedTask,
   getDeletedAtSourceMessage,
+  getDuplicateContentFileCount,
+  getNotReplaceableFileCount,
   getTaskFileDialogStatusLabel,
   getTaskIssueFileEntries,
   isDeletedAtSourceFile,
@@ -265,5 +267,43 @@ describe("isTerminalTaskStatus — cancelled status", () => {
     expect(isTerminalTaskStatus("pending")).toBe(false);
     expect(isTerminalTaskStatus("running")).toBe(false);
     expect(isTerminalTaskStatus("processing")).toBe(false);
+  });
+});
+
+describe("getNotReplaceableFileCount — refused overwrites", () => {
+  const task: Task = {
+    task_id: "t-nr",
+    status: "completed",
+    created_at: "2026-12-15T10:00:00Z",
+    updated_at: "2026-12-15T10:00:00Z",
+    successful_files: 3,
+    files: {
+      "theirs.pdf": entry({
+        status: "skipped",
+        result: { reason: "duplicate_not_replaceable" },
+      }),
+      "same-content.pdf": entry({
+        status: "skipped",
+        result: { reason: "duplicate_content" },
+      }),
+      "new.pdf": entry({ status: "completed" }),
+      // A failed file carrying the reason is not a skip.
+      "broken.pdf": entry({
+        status: "failed",
+        result: { reason: "duplicate_not_replaceable" },
+      }),
+    },
+  };
+
+  it("counts only skipped files whose overwrite was refused", () => {
+    expect(getNotReplaceableFileCount(task)).toBe(1);
+  });
+
+  it("is not counted as duplicate content", () => {
+    expect(getDuplicateContentFileCount(task)).toBe(1);
+  });
+
+  it("returns 0 for a task without files", () => {
+    expect(getNotReplaceableFileCount({ ...task, files: undefined })).toBe(0);
   });
 });
