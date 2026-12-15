@@ -2,6 +2,7 @@
 
 import { AnimatePresence, motion } from "framer-motion";
 import { CheckIcon, XIcon } from "lucide-react";
+import { useFormatter, useTranslations } from "next-intl";
 import { useEffect, useState } from "react";
 import AnimatedProcessingIcon from "@/components/icons/animated-processing-icon";
 import {
@@ -27,6 +28,9 @@ export function AnimatedProviderSteps({
   processingStartTime?: number | null;
   hasError?: boolean;
 }) {
+  const t = useTranslations("onboarding");
+  const format = useFormatter();
+  const common = useTranslations("common");
   const [prevIsCompleted, setPrevIsCompleted] = useState(false);
   const [elapsedTime, setElapsedTime] = useState<number>(0);
 
@@ -47,7 +51,7 @@ export function AnimatedProviderSteps({
       }, 1500);
       return () => clearInterval(interval);
     }
-  }, [currentStep, setCurrentStep, steps, isCompleted]);
+  }, [currentStep, setCurrentStep, steps.length, isCompleted]);
 
   const isDone = currentStep >= steps.length && !isCompleted && !hasError;
 
@@ -90,7 +94,7 @@ export function AnimatedProviderSteps({
             </div>
 
             <span className="text-mmd! font-medium text-muted-foreground">
-              {hasError ? "Error" : isDone ? "Done" : "Thinking"}
+              {hasError ? t("error") : isDone ? common("done") : t("thinking")}
             </span>
           </div>
           <div className="overflow-hidden">
@@ -135,7 +139,10 @@ export function AnimatedProviderSteps({
               <AccordionTrigger className="hover:no-underline p-0 py-2">
                 <div className="flex items-center gap-2">
                   <span className="text-mmd font-medium text-muted-foreground">
-                    {`Initialized in ${(elapsedTime / 1000).toFixed(1)} seconds`}
+                    {t("initialized", {
+                      seconds: format.number(elapsedTime / 1000, "seconds"),
+                      count: Math.round(elapsedTime / 100) / 10,
+                    })}
                   </span>
                 </div>
               </AccordionTrigger>

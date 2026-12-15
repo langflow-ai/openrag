@@ -4,6 +4,7 @@ import * as TooltipPrimitive from "@radix-ui/react-tooltip";
 import { useIsFetching, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "framer-motion";
 import { X } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -60,30 +61,20 @@ interface OnboardingCardProps {
   isEmbedding?: boolean;
 }
 
-const STEP_LIST = [
-  "Setting up your model provider",
-  "Defining schema",
-  "Configuring Langflow",
-];
-
 // Providers whose model inventory is read live from the running service, so an
 // empty catalogue list says nothing about what they can serve. Provider
 // enhancements that list their models from typed credentials
 // (`discovers_models`) are in the same position until onboarding asks them.
 const LIVE_MODEL_PROVIDERS = new Set(["ollama", "watsonx"]);
 
-const EMBEDDING_STEP_LIST = [
-  "Setting up your model provider",
-  "Defining schema",
-  "Configuring Langflow",
-  "Ingesting sample data",
-];
-
 const OnboardingCard = ({
   onComplete,
   isEmbedding = false,
   isCompleted = false,
 }: OnboardingCardProps) => {
+  const t = useTranslations("onboarding");
+  const steps = [t("setupProvider"), t("schema"), t("langflow")];
+  if (isEmbedding) steps.push(t("sample"));
   // Which providers this deployment offers comes from the backend, filtered by
   // OPENRAG_RUN_MODE (config/model_providers.yaml). Onboarding renders that
   // list; it does not decide availability from the UI brand.
@@ -264,9 +255,7 @@ const OnboardingCard = ({
   const providerAlreadyConfigured =
     isEmbedding && showProviderConfiguredMessage;
 
-  const totalSteps = isEmbedding
-    ? EMBEDDING_STEP_LIST.length
-    : STEP_LIST.length;
+  const totalSteps = steps.length;
 
   const [settings, setSettings] = useState<OnboardingVariables>({
     [isEmbedding ? "embedding_provider" : "llm_provider"]: modelProvider,
@@ -327,7 +316,7 @@ const OnboardingCard = ({
       console.error("Failed to rollback onboarding", error);
       // Preserve existing error message if set, otherwise show rollback error
       setError(
-        (prevError) => prevError || `Failed to rollback: ${error.message}`,
+        (prevError) => prevError || t("rollback", { error: error.message }),
       );
       // Still reset to provider selection even if rollback fails
       setCurrentStep(null);
@@ -347,7 +336,7 @@ const OnboardingCard = ({
         modelProvider;
       const healthData: ProviderHealthResponse = {
         status: "healthy",
-        message: "Provider is configured and working correctly",
+        message: t("configured"),
         provider: provider,
       };
       queryClient.setQueryData(["provider", "health"], healthData);
@@ -477,7 +466,7 @@ const OnboardingCard = ({
       }
 
       const errorMessage = formatProviderErrorMessage(
-        errorMessages[0] || "Sample data ingestion failed. Please try again.",
+        errorMessages[0] || t("ingestionFailed"),
       );
 
       trackProcessFailure({
@@ -533,6 +522,7 @@ const OnboardingCard = ({
     isCompleted,
     isEmbedding,
     totalSteps,
+    t,
     rollbackMutation,
     onboardingMutation.isSuccess,
     onboardingTaskId,
@@ -548,7 +538,7 @@ const OnboardingCard = ({
       (isEmbedding && !settings.embedding_model) ||
       (!isEmbedding && !settings.llm_model)
     ) {
-      toast.error("Please complete all required fields");
+      toast.error(t("required"));
       return;
     }
     // The button is disabled too; this keeps a stale secret from ever being
@@ -822,16 +812,15 @@ const OnboardingCard = ({
                       disabled={!isComplete || isLoadingModels}
                       loading={onboardingMutation.isPending}
                     >
-                      <span className="select-none">Complete</span>
+                      <span className="select-none">{t("complete")}</span>
                     </Button>
                   </div>
                 </TooltipTrigger>
                 {!isComplete && (
                   <TooltipContent>
                     {isLoadingModels
-                      ? "Loading models..."
-                      : (credentialBlocker ??
-                        "Please fill in all required fields")}
+                      ? t("loadingModels")
+                      : (credentialBlocker ?? t("fillFields"))}
                   </TooltipContent>
                 )}
               </Tooltip>
@@ -850,7 +839,7 @@ const OnboardingCard = ({
             currentStep={currentStep}
             isCompleted={isCompleted}
             setCurrentStep={setCurrentStep}
-            steps={isEmbedding ? EMBEDDING_STEP_LIST : STEP_LIST}
+            steps={steps}
             processingStartTime={processingStartTime}
             hasError={!!error}
           />
