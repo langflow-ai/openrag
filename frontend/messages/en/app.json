@@ -1,0 +1,236 @@
+{
+  "authCallback": {
+    "oauthError": "OAuth error: {error}",
+    "missingParams": "Missing required parameters for OAuth callback",
+    "codeUsed": "This sign-in link has already been used. Please try again.",
+    "authFailed": "Authentication failed",
+    "title": {
+      "signingIn": "Signing you in...",
+      "testing": "Testing connection...",
+      "connecting": "Connecting...",
+      "welcome": "Welcome to OpenRAG!",
+      "testSucceeded": "Test Successful!",
+      "connected": "Connection Successful!",
+      "signInFailed": "Sign In Failed",
+      "testFailed": "Test Failed",
+      "connectionFailed": "Connection Failed"
+    },
+    "description": {
+      "signingIn": "Please wait while we complete your sign in...",
+      "connecting": "Please wait while we complete the connection...",
+      "redirecting": "You will be redirected shortly.",
+      "signInFailed": "There was an issue signing you in.",
+      "connectionFailed": "There was an issue with the connection."
+    },
+    "backToLogin": "Back to Login",
+    "backToSettings": "Back to Settings",
+    "redirectingToApp": "Redirecting you to the app...",
+    "redirectingToSettings": "Redirecting to settings...",
+    "processing": "Please wait while we process your request..."
+  },
+  "brandSwitcher": {
+    "oss": "OSS",
+    "ibm": "IBM"
+  },
+  "consoleStatus": {
+    "title": "Console Status",
+    "close": "Close console status",
+    "states": {
+      "healthy": "Healthy",
+      "degraded": "Degraded",
+      "unhealthy": "Unhealthy",
+      "unknown": "Unknown"
+    },
+    "loadFailed": "Failed to load status.",
+    "noComponents": "No components returned by status API.",
+    "lastUpdated": "Last updated: {time}",
+    "loading": "Loading…",
+    "refreshAll": "Refresh All",
+    "card": {
+      "lastSync": "Last Sync",
+      "responseTime": "Response Time",
+      "latency": "{ms}ms",
+      "gitSha": "Git SHA",
+      "buildTime": "Build Time",
+      "image": "Image",
+      "digest": "Digest",
+      "truncated": "{value}…",
+      "noDetails": "No additional details available.",
+      "debug": "Debug this component",
+      "logs": "Logs",
+      "sync": "Sync",
+      "syncFailed": "Sync failed: {error}",
+      "unknownError": "unknown error",
+      "version": "• v{version}"
+    },
+    "providers": {
+      "displayName": "Model Providers",
+      "healthy": "Providers configured and validated",
+      "failed": "Provider validation failed",
+      "llmProvider": "LLM provider",
+      "embeddingProvider": "Embedding provider",
+      "llmModel": "LLM model",
+      "embeddingModel": "Embedding model"
+    },
+    "diagnose": {
+      "title": "{name} — Debug",
+      "failed": "Failed to diagnose.",
+      "likelyCause": "Likely cause",
+      "howToFix": "How to fix",
+      "endpoint": "Endpoint: <code>{target}</code>"
+    },
+    "logs": {
+      "title": "{name} — Logs",
+      "failed": "Failed to load logs.",
+      "empty": "No log entries recorded yet.",
+      "count": "{count, plural, one {# entry} other {# entries}} (most recent {limit})"
+    }
+  },
+  "deleteConfirmation": {
+    "title": "Are you sure?",
+    "description": "This action cannot be undone."
+  },
+  "deleteSession": {
+    "title": "Delete Conversation",
+    "description": "Are you sure you want to delete \"{title}\"? This action cannot be undone and will permanently remove the conversation and all its messages."
+  },
+  "devRoleToggle": {
+    "title": "Dev only: switch RBAC role for UI testing",
+    "failed": "Failed to set role ({status})",
+    "switched": "Switched to {role}",
+    "roles": {
+      "admin": "Admin",
+      "developer": "Developer",
+      "user": "User",
+      "viewer": "Viewer"
+    }
+  },
+  "doclingHealth": {
+    "banner": "docling-serve native service is stopped. Knowledge ingest is unavailable.",
+    "setup": "Setup Docling Serve",
+    "dialogTitle": "docling-serve is stopped. Knowledge ingest is unavailable.",
+    "dialogDescription": "Start docling-serve by running:",
+    "copied": "Copied!",
+    "copy": "Copy to clipboard",
+    "thenStart": "Then, select <strong>Start All Services</strong> in the TUI. Once docling-serve is running, refresh OpenRAG."
+  },
+  "error": {
+    "chunkLoadTitle": "Application loading error",
+    "chunkLoadDescription": "Some application resources failed to load. This can occur due to a bad / slow Internet connection, the application server not being fully initialized, or the browser cache containing old code chunk references.",
+    "errorId": "Error ID: {digest}",
+    "reload": "Reload Page",
+    "renderTitle": "Component rendering error",
+    "renderDescription": "An unexpected component error occurred. See JavaScript Console for further details.",
+    "reset": "Reset Component"
+  },
+  "filesToDelete": {
+    "more": "… and {count, plural, one {# more document} other {# more documents}}"
+  },
+  "flowsUpdate": {
+    "admin": {
+      "title": "Update Langflow flows",
+      "description": "New versions of one or more Langflow flows are available.",
+      "failed": "Update Failed",
+      "customizationsRemoved": "If you have customized any flows, those customizations will be removed during the update.",
+      "backupExplanation": "By default, OpenRAG backs up customized flows and stores the backups in its embedded Langflow instance. After the update, you can use the backups to manually reapply your customizations.",
+      "backupNotRequired": "If you don't have customized flows, a backup isn't required.",
+      "backupCheckbox": "Back up my flows before updating",
+      "skip": "Skip update",
+      "update": "Update"
+    },
+    "nonAdmin": {
+      "title": "Langflow flow updates available",
+      "description": "Action required by an administrator",
+      "alertTitle": "Updates Available",
+      "alertDescription": "New versions of one or more Langflow flows are available. An administrator must review and apply the updates. Until then, some flows might not work as expected.",
+      "understood": "Understood"
+    },
+    "skipConfirm": {
+      "title": "Skip the Langflow update",
+      "description": "Skip the Langflow update confirmation",
+      "latestVersion": "OpenRAG flows are designed to work with the latest supported version of Langflow.",
+      "incompatible": "If you skip this update, some flows might become incompatible and stop working correctly.",
+      "update": "Update",
+      "skip": "Skip update",
+      "skipping": "Skipping..."
+    },
+    "withoutBackup": {
+      "title": "Update without a backup",
+      "description": "Update without a backup confirmation",
+      "warning": "If you've customized any OpenRAG flows, updating without a backup permanently removes those customizations. You won't be able to restore them after the update.",
+      "backUp": "Back up my flows",
+      "continue": "Continue without backup"
+    }
+  },
+  "header": {
+    "openNavigation": "Open navigation",
+    "closeNavigation": "Close navigation",
+    "productName": "OpenRAG"
+  },
+  "layout": {
+    "starting": "Starting OpenRAG..."
+  },
+  "login": {
+    "welcome": "Welcome to OpenRAG",
+    "continueWithGoogle": "Continue with Google"
+  },
+  "multiSelect": {
+    "placeholder": "Select items...",
+    "searchPlaceholder": "Search options...",
+    "empty": "No items found.",
+    "selectedCount": "{count} selected"
+  },
+  "navigation": {
+    "routes": {
+      "chat": "Chat",
+      "knowledge": "Knowledge",
+      "settings": "Settings"
+    },
+    "conversations": "Conversations",
+    "newConversation": "Start new conversation",
+    "select": "Select",
+    "noConversations": "No conversations yet",
+    "newChat": "New chat...",
+    "selectAll": "Select all conversations",
+    "selectAllLabel": "Select all",
+    "chatCount": "{count, plural, one {# chat} other {# chats}}",
+    "selectConversation": "Select {title}",
+    "moreOptions": "More options",
+    "deleteConversation": "Delete conversation",
+    "files": "Files",
+    "selectedCount": "{count} selected",
+    "ofTotal": "of {total}",
+    "deleted": "Conversation deleted successfully",
+    "deleteFailed": "Failed to delete conversation: {error}",
+    "bulkDeleted": "{count, plural, one {# conversation deleted} other {# conversations deleted}}",
+    "bulkPartial": "{deleted} deleted, {failed} couldn't be removed",
+    "bulkDeleteFailed": "Failed to delete conversations: {error}"
+  },
+  "numberInput": {
+    "increase": "Increase {label} value",
+    "decrease": "Decrease {label} value"
+  },
+  "providerHealth": {
+    "warning": "{provider} warning - {message}",
+    "openKnowledge": "Open Knowledge",
+    "validationFailed": "Provider validation failed",
+    "genericProvider": "Provider",
+    "multipleErrors": "Provider errors - {message}",
+    "error": "{provider} error - {message}",
+    "fixSetup": "Fix Setup"
+  },
+  "relativeTime": {
+    "none": "—",
+    "unknown": "Unknown time",
+    "justNow": "just now",
+    "secondsAgo": "{count}s ago",
+    "minutesAgo": "{count}m ago",
+    "hoursAgo": "{count}h ago",
+    "daysAgo": "{count}d ago"
+  },
+  "unauthorized": {
+    "title": "Authentication Required",
+    "ibmSession": "Your session could not be authenticated. Please ensure you are accessing OpenRAG through IBM watsonx.data with valid credentials.",
+    "noPermission": "You do not have permission to access this page. Please sign in to continue."
+  }
+}

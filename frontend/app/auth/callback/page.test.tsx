@@ -150,4 +150,58 @@ describe("AuthCallbackPage", () => {
     ).toBeInTheDocument();
     expect(callbackRequests).toBe(0);
   });
+
+  it("says the sign-in failed when the backend gives no reason", async () => {
+    setCallbackLocation(crypto.randomUUID());
+
+    renderWithProviders(<AuthCallbackPage />, {
+      providers: ["auth"],
+      handlers: [
+        http.post("/api/auth/callback", () =>
+          HttpResponse.json({}, { status: 500 }),
+        ),
+      ],
+    });
+
+    expect(
+      await screen.findByText("Authentication failed"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("There was an issue signing you in."),
+    ).toBeInTheDocument();
+  });
+
+  it("reports an OAuth error from the provider", async () => {
+    setMockLocation({
+      pathname: "/auth/callback",
+      searchParams: { error: "access_denied" },
+    });
+
+    renderWithProviders(<AuthCallbackPage />, {
+      providers: ["auth"],
+      handlers: [callbackHandler],
+    });
+
+    expect(
+      await screen.findByText("OAuth error: access_denied"),
+    ).toBeInTheDocument();
+  });
+
+  it("reports missing parameters for a connector callback", async () => {
+    localStorage.setItem("auth_purpose", "data_source");
+    setMockLocation({ pathname: "/auth/callback", searchParams: {} });
+
+    renderWithProviders(<AuthCallbackPage />, {
+      providers: ["auth"],
+      handlers: [callbackHandler],
+    });
+
+    expect(await screen.findByText("Connection Failed")).toBeInTheDocument();
+    expect(
+      screen.getByText("Missing required parameters for OAuth callback"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /back to settings/i }),
+    ).toBeInTheDocument();
+  });
 });

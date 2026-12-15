@@ -1,3 +1,4 @@
+import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -25,33 +26,28 @@ export function SkipUpdateConfirmDialog({
   onUpdate,
   onDismiss,
 }: SkipUpdateConfirmDialogProps) {
+  const t = useTranslations("app.flowsUpdate.skipConfirm");
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-[540px]">
         <DialogHeader>
-          <DialogTitle>Skip the Langflow update</DialogTitle>
+          <DialogTitle>{t("title")}</DialogTitle>
           <DialogDescription className="sr-only">
-            Skip the Langflow update confirmation
+            {t("description")}
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-3 py-2 text-sm text-muted-foreground leading-relaxed">
-          <p>
-            OpenRAG flows are designed to work with the latest supported version
-            of Langflow.
-          </p>
-          <p>
-            If you skip this update, some flows might become incompatible and
-            stop working correctly.
-          </p>
+          <p>{t("latestVersion")}</p>
+          <p>{t("incompatible")}</p>
         </div>
 
         <DialogFooter>
           <Button onClick={onUpdate} disabled={isBusy}>
-            <div>Update</div>
+            <div>{t("update")}</div>
           </Button>
           <Button variant="outline" onClick={onDismiss} disabled={isBusy}>
-            <div>{isDismissing ? "Skipping..." : "Skip update"}</div>
+            <div>{isDismissing ? t("skipping") : t("skip")}</div>
           </Button>
         </DialogFooter>
       </DialogContent>

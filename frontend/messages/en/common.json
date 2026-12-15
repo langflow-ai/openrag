@@ -1,14 +1,18 @@
 {
+  "all": "All",
   "apply": "Apply",
   "back": "Back",
   "cancel": "Cancel",
   "close": "Close",
+  "confirm": "Confirm",
   "continue": "Continue",
   "delete": "Delete",
+  "deleting": "Deleting...",
   "done": "Done",
   "loading": "Loading...",
   "refresh": "Refresh",
   "retry": "Retry",
   "save": "Save",
-  "saving": "Saving..."
+  "saving": "Saving...",
+  "updating": "Updating..."
 }

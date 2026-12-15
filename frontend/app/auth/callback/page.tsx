@@ -3,6 +3,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, CheckCircle, Loader2, XCircle } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
+import { useTranslations } from "next-intl";
 import {
   Suspense,
   useEffect,
@@ -40,6 +41,7 @@ const exchanges = new Map<string, Promise<CallbackResult>>();
 const callbackKeyFor = (code: string) => `callback_processed_${code}`;
 
 function AuthCallbackContent() {
+  const t = useTranslations("app.authCallback");
   const router = useRouter();
   const searchParams = useSearchParams();
   const queryClient = useQueryClient();
@@ -96,15 +98,15 @@ function AuthCallbackContent() {
   );
 
   const validationError = errorParam
-    ? `OAuth error: ${errorParam}`
+    ? t("oauthError", { error: errorParam })
     : !code || !state || !finalConnectorId
-      ? "Missing required parameters for OAuth callback"
+      ? t("missingParams")
       : codeAlreadyUsed
-        ? "This sign-in link has already been used. Please try again."
+        ? t("codeUsed")
         : null;
 
   const [exchangeResult, setExchangeResult] = useState<
-    { status: "success" } | { status: "error"; error: string } | null
+    { status: "success" } | { status: "error"; error: string | null } | null
   >(null);
 
   useEffect(() => {
@@ -154,7 +156,8 @@ function AuthCallbackContent() {
         .then((response) => {
           const result = response.data;
           if (response.status < 200 || response.status >= 300) {
-            throw new Error(result.error || "Authentication failed");
+            // An empty message shows the translated "Authentication failed".
+            throw new Error(result.error || "");
           }
           return result as CallbackResult;
         })
@@ -212,8 +215,8 @@ function AuthCallbackContent() {
         if (!active) return;
         setExchangeResult({
           status: "error",
-          error:
-            error instanceof Error ? error.message : "Authentication failed",
+          // null: render the translated "Authentication failed".
+          error: error instanceof Error && error.message ? error.message : null,
         });
         cleanupOAuthStorage();
         localStorage.removeItem("test_connection_return_tab");
@@ -244,7 +247,9 @@ function AuthCallbackContent() {
 
   const error =
     validationError ||
-    (exchangeResult?.status === "error" ? exchangeResult.error : null);
+    (exchangeResult?.status === "error"
+      ? (exchangeResult.error ?? t("authFailed"))
+      : null);
 
   const isAppAuth = mounted && purpose === "app_auth";
   const isTest = mounted && purpose === "test";
@@ -252,40 +257,40 @@ function AuthCallbackContent() {
   const getTitle = () => {
     if (status === "processing") {
       return isAppAuth
-        ? "Signing you in..."
+        ? t("title.signingIn")
         : isTest
-          ? "Testing connection..."
-          : "Connecting...";
+          ? t("title.testing")
+          : t("title.connecting");
     }
     if (status === "success") {
       return isAppAuth
-        ? "Welcome to OpenRAG!"
+        ? t("title.welcome")
         : isTest
-          ? "Test Successful!"
-          : "Connection Successful!";
+          ? t("title.testSucceeded")
+          : t("title.connected");
     }
     if (status === "error") {
       return isAppAuth
-        ? "Sign In Failed"
+        ? t("title.signInFailed")
         : isTest
-          ? "Test Failed"
-          : "Connection Failed";
+          ? t("title.testFailed")
+          : t("title.connectionFailed");
     }
   };
 
   const getDescription = () => {
     if (status === "processing") {
       return isAppAuth
-        ? "Please wait while we complete your sign in..."
-        : "Please wait while we complete the connection...";
+        ? t("description.signingIn")
+        : t("description.connecting");
     }
     if (status === "success") {
-      return "You will be redirected shortly.";
+      return t("description.redirecting");
     }
     if (status === "error") {
       return isAppAuth
-        ? "There was an issue signing you in."
-        : "There was an issue with the connection.";
+        ? t("description.signInFailed")
+        : t("description.connectionFailed");
     }
   };
 
@@ -335,7 +340,7 @@ function AuthCallbackContent() {
                 className="w-full"
               >
                 <ArrowLeft className="h-4 w-4 mr-2" />
-                {isAppAuth ? "Back to Login" : "Back to Settings"}
+                {isAppAuth ? t("backToLogin") : t("backToSettings")}
               </Button>
             </div>
           )}
@@ -344,8 +349,8 @@ function AuthCallbackContent() {
               <div className="p-3 bg-green-500/10 border border-green-500/20 rounded-lg">
                 <p className="text-sm text-green-600">
                   {isAppAuth
-                    ? "Redirecting you to the app..."
-                    : "Redirecting to settings..."}
+                    ? t("redirectingToApp")
+                    : t("redirectingToSettings")}
                 </p>
               </div>
             </div>
@@ -356,25 +361,27 @@ function AuthCallbackContent() {
   );
 }
 
+function AuthCallbackLoading() {
+  const t = useTranslations("app.authCallback");
+  const tCommon = useTranslations("common");
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-background">
+      <Card className="w-full max-w-md">
+        <CardHeader className="text-center">
+          <CardTitle className="flex items-center justify-center gap-2">
+            <Loader2 className="h-5 w-5 animate-spin" />
+            {tCommon("loading")}
+          </CardTitle>
+          <CardDescription>{t("processing")}</CardDescription>
+        </CardHeader>
+      </Card>
+    </div>
+  );
+}
+
 export default function AuthCallbackPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="min-h-screen flex items-center justify-center bg-background">
-          <Card className="w-full max-w-md">
-            <CardHeader className="text-center">
-              <CardTitle className="flex items-center justify-center gap-2">
-                <Loader2 className="h-5 w-5 animate-spin" />
-                Loading...
-              </CardTitle>
-              <CardDescription>
-                Please wait while we process your request...
-              </CardDescription>
-            </CardHeader>
-          </Card>
-        </div>
-      }
-    >
+    <Suspense fallback={<AuthCallbackLoading />}>
       <AuthCallbackContent />
     </Suspense>
   );

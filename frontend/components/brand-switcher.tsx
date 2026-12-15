@@ -1,8 +1,10 @@
 "use client";
 
+import { useTranslations } from "next-intl";
 import { useBrand } from "@/contexts/brand-context";
 
 export function BrandSwitcher() {
+  const t = useTranslations("app.brandSwitcher");
   const { brand, setBrand } = useBrand();
 
   return (
@@ -18,7 +20,7 @@ export function BrandSwitcher() {
         data-testid="brand_oss_button"
         id="brand_oss_button"
       >
-        OSS
+        {t("oss")}
       </button>
       <button
         type="button"
@@ -31,7 +33,7 @@ export function BrandSwitcher() {
         data-testid="brand_ibm_button"
         id="brand_ibm_button"
       >
-        IBM
+        {t("ibm")}
       </button>
     </div>
   );
