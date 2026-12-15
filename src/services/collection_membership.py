@@ -160,7 +160,7 @@ async def check_filter_accepts_members(
         )
     if not adding:
         return None
-    scoped_by = filter_scope(result.get("filter") or {})
+    scoped_by = filter_scope(result.get("filter") or {}, own_label=collection_label(filter_id))
     if scoped_by:
         return JSONResponse(
             {
@@ -177,18 +177,27 @@ async def check_filter_accepts_members(
     return None
 
 
-def filter_scope(filter_doc: dict) -> list[str]:
+def filter_scope(filter_doc: dict, own_label: str | None = None) -> list[str]:
     """The conditions, other than membership, that narrow what a filter matches.
 
     Search requires a document to match every condition, so a member must also
-    fall inside this scope to be returned. Ingest rejects filters that have one
-    rather than adding members the filter would not return.
+    fall inside this scope to be returned. Adding members is rejected for a
+    filter that has one, rather than adding members it would not return.
+
+    ``labels`` counts as scope when it holds anything besides ``"*"`` and
+    ``own_label`` (the filter's own ``collection:<id>``). Search ORs the values
+    of one dimension, so adding the collection label next to another label
+    would widen the filter to everything carrying that label.
     """
     from api.v1._filter_resolution import _strip_wildcards
 
     filters = _query_data(filter_doc).get("filters")
-    concrete = _strip_wildcards(filters if isinstance(filters, dict) else None)
-    return sorted(key for key in concrete if key != LABELS_FIELD)
+    filters = filters if isinstance(filters, dict) else {}
+    scoped = {key for key in _strip_wildcards(filters) if key != LABELS_FIELD}
+    labels = filters.get(LABELS_FIELD)
+    if isinstance(labels, list) and any(value not in ("*", own_label) for value in labels):
+        scoped.add(LABELS_FIELD)
+    return sorted(scoped)
 
 
 def build_own_document_chunks_query(document_id: str, user_id: str | None) -> dict:
@@ -391,12 +400,13 @@ def _with_collection_condition(query_data: dict, label: str) -> dict | None:
     return {**query_data, "filters": {**filters, LABELS_FIELD: [*concrete, label]}}
 
 
-async def _ensure_filter_condition(os_client, filter_id: str) -> None:
+async def _ensure_filter_condition(os_client, filter_id: str) -> bool:
     """Add ``labels: [collection:<id>]`` to the filter if it isn't there yet.
 
     Reads the current filter and writes back with its sequence number, so an
     edit made since the read is never overwritten: on a conflict it reloads
-    and merges again.
+    and merges again. Returns False if the filter no longer exists, True once
+    the condition is in place.
     """
     label = collection_label(filter_id)
     for attempt in range(1, _MAX_WRITE_ATTEMPTS + 1):
@@ -406,10 +416,10 @@ async def _ensure_filter_condition(os_client, filter_id: str) -> None:
                 "Knowledge filter no longer exists; skipping collection condition",
                 filter_id=filter_id,
             )
-            return
+            return False
         updated = _with_collection_condition(_query_data(hit.get("_source") or {}), label)
         if updated is None:
-            return
+            return True
         try:
             await os_client.update(
                 index=KNOWLEDGE_FILTERS_INDEX,
@@ -429,7 +439,8 @@ async def _ensure_filter_condition(os_client, filter_id: str) -> None:
                 continue
             raise
         logger.info("Added collection condition to knowledge filter", filter_id=filter_id)
-        return
+        return True
+    return False  # unreachable: the last attempt returns or raises
 
 
 async def _update_chunk_labels(
@@ -720,24 +731,30 @@ async def update_filter_documents(
             result["unchanged"].append(identifier)
         joined = joined or bool(matched)
 
-    if action == "add" and joined:
-        # Also on a repeated add: it repairs a condition an earlier call failed
-        # to write. A no-op when the condition is already there.
-        try:
-            await _ensure_filter_condition(os_client, filter_id)
-        except Exception as e:
-            logger.error(
-                "Failed to add collection condition to knowledge filter",
-                filter_id=filter_id,
-                error=str(e),
-            )
-            raise CollectionConditionError(filter_id, result) from e
+    try:
+        if action == "add" and joined:
+            # Also on a repeated add: it repairs a condition an earlier call
+            # failed to write. A no-op when the condition is already there.
+            try:
+                present = await _ensure_filter_condition(os_client, filter_id)
+            except Exception as e:
+                logger.error(
+                    "Failed to add collection condition to knowledge filter",
+                    filter_id=filter_id,
+                    error=str(e),
+                )
+                raise CollectionConditionError(filter_id, result) from e
+            if not present:
+                # Deleted (or mid-PUT, which deletes and recreates it) since
+                # the access check, so it may come back without the condition.
+                raise CollectionConditionError(filter_id, result)
+    finally:
+        # A failed document may still have had some chunks changed.
+        if result["updated"] or result["failed"]:
+            try:
+                from services.search_cache import invalidate_corpus_caches
 
-    if result["updated"]:
-        try:
-            from services.search_cache import invalidate_corpus_caches
-
-            invalidate_corpus_caches()
-        except Exception:
-            pass
+                invalidate_corpus_caches()
+            except Exception:
+                pass
     return result

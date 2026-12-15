@@ -311,3 +311,47 @@ async def test_duplicate_and_blank_entries_are_dropped(install):
 
     assert result["updated"] == ["doc-a"]
     assert len(fake.ubq_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_filter_deleted_before_the_condition_write_raises(install):
+    # e.g. a PUT, which deletes and recreates the filter, landed mid-request.
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf")], filters={})
+    invalidations = install(fake)
+
+    with pytest.raises(CollectionConditionError) as excinfo:
+        await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert excinfo.value.result["updated"] == ["doc-a"]
+    assert invalidations
+
+
+@pytest.mark.asyncio
+async def test_a_failed_condition_write_still_invalidates_caches(install, monkeypatch):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf")])
+    invalidations = install(fake)
+
+    async def broken(os_client, filter_id):
+        raise RuntimeError("condition write failed")
+
+    monkeypatch.setattr(collection_membership, "_ensure_filter_condition", broken)
+
+    with pytest.raises(CollectionConditionError):
+        await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert invalidations
+
+
+@pytest.mark.asyncio
+async def test_a_partly_applied_failure_still_invalidates_caches(install):
+    # Earlier passes changed chunks before the conflicts ran out the retries.
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf")])
+    partial = {"total": 2, "updated": 1, "noops": 0, "version_conflicts": 1, "failures": []}
+    conflicted = {"total": 1, "updated": 0, "noops": 0, "version_conflicts": 1, "failures": []}
+    fake.forced = [partial] + [conflicted] * (collection_membership._MAX_WRITE_ATTEMPTS - 1)
+    invalidations = install(fake)
+
+    result = await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
+
+    assert result["failed"] == ["doc-a"]
+    assert invalidations

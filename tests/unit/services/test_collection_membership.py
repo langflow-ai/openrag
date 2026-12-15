@@ -111,6 +111,37 @@ async def test_validate_rejects_a_filter_with_another_scope_with_400(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "labels", [["important"], ["*", "important"], ["collection:f1", "collection:other"]]
+)
+async def test_validate_rejects_a_filter_with_other_labels_with_400(monkeypatch, labels):
+    # Search ORs the values of one dimension, so adding collection:f1 next to
+    # another label would widen the filter to everything carrying that label.
+    _allow(monkeypatch, True)
+    service = _FilterService({"f1"}, {"f1": json.dumps({"filters": {"labels": labels}})})
+
+    result = await validate_ingest_filter_ids(
+        ["f1"], request=Mock(), user=USER, rbac=Mock(), knowledge_filter_service=service
+    )
+
+    assert result.status_code == 400
+    assert json.loads(result.body)["scoped_by"] == ["labels"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("labels", [["*"], [], ["collection:f1"], ["*", "collection:f1"]])
+async def test_validate_accepts_wildcard_or_own_labels(monkeypatch, labels):
+    _allow(monkeypatch, True)
+    service = _FilterService({"f1"}, {"f1": json.dumps({"filters": {"labels": labels}})})
+
+    result = await validate_ingest_filter_ids(
+        ["f1"], request=Mock(), user=USER, rbac=Mock(), knowledge_filter_service=service
+    )
+
+    assert result is None
+
+
+@pytest.mark.asyncio
 async def test_validate_accepts_a_filter_scoped_only_by_membership(monkeypatch):
     _allow(monkeypatch, True)
     service = _FilterService(

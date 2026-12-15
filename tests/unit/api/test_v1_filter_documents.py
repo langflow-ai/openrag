@@ -103,6 +103,17 @@ async def test_adding_to_a_filter_with_other_conditions_is_400(flag_on, service_
 
 
 @pytest.mark.asyncio
+async def test_adding_to_a_filter_with_another_label_is_400(flag_on, service_call):
+    other_label = json.dumps({"filters": {"labels": ["important"]}})
+
+    response = await _call(filters={"f1": other_label})
+
+    assert response.status_code == 400
+    assert json.loads(response.body)["scoped_by"] == ["labels"]
+    service_call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_removing_from_a_filter_with_other_conditions_is_allowed(flag_on, service_call):
     response = await _call(action="remove", filters={"f1": SCOPED})
 
