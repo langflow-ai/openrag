@@ -111,6 +111,17 @@ def _connector_sync_should_replace(connector_type: str) -> bool:
     return cls.SYNC_REPLACES_DUPLICATES if cls is not None else False
 
 
+# Why a document is outside a user's replace scope (_sync_scope_filter). Two
+# causes, and a response can't tell which applies without another query: the
+# document belongs to another user, or it is shared (ownerless) and the user
+# lacks knowledge:delete:anonymous. A shared document has no owner whose sync
+# could update it, so neither cause may be described as the other.
+_NOT_REPLACEABLE_REASON = (
+    "added by another user, or shared with all users, and replacing a shared "
+    "file requires the knowledge:delete:anonymous permission."
+)
+
+
 def _sync_scope_filter(user_id: str | None, *, allow_anonymous_delete: bool) -> dict[str, Any]:
     """The documents this user's sync may touch, as an OpenSearch filter clause.
 
@@ -2324,7 +2335,7 @@ async def connector_sync(
                     overwritten_duplicates=len(colliding_ids),
                     skipped=len(all_files) - len(new_ids) - len(replace_ids),
                     skipped_failed=len(blocked),
-                    skipped_not_owned=len(not_replaceable_ids),
+                    skipped_not_replaceable=len(not_replaceable_ids),
                 )
 
                 if not new_ids and not replace_ids:
@@ -2336,10 +2347,10 @@ async def connector_sync(
                         )
                     if not_replaceable_ids:
                         # Changed at source, so "up to date" would be untrue:
-                        # say who can apply the change instead.
+                        # say why this sync can't apply the change instead.
                         message = (
-                            f"{len(not_replaceable_ids)} changed file(s) were added by "
-                            "another user and can only be updated by their owner's sync."
+                            f"{len(not_replaceable_ids)} changed file(s) are outside what "
+                            f"you can replace: they were {_NOT_REPLACEABLE_REASON}"
                         )
                         if blocked:
                             message += (
@@ -2351,7 +2362,7 @@ async def connector_sync(
                             "status": "no_files",
                             "message": message,
                             "skipped_failed": len(blocked),
-                            "skipped_not_owned": len(not_replaceable_ids),
+                            "skipped_not_replaceable": len(not_replaceable_ids),
                         },
                         status_code=200,
                     )
@@ -2421,7 +2432,7 @@ async def connector_sync(
 
             if not existing_file_ids and not existing_filenames:
                 # Nothing in this user's scope. If the user can still *see*
-                # files from this connector, they were added by someone else:
+                # files from this connector, they are outside that scope:
                 # "add files first" would contradict what Knowledge shows.
                 visible_ids, visible_filenames, _ = await get_synced_file_ids_for_connector(
                     connector_type=connector_type,
@@ -2439,8 +2450,8 @@ async def connector_sync(
                     )
                     message = (
                         f"No {connector_type} files to sync. The indexed {connector_type} "
-                        "files were added by other users and can only be updated by "
-                        "their owners' sync."
+                        "files are outside what you can replace: they were "
+                        f"{_NOT_REPLACEABLE_REASON}"
                     )
                 return JSONResponse(
                     {"status": "no_files", "message": message},

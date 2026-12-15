@@ -1074,9 +1074,14 @@ async def test_bucket_filter_reports_changes_only_another_user_can_apply(monkeyp
     assert response.status_code == 200
     body = _json(response)
     assert body["status"] == "no_files"
-    assert body["skipped_not_owned"] == 2
+    assert body["skipped_not_replaceable"] == 2
     assert "up to date" not in body["message"]
+    # Neutral: the files may be another user's, or shared without
+    # knowledge:delete:anonymous (CodeRabbit r4936174430).
+    assert "outside what you can replace" in body["message"]
     assert "another user" in body["message"]
+    assert "knowledge:delete:anonymous" in body["message"]
+    assert "owner's sync" not in body["message"]
     service.sync_specific_files.assert_not_awaited()
 
 
@@ -1492,7 +1497,7 @@ async def test_plain_sync_selects_only_documents_the_user_may_replace(
 @pytest.mark.parametrize(
     ("visible", "expected_fragment"),
     [
-        (["c::theirs"], "added by other users"),
+        (["c::theirs"], "outside what you can replace"),
         ([], "Add files from the connector first"),
     ],
 )
