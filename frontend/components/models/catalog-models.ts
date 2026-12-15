@@ -95,7 +95,7 @@ const PREFERRED_LANGUAGE_MODELS = [
   "gpt-4.1-mini",
   "gpt-4.1",
   "claude-sonnet-4-6",
-  "claude-sonnet-4-5",
+  "claude-sonnet-5-5",
 ];
 const PREFERRED_EMBEDDING_MODELS = [
   "text-embedding-3-small",
