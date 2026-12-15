@@ -1033,6 +1033,54 @@ async def test_bucket_filter_all_unchanged_returns_no_files(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_bucket_filter_reports_changes_only_another_user_can_apply(monkeypatch):
+    """gh-123552: when every changed blob belongs to another user, nothing is
+    re-ingested, and the response says why instead of "already up to date"."""
+    from api import connectors as connectors_api
+
+    monkeypatch.setattr(connectors_api.TelemetryClient, "send_event", AsyncMock())
+    monkeypatch.setattr(connectors_api, "_connector_access_denied", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        connectors_api,
+        "get_synced_file_ids_for_connector",
+        AsyncMock(return_value=(["c::theirs_a", "c::theirs_b"], [], "connector_file_id")),
+    )
+    not_replaceable = connectors_api.SyncedFileState(
+        modified_time_ms=1704067200000.0, replaceable=False
+    )
+    monkeypatch.setattr(
+        connectors_api,
+        "get_synced_file_state_map",
+        AsyncMock(return_value={"c::theirs_a": not_replaceable, "c::theirs_b": not_replaceable}),
+    )
+
+    remote_files = [
+        {"id": "c::theirs_a", "modified_time": "2024-06-01T00:00:00Z"},
+        {"id": "c::theirs_b", "modified_time": "2024-06-01T00:00:00Z"},
+    ]
+    service = _bucket_sync_service(remote_files)
+
+    response = await connectors_api.connector_sync(
+        "azure_blob",
+        connectors_api.ConnectorSyncBody(connection_id="conn-1", bucket_filter=["c"]),
+        request=MagicMock(),
+        connector_service=service,
+        session_manager=MagicMock(),
+        user=SimpleNamespace(user_id="alice", jwt_token="token", db_user_id="alice"),
+        session=MagicMock(),
+        rbac=_rbac_allowing(),
+    )
+
+    assert response.status_code == 200
+    body = _json(response)
+    assert body["status"] == "no_files"
+    assert body["skipped_not_owned"] == 2
+    assert "up to date" not in body["message"]
+    assert "another user" in body["message"]
+    service.sync_specific_files.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_bucket_filter_only_new_files_single_batch(monkeypatch):
     from api import connectors as connectors_api
 
@@ -1434,7 +1482,57 @@ async def test_plain_sync_selects_only_documents_the_user_may_replace(
             rbac=_rbac_allowing(*granted),
         )
 
-    assert synced_ids.await_args.kwargs["scope_filter"] == expected_scope
+    # The first lookup selects the files; connector_sync makes a second,
+    # unscoped one only to word its "nothing to sync" message.
+    assert synced_ids.await_args_list[0].kwargs["scope_filter"] == expected_scope
+    service.sync_specific_files.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("visible", "expected_fragment"),
+    [
+        (["c::theirs"], "added by other users"),
+        ([], "Add files from the connector first"),
+    ],
+)
+async def test_plain_sync_with_nothing_in_scope_explains_why(
+    monkeypatch, visible, expected_fragment
+):
+    """gh-123552: a user whose visible documents all belong to others is told
+    so, rather than "add files first" while Knowledge lists those files. With
+    nothing visible at all, the original message stands."""
+    from api import connectors as connectors_api
+
+    monkeypatch.setattr(connectors_api.TelemetryClient, "send_event", AsyncMock())
+    monkeypatch.setattr(connectors_api, "_connector_access_denied", AsyncMock(return_value=None))
+
+    async def _synced_ids(**kwargs):
+        if kwargs.get("scope_filter") is not None:
+            return [], [], "connector_file_id"
+        return list(visible), [], "connector_file_id"
+
+    synced_ids = AsyncMock(side_effect=_synced_ids)
+    monkeypatch.setattr(connectors_api, "get_synced_file_ids_for_connector", synced_ids)
+    service = _bucket_sync_service([])
+
+    response = await connectors_api.connector_sync(
+        "azure_blob",
+        connectors_api.ConnectorSyncBody(),
+        request=MagicMock(),
+        connector_service=service,
+        session_manager=MagicMock(),
+        user=SimpleNamespace(user_id="alice", jwt_token="token", db_user_id="alice"),
+        session=MagicMock(),
+        rbac=_rbac_allowing(),
+    )
+
+    assert response.status_code == 200
+    body = _json(response)
+    assert body["status"] == "no_files"
+    assert expected_fragment in body["message"]
+    assert synced_ids.await_args_list[0].kwargs["scope_filter"] == {"term": {"owner": "alice"}}
+    assert synced_ids.await_args_list[1].kwargs.get("scope_filter") is None
     service.sync_specific_files.assert_not_awaited()
 
 

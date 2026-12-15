@@ -2308,11 +2308,24 @@ async def connector_sync(
                             f"No new files to ingest. {len(blocked)} file(s) that previously "
                             "failed were skipped; review them under failed documents."
                         )
+                    if not_replaceable_ids:
+                        # Changed at source, so "up to date" would be untrue:
+                        # say who can apply the change instead.
+                        message = (
+                            f"{len(not_replaceable_ids)} changed file(s) were added by "
+                            "another user and can only be updated by their owner's sync."
+                        )
+                        if blocked:
+                            message += (
+                                f" {len(blocked)} file(s) that previously failed were "
+                                "skipped; review them under failed documents."
+                            )
                     return JSONResponse(
                         {
                             "status": "no_files",
                             "message": message,
                             "skipped_failed": len(blocked),
+                            "skipped_not_owned": len(not_replaceable_ids),
                         },
                         status_code=200,
                     )
@@ -2381,11 +2394,30 @@ async def connector_sync(
             )
 
             if not existing_file_ids and not existing_filenames:
+                # Nothing in this user's scope. If the user can still *see*
+                # files from this connector, they were added by someone else:
+                # "add files first" would contradict what Knowledge shows.
+                visible_ids, visible_filenames, _ = await get_synced_file_ids_for_connector(
+                    connector_type=connector_type,
+                    user_id=user.user_id,
+                    session_manager=session_manager,
+                    jwt_token=jwt_token,
+                )
+                message = f"No {connector_type} files to sync. Add files from the connector first."
+                if visible_ids or visible_filenames:
+                    logger.info(
+                        "Skipped connector sync; every indexed file is outside the "
+                        "user's replace scope",
+                        connector_type=connector_type,
+                        visible_count=len(visible_ids) or len(visible_filenames),
+                    )
+                    message = (
+                        f"No {connector_type} files to sync. The indexed {connector_type} "
+                        "files were added by other users and can only be updated by "
+                        "their owners' sync."
+                    )
                 return JSONResponse(
-                    {
-                        "status": "no_files",
-                        "message": f"No {connector_type} files to sync. Add files from the connector first.",
-                    },
+                    {"status": "no_files", "message": message},
                     status_code=200,
                 )
 
