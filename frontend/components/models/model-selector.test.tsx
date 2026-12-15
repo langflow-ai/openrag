@@ -205,3 +205,39 @@ describe("ModelSelector provider badges", () => {
     expect(screen.queryByText("Tech Preview")).not.toBeInTheDocument();
   });
 });
+
+it("names the provider and model count when expanding and showing retiring models", async () => {
+  const user = userEvent.setup();
+  const options = ["a", "b", "c", "d", "old"].map((value) => ({
+    value,
+    label: value,
+    model: {
+      model: value,
+      deprecation_date: value === "old" ? "2020-01-01" : undefined,
+    },
+  }));
+  renderWithProviders(
+    <ModelSelector
+      defaultOpen
+      value=""
+      onValueChange={vi.fn()}
+      groupedOptions={[{ group: "Example", provider: "example", options }]}
+    />,
+    {
+      handlers: [
+        http.get("/api/models/providers", () =>
+          HttpResponse.json({ providers: [] }),
+        ),
+      ],
+    },
+  );
+  const option = (name: string) => screen.getByRole("option", { name });
+  await user.click(option("Show 1 more Example model"));
+  expect(option("Show fewer Example models")).toHaveTextContent("Show fewer");
+  await user.click(option("Show 1 retiring Example model"));
+  expect(option("Hide retiring Example models")).toHaveTextContent(
+    "Hide retiring models",
+  );
+  await user.click(option("Show fewer Example models"));
+  expect(option("Show 2 more Example models")).toHaveTextContent("Show 2 more");
+});
