@@ -254,6 +254,10 @@ async def test_connector_check_duplicates_bucket_filter_is_existence_based():
                 },
                 "unique_document_ids": {"buckets": []},
                 "unique_filenames": {"buckets": []},
+                # The cross-source filename lookup shares this fake: no name is
+                # indexed from another source. Without the aggregation the
+                # lookup fails closed instead of reading "absent".
+                "filenames": {"buckets": []},
             }
         }
     )
@@ -531,7 +535,7 @@ async def test_bucket_duplicate_check_logs_its_outcome(monkeypatch):
 
     indexed = {"taken.pdf"}
 
-    async def search(*, index, body):
+    async def search(*, index, body, **_params):
         terms = body["query"].get("terms")
         if terms is not None:
             asked = terms["filename"]

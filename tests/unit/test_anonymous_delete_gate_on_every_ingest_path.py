@@ -164,9 +164,9 @@ async def test_overwrite_without_the_permission_leaves_the_shared_document_alone
     admin_client.delete.assert_not_awaited()
     ingest.assert_not_awaited()
     # Nothing was deleted, so there is nothing to replace: the file resolves as
-    # a duplicate the uploader may not overwrite.
+    # a duplicate the uploader may not overwrite, and says so.
     assert file_task.status == TaskStatus.SKIPPED
-    assert file_task.result["reason"] == "duplicate_filename"
+    assert file_task.result["reason"] == "duplicate_not_replaceable"
 
 
 @pytest.mark.asyncio

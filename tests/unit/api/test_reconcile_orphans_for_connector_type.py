@@ -621,6 +621,7 @@ async def test_preview_subtracts_orphans_from_resync_count(monkeypatch):
         connector_service=MagicMock(),
         session_manager=MagicMock(),
         jwt_token="token",
+        allow_anonymous_delete=False,
     )
 
     assert preview.synced_count == 4
@@ -670,6 +671,7 @@ async def test_preview_reports_updates_for_timestamp_connectors(monkeypatch):
         connector_service=MagicMock(),
         session_manager=MagicMock(),
         jwt_token="token",
+        allow_anonymous_delete=False,
     )
 
     assert preview.updates == [{"document_id": "c::b", "filename": "b.pdf"}]
@@ -701,6 +703,7 @@ async def test_preview_reports_updates_unavailable_when_listing_aborts(monkeypat
         connector_service=MagicMock(),
         session_manager=MagicMock(),
         jwt_token="token",
+        allow_anonymous_delete=False,
     )
 
     assert preview.orphans is None

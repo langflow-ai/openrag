@@ -46,7 +46,7 @@ class _RacingProcessor(TaskProcessor):
         if action in DUPLICATE_SKIP_ACTIONS:
             # Both skips finish a file the same way; only the reconcile in
             # ConnectorFileProcessor tells them apart.
-            self.mark_duplicate_skipped(upload_task, file_task)
+            self.mark_duplicate_skipped(upload_task, file_task, action)
             return
 
         # Hold the claim long enough for the other file to lose it.
@@ -166,7 +166,7 @@ class _LosingProcessor(TaskProcessor):
             allow_anonymous_delete=True,
         )
         assert action in DUPLICATE_SKIP_ACTIONS
-        self.mark_duplicate_skipped(upload_task, file_task)
+        self.mark_duplicate_skipped(upload_task, file_task, action)
 
 
 @pytest.mark.asyncio
@@ -294,7 +294,7 @@ async def test_an_ordinary_duplicate_skip_still_cleans_up(tmp_path):
                 allow_anonymous_delete=True,
             )
             assert action in DUPLICATE_SKIP_ACTIONS
-            self.mark_duplicate_skipped(upload_task, file_task)
+            self.mark_duplicate_skipped(upload_task, file_task, action)
 
     await service.create_custom_task(
         "user-1",

@@ -32,6 +32,7 @@ from services.connector_access_service import (
 from session_manager import User
 from utils.ingest_preview_flag import is_ingest_preview_enabled
 from utils.logging_config import get_logger
+from utils.opensearch_queries import build_replaceable_scope_filter
 from utils.run_mode_utils import is_run_mode_saas
 from utils.telemetry import Category, MessageId, TelemetryClient
 
@@ -109,6 +110,49 @@ def _connector_sync_should_replace(connector_type: str) -> bool:
     return cls.SYNC_REPLACES_DUPLICATES if cls is not None else False
 
 
+# Why a document is outside a user's replace scope (_sync_scope_filter). Two
+# causes, and a response can't tell which applies without another query: the
+# document belongs to another user, or it is shared (ownerless) and the user
+# lacks knowledge:delete:anonymous. A shared document has no owner whose sync
+# could update it, so neither cause may be described as the other.
+_NOT_REPLACEABLE_REASON = (
+    "added by another user, or shared with all users, and replacing a shared "
+    "file requires the knowledge:delete:anonymous permission."
+)
+
+
+def _sync_scope_filter(user_id: str | None, *, allow_anonymous_delete: bool) -> dict[str, Any]:
+    """The documents this user's sync may touch, as an OpenSearch filter clause.
+
+    A sync can only replace what the replace-delete can reach: the user's own
+    documents, plus ownerless (shared) ones when the user holds
+    ``knowledge:delete:anonymous``. DLS shows more than that. Another user's
+    document is visible whenever this user is on its source ACL, and a sync that
+    picks it up skips it as a duplicate and leaves the stale copy in place.
+    Every path that chooses files to sync, counts them for the sync dialog, or
+    flags them "update available" narrows to this scope.
+
+    Without a user id (a connection with no recorded owner) nothing owned is in
+    scope, so the clause fails closed: ownerless documents with the permission,
+    otherwise nothing at all. A term query on a null owner would be rejected by
+    OpenSearch instead.
+    """
+    if not user_id:
+        logger.warning(
+            "Resolved connector sync scope without a user id; only ownerless "
+            "documents can be in scope",
+            allow_anonymous_delete=allow_anonymous_delete,
+        )
+        if allow_anonymous_delete:
+            return {"bool": {"must_not": {"exists": {"field": "owner"}}}}
+        return {"match_none": {}}
+    logger.debug(
+        "Resolved connector sync scope",
+        scope="owned+shared" if allow_anonymous_delete else "owned",
+    )
+    return build_replaceable_scope_filter(user_id, allow_anonymous_delete=allow_anonymous_delete)
+
+
 def _connector_uses_timestamp_change_detection(connector_type: str) -> bool:
     """True when sync should re-ingest only the files that actually differ at
     source — by entity tag, or by a newer remote modified_time where there are
@@ -150,9 +194,18 @@ async def get_synced_file_ids_for_connector(
     user_id: str,
     session_manager,
     jwt_token: str = None,
+    *,
+    scope_filter: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[str], str]:
     """
     Query OpenSearch for unique file IDs where connector_type matches.
+
+    ``scope_filter`` narrows the result to chunks matching an extra clause,
+    usually ``_sync_scope_filter`` (the documents this user may replace).
+    Without one, the result is everything the user can *see* under DLS, which
+    includes other users' documents shared with them through the source's ACL.
+    Use the scoped form for anything that re-syncs, reconciles or counts files
+    for a sync; the unscoped form only answers "is this already in the index?".
 
     Returns a 3-tuple ``(file_ids, filenames, id_field)``:
 
@@ -169,9 +222,13 @@ async def get_synced_file_ids_for_connector(
     try:
         opensearch_client = session_manager.get_user_opensearch_client(user_id, jwt_token)
 
+        query: dict[str, Any] = {"term": {"connector_type": connector_type}}
+        if scope_filter is not None:
+            query = {"bool": {"filter": [query, scope_filter]}}
+
         query_body: dict[str, Any] = {
             "size": 0,
-            "query": {"term": {"connector_type": connector_type}},
+            "query": query,
             "aggs": {
                 "unique_connector_file_ids": {
                     "terms": {"field": "connector_file_id", "size": OPENSEARCH_TERMS_AGG_LIMIT}
@@ -244,6 +301,7 @@ async def get_synced_file_ids_for_connector(
             file_ids_count=len(file_ids),
             id_field=id_field,
             filenames_count=len(filenames),
+            scoped=scope_filter is not None,
         )
 
         return file_ids, filenames, id_field
@@ -337,6 +395,42 @@ async def get_synced_id_to_filename_map(
         return {}
 
 
+def _out_of_scope_explanation(connector_label: str) -> str:
+    """Why a sync found nothing to do although the user can see indexed files."""
+    return (
+        f"The indexed {connector_label} files are outside what you can replace: "
+        f"they were {_NOT_REPLACEABLE_REASON}"
+    )
+
+
+async def _has_visible_out_of_scope_files(
+    connector_type: str,
+    user_id: str,
+    session_manager,
+    jwt_token: str | None,
+) -> bool:
+    """Whether the user can see indexed files of this connector type.
+
+    Call it only once the scoped lookup (``_sync_scope_filter``) came back
+    empty: anything visible then lies outside the user's replace scope, and a
+    "no files, add some first" answer would contradict what Knowledge lists.
+    """
+    visible_ids, visible_filenames, _ = await get_synced_file_ids_for_connector(
+        connector_type=connector_type,
+        user_id=user_id,
+        session_manager=session_manager,
+        jwt_token=jwt_token,
+    )
+    if not visible_ids and not visible_filenames:
+        return False
+    logger.info(
+        "Skipped connector sync; every indexed file is outside the user's replace scope",
+        connector_type=connector_type,
+        visible_count=len(visible_ids) or len(visible_filenames),
+    )
+    return True
+
+
 class SyncedFileState(NamedTuple):
     """What the index knows about an already-ingested connector file.
 
@@ -347,6 +441,11 @@ class SyncedFileState(NamedTuple):
 
     modified_time_ms: float | None = None
     content_etag: str | None = None
+    # Whether this user's sync may replace the indexed copy (see
+    # _sync_scope_filter). False for a document another user owns that is only
+    # visible here through the source's ACL: a change to it is real, but only
+    # its owner's sync can apply it, so it must not read as "update available".
+    replaceable: bool = True
 
 
 async def get_synced_file_state_map(
@@ -357,6 +456,7 @@ async def get_synced_file_state_map(
     *,
     file_ids: list[str] | None = None,
     strict: bool = False,
+    scope_filter: dict[str, Any] | None = None,
 ) -> dict[str, SyncedFileState]:
     """Map each ingested connector source id → the change-detection state stored for it.
 
@@ -370,6 +470,11 @@ async def get_synced_file_state_map(
     callers treat a file with no comparable signal at all as *unchanged*, to
     avoid a mass re-ingest.
 
+    ``scope_filter`` (usually ``_sync_scope_filter``) does not narrow the keys:
+    every visible file stays present, so "already ingested" keeps meaning the
+    same thing. It sets each entry's ``replaceable`` instead, from a filter
+    sub-aggregation in the same query. Without it, every entry is replaceable.
+
     Keys cover both ingest layouts (mirrors ``get_synced_file_ids_for_connector``):
     the non-Langflow path stores the connector id in ``connector_file_id`` (where
     ``document_id`` is a content hash), while the Langflow path stores it in
@@ -379,11 +484,14 @@ async def get_synced_file_state_map(
         opensearch_client = session_manager.get_user_opensearch_client(user_id, jwt_token)
 
         def _sub_aggs(etag_field: str) -> dict[str, Any]:
-            return {
+            sub_aggs: dict[str, Any] = {
                 "latest_modified": {"max": {"field": "modified_time"}},
                 # All chunks of one file carry the same etag, so one bucket is enough.
                 "etag": {"terms": {"field": etag_field, "size": 1}},
             }
+            if scope_filter is not None:
+                sub_aggs["replaceable"] = {"filter": scope_filter}
+            return sub_aggs
 
         def _build_body(id_field: str, etag_field: str) -> dict[str, Any]:
             query: dict[str, Any] = {"term": {"connector_type": connector_type}}
@@ -472,9 +580,22 @@ async def get_synced_file_state_map(
                 if not key:
                     continue
                 etag_buckets = bucket.get("etag", {}).get("buckets", [])
+                replaceable = True
+                if scope_filter is not None:
+                    replaceable = (bucket.get("replaceable") or {}).get("doc_count", 0) > 0
                 mapping[key] = SyncedFileState(
                     modified_time_ms=bucket.get("latest_modified", {}).get("value"),
                     content_etag=normalize_etag(etag_buckets[0]["key"]) if etag_buckets else None,
+                    replaceable=replaceable,
+                )
+        if scope_filter is not None:
+            not_replaceable = sum(1 for state in mapping.values() if not state.replaceable)
+            if not_replaceable:
+                logger.debug(
+                    "Some ingested connector files are owned by another user and "
+                    "cannot be replaced by this user's sync",
+                    connector_type=connector_type,
+                    not_replaceable_count=not_replaceable,
                 )
         return mapping
     except Exception as e:
@@ -563,14 +684,52 @@ def classify_remote_file_change(
     return "unchanged"
 
 
+def is_update_available(
+    file_id: str,
+    remote_modified_time: str | None,
+    is_ingested: bool,
+    synced_state_map: dict[str, SyncedFileState],
+    remote_etag: str | None = None,
+) -> bool:
+    """Whether a picker or browser row should read "update available".
+
+    True only when the file changed at source (``classify_remote_file_change``)
+    and this user's re-ingest could replace the indexed copy
+    (``SyncedFileState.replaceable``, see ``_sync_scope_filter``). A changed
+    document another user owns stays plain "Ingested": only that user's sync
+    can apply the change. Every row-level "update available" goes through
+    here, so the plugin picker and the bucket browser cannot disagree.
+    """
+    stored = synced_state_map.get(file_id)
+    if stored is not None and not stored.replaceable:
+        return False
+    return (
+        classify_remote_file_change(
+            file_id, remote_modified_time, is_ingested, synced_state_map, remote_etag
+        )
+        == "changed"
+    )
+
+
 async def enrich_plugin_picker_nodes(
     connector_type: str,
     nodes: list[dict[str, Any]],
     session_manager,
     user_id: str,
     jwt_token: str | None,
+    *,
+    allow_anonymous_delete: bool,
 ) -> list[dict[str, Any]]:
-    """Add owner-scoped indexed/changed state for this bounded picker page only."""
+    """Add indexed/changed state for this bounded picker page only.
+
+    ``is_ingested`` covers every document the user can see, so a file another
+    user already ingested is not offered as new. ``is_stale`` ("update
+    available") is narrowed to what this user's re-ingest could replace
+    (``_sync_scope_filter``); for another user's document it stays False, so
+    the row reads "Ingested" instead of promising an update the user can't
+    apply. ``allow_anonymous_delete`` is the resolved
+    ``knowledge:delete:anonymous``.
+    """
     if len(nodes) > 200:
         raise ValueError("Picker page exceeds the allowed size")
     ids = [node["id"] for node in nodes if node.get("kind") == "file"]
@@ -583,19 +742,19 @@ async def enrich_plugin_picker_nodes(
         jwt_token,
         file_ids=ids,
         strict=True,
+        scope_filter=_sync_scope_filter(user_id, allow_anonymous_delete=allow_anonymous_delete),
     )
     return [
         {
             **node,
             "is_ingested": node["id"] in state,
-            "is_stale": classify_remote_file_change(
+            "is_stale": is_update_available(
                 node["id"],
                 node.get("modified_time"),
                 node["id"] in state,
                 state,
                 node.get("etag"),
-            )
-            == "changed",
+            ),
         }
         if node.get("kind") == "file"
         else node
@@ -887,16 +1046,18 @@ async def delete_orphan_documents(
     Without it this stays owner-scoped, even on a re-sync that would otherwise
     widen to "owned by me OR ownerless".
 
-    That gate is not paranoia about the caller's own files. The orphan id set
-    comes from ``get_synced_file_ids_for_connector``, which filters only on
-    ``connector_type`` and reads through the user-scoped client — and DLS makes
-    every ownerless chunk visible to every authenticated user
-    (securityconfig/roles.yml). So the set can include shared files ingested by
-    a *different* user's connection, which this user's own remote listing will
-    not contain and orphan detection will therefore classify as deleted at
-    source. Widening the delete scope without the permission would let any
-    authenticated user erase another connection's shared documents by running
-    an ordinary sync.
+    The sync paths that reach here already narrow the orphan id set to the
+    user's replace scope (``_sync_scope_filter``), which admits ownerless chunks
+    only with this same permission. The gate stays as defence in depth, because
+    ``get_synced_file_ids_for_connector`` is unscoped by default: it then
+    filters only on ``connector_type`` and reads through the user-scoped
+    client, and DLS makes every ownerless chunk visible to every authenticated
+    user (securityconfig/roles.yml). A caller that omits ``scope_filter`` would
+    hand in shared files ingested by a *different* user's connection, which
+    this user's own remote listing will not contain and orphan detection will
+    therefore classify as deleted at source. Widening the delete scope without
+    the permission would then let any authenticated user erase another
+    connection's shared documents by running an ordinary sync.
     """
     if not orphan_ids:
         return 0
@@ -2104,11 +2265,17 @@ async def connector_sync(
                     jwt_token=jwt_token,
                 )
                 existing_set = set(existing_ids)
+                # existing_set stays visibility-wide on purpose: a blob another
+                # user ingested is not "new" here. The scope only marks which
+                # ingested blobs this user may replace (state.replaceable).
                 state_map = await get_synced_file_state_map(
                     connector_type=connector_type,
                     user_id=user.user_id,
                     session_manager=session_manager,
                     jwt_token=jwt_token,
+                    scope_filter=_sync_scope_filter(
+                        user.user_id, allow_anonymous_delete=allow_anonymous_delete
+                    ),
                 )
 
                 # "Overwrite duplicates", confirmed in the UI dialog, is about
@@ -2150,6 +2317,7 @@ async def connector_sync(
 
                 new_ids: list[str] = []
                 replace_ids: list[str] = []
+                not_replaceable_ids: list[str] = []
                 for f in all_files:
                     fid = f.get("id")
                     if not fid:
@@ -2167,7 +2335,13 @@ async def connector_sync(
                     if status == "new":
                         new_ids.append(fid)
                     elif status == "changed":
-                        replace_ids.append(fid)
+                        state = state_map.get(fid)
+                        if state is not None and not state.replaceable:
+                            # Changed at source, but another user owns the
+                            # indexed copy: only their sync can replace it.
+                            not_replaceable_ids.append(fid)
+                        else:
+                            replace_ids.append(fid)
                     # "unchanged" → skip; already ingested and not newer at source.
 
                 logger.info(
@@ -2178,13 +2352,23 @@ async def connector_sync(
                     replaced=len(replace_ids),
                     overwritten_duplicates=len(colliding_ids),
                     skipped=len(all_files) - len(new_ids) - len(replace_ids),
+                    skipped_not_replaceable=len(not_replaceable_ids),
                 )
 
                 if not new_ids and not replace_ids:
+                    message = "All files in the selected buckets are already up to date."
+                    if not_replaceable_ids:
+                        # Changed at source, so "up to date" would be untrue:
+                        # say why this sync can't apply the change instead.
+                        message = (
+                            f"{len(not_replaceable_ids)} changed file(s) are outside what "
+                            f"you can replace: they were {_NOT_REPLACEABLE_REASON}"
+                        )
                     return JSONResponse(
                         {
                             "status": "no_files",
-                            "message": "All files in the selected buckets are already up to date.",
+                            "message": message,
+                            "skipped_not_replaceable": len(not_replaceable_ids),
                         },
                         status_code=200,
                     )
@@ -2236,6 +2420,8 @@ async def connector_sync(
         else:
             # No files specified - sync only files already in OpenSearch for this connector
             # This ensures deleted files stay deleted
+            # Scoped to the documents this user may replace: other users'
+            # documents visible through the source ACL are theirs to re-sync.
             (
                 existing_file_ids,
                 existing_filenames,
@@ -2245,14 +2431,25 @@ async def connector_sync(
                 user_id=user.user_id,
                 session_manager=session_manager,
                 jwt_token=jwt_token,
+                scope_filter=_sync_scope_filter(
+                    user.user_id, allow_anonymous_delete=allow_anonymous_delete
+                ),
             )
 
             if not existing_file_ids and not existing_filenames:
+                # Nothing in this user's scope. If the user can still *see*
+                # files from this connector, they are outside that scope:
+                # "add files first" would contradict what Knowledge shows.
+                message = f"No {connector_type} files to sync. Add files from the connector first."
+                if await _has_visible_out_of_scope_files(
+                    connector_type, user.user_id, session_manager, jwt_token
+                ):
+                    message = (
+                        f"No {connector_type} files to sync. "
+                        f"{_out_of_scope_explanation(connector_type)}"
+                    )
                 return JSONResponse(
-                    {
-                        "status": "no_files",
-                        "message": f"No {connector_type} files to sync. Add files from the connector first.",
-                    },
+                    {"status": "no_files", "message": message},
                     status_code=200,
                 )
 
@@ -2541,11 +2738,17 @@ async def connector_webhook(
             # remain in the index until cleaned up) so chunk-cleanup runs.
             in_scope: list[str] = []
             if affected_files:
+                # Owned documents only, matching allow_anonymous_delete=False on
+                # the sync below: another user's document is re-synced by that
+                # user's own connection, not by this one.
                 indexed_ids, _filenames, _id_field = await get_synced_file_ids_for_connector(
                     connector_type=connector_type,
                     user_id=connection.user_id,
                     session_manager=session_manager,
                     jwt_token=jwt_token,
+                    scope_filter=_sync_scope_filter(
+                        connection.user_id, allow_anonymous_delete=False
+                    ),
                 )
                 indexed_set = set(indexed_ids)
                 in_scope = [f for f in affected_files if f in indexed_set]
@@ -2754,6 +2957,9 @@ async def sync_all_connectors(
         all_task_ids = []
         synced_connectors = []
         skipped_connectors = []
+        # Subset of skipped_connectors: nothing in the user's replace scope,
+        # but indexed files the user can see (see _sync_scope_filter).
+        out_of_scope_connectors: list[str] = []
         deleted_only_connectors = []
         errors = []
 
@@ -2763,6 +2969,7 @@ async def sync_all_connectors(
         for connector_type in connector_types:
             try:
                 # First, get existing file IDs/filenames from OpenSearch for this connector type
+                # (only the ones this user may replace; see _sync_scope_filter)
                 (
                     existing_file_ids,
                     existing_filenames,
@@ -2772,6 +2979,9 @@ async def sync_all_connectors(
                     user_id=user.user_id,
                     session_manager=session_manager,
                     jwt_token=jwt_token,
+                    scope_filter=_sync_scope_filter(
+                        user.user_id, allow_anonymous_delete=allow_anonymous_delete
+                    ),
                 )
 
                 if not existing_file_ids and not existing_filenames:
@@ -2780,6 +2990,10 @@ async def sync_all_connectors(
                         connector_type=connector_type,
                     )
                     skipped_connectors.append(connector_type)
+                    if await _has_visible_out_of_scope_files(
+                        connector_type, user.user_id, session_manager, jwt_token
+                    ):
+                        out_of_scope_connectors.append(connector_type)
                     continue
 
                 # Get all active connections for this connector type and user
@@ -2870,11 +3084,20 @@ async def sync_all_connectors(
                     status_code=200,
                 )
             if skipped_connectors:
+                message = "No files to sync. Add files from cloud connectors first."
+                if out_of_scope_connectors:
+                    # Same explanation as the per-connector sync: "add files
+                    # first" would contradict the files Knowledge lists.
+                    message = (
+                        "No files to sync. "
+                        f"{_out_of_scope_explanation(', '.join(out_of_scope_connectors))}"
+                    )
                 return JSONResponse(
                     {
                         "status": "no_files",
-                        "message": "No files to sync. Add files from cloud connectors first.",
+                        "message": message,
                         "skipped_connectors": skipped_connectors,
+                        "out_of_scope_connectors": out_of_scope_connectors or None,
                     },
                     status_code=200,
                 )
@@ -2932,8 +3155,16 @@ async def _preview_for_connector_type(
     connector_service,
     session_manager,
     jwt_token: str | None,
+    *,
+    allow_anonymous_delete: bool,
 ) -> ConnectorSyncPreview:
     """Compute what a sync would delete and re-ingest, without touching anything.
+
+    Counts the same file set the sync itself would use: the documents this user
+    may replace (``_sync_scope_filter``), so the dialog never promises to
+    re-check a document that the sync would only skip. ``allow_anonymous_delete``
+    is the resolved ``knowledge:delete:anonymous`` and, as on the sync, has no
+    default.
 
     Deletions and updates come out of a single remote listing, so previewing
     costs the same as the orphan pass used to.
@@ -2948,6 +3179,7 @@ async def _preview_for_connector_type(
         user_id=user_id,
         session_manager=session_manager,
         jwt_token=jwt_token,
+        scope_filter=_sync_scope_filter(user_id, allow_anonymous_delete=allow_anonymous_delete),
     )
 
     synced_count = len(existing_file_ids) if existing_file_ids else len(existing_filenames)
@@ -3015,6 +3247,7 @@ async def connector_sync_preview(
     session_manager=Depends(get_session_manager),
     user: User = Depends(require_permission("connectors:use")),
     session: AsyncSession = Depends(get_db_session),
+    rbac=Depends(get_rbac_service),
 ):
     """Preview the impact of syncing a connector type without performing any
     deletion or ingest. Returns the orphan files (present in OpenSearch but no
@@ -3025,12 +3258,17 @@ async def connector_sync_preview(
         return denied
 
     try:
+        # Same permission the sync resolves, so the preview counts the same files.
+        allow_anonymous_delete = await has_effective_permission(
+            request, user, rbac, "knowledge:delete:anonymous"
+        )
         preview = await _preview_for_connector_type(
             connector_type=connector_type,
             user_id=user.user_id,
             connector_service=connector_service,
             session_manager=session_manager,
             jwt_token=user.jwt_token,
+            allow_anonymous_delete=allow_anonymous_delete,
         )
         return JSONResponse(
             {
@@ -3056,6 +3294,7 @@ async def connectors_sync_all_preview(
     session_manager=Depends(get_session_manager),
     user: User = Depends(require_permission("connectors:use")),
     session: AsyncSession = Depends(get_db_session),
+    rbac=Depends(get_rbac_service),
 ):
     """Preview the impact of sync-all-connectors across every cloud connector
     type. Returns orphan and changed filenames grouped by connector_type plus a
@@ -3068,6 +3307,11 @@ async def connectors_sync_all_preview(
         updates_by_type: dict[str, list[dict[str, str]]] = {}
         updates_available_by_type: dict[str, bool] = {}
 
+        # Same permission sync_all_connectors resolves, so the preview counts
+        # the same files.
+        allow_anonymous_delete = await has_effective_permission(
+            request, user, rbac, "knowledge:delete:anonymous"
+        )
         connector_types = await _allowed_connector_types_for_request(
             request, session, _cloud_connector_types()
         )
@@ -3079,6 +3323,7 @@ async def connectors_sync_all_preview(
                     connector_service=connector_service,
                     session_manager=session_manager,
                     jwt_token=user.jwt_token,
+                    allow_anonymous_delete=allow_anonymous_delete,
                 )
             except Exception as e:
                 logger.warning(
@@ -3248,6 +3493,7 @@ async def browse_connection_files(
     search: str | None = None,
     page_token: str | None = None,
     max_files: int = 100,
+    rbac=Depends(get_rbac_service),
 ):
     """
     Browse remote files in a connector with ingestion status.
@@ -3310,12 +3556,20 @@ async def browse_connection_files(
         ingested_set = set(ingested_ids) | set(ingested_filenames)
 
         # Stored change-detection state per ingested source id, for "update
-        # available" detection.
+        # available" detection. Scoped like the sync: a document another user
+        # owns is "Ingested" here, never "update available" (see
+        # _sync_scope_filter).
+        allow_anonymous_delete = await has_effective_permission(
+            request, user, rbac, "knowledge:delete:anonymous"
+        )
         state_map = await get_synced_file_state_map(
             connector_type=connector_type,
             user_id=user.user_id,
             session_manager=session_manager,
             jwt_token=user.jwt_token,
+            scope_filter=_sync_scope_filter(
+                user.user_id, allow_anonymous_delete=allow_anonymous_delete
+            ),
         )
 
         # Merge ingestion status into remote file list
@@ -3323,15 +3577,13 @@ async def browse_connection_files(
         for f in remote_files:
             file_id = f.get("id", "")
             is_ingested = file_id in ingested_set or f.get("name", "") in ingested_set
-            # "Update available": ingested, but the source copy differs from what we
-            # indexed. Uses the same classification as sync so the browser and the
-            # sync agree. The frontend keeps unchanged files disabled but lets the
-            # user re-ingest stale ones (with replace_duplicates).
-            is_stale = (
-                classify_remote_file_change(
-                    file_id, f.get("modified_time"), is_ingested, state_map, f.get("etag")
-                )
-                == "changed"
+            # "Update available": ingested, the source copy differs from what we
+            # indexed, and this user may replace it. Same rule as the plugin
+            # picker, and the same classification as sync, so all three agree.
+            # The frontend keeps unchanged files disabled but lets the user
+            # re-ingest stale ones (with replace_duplicates).
+            is_stale = is_update_available(
+                file_id, f.get("modified_time"), is_ingested, state_map, f.get("etag")
             )
             enriched_files.append(
                 {
