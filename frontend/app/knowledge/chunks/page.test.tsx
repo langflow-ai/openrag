@@ -365,6 +365,60 @@ describe("ChunksPage — access-control sections", () => {
     expect(screen.queryByText("no members listed")).toBeNull();
   });
 
+  it("shows only group names for a file indexed before grants were recorded", async () => {
+    setMockLocation({
+      pathname: "/knowledge/chunks",
+      searchParams: { filename: "access-test.pdf" },
+    });
+    // No label has direct/via: Alice may be a direct grant or a member.
+    renderWithProviders(<ProtectedChunksPage />, {
+      providers: ["tooltip", "auth", "knowledgeFilter"],
+      auth: authPresets.admin,
+      handlers: [
+        searchHandler({
+          filename: "access-test.pdf",
+          connector_type: "sharepoint_onprem",
+          allowed_users: ["alice@corp.example", "bob@corp.example"],
+          allowed_groups: [members, finance],
+          allowed_principals: [
+            "u:sp:farm:alice",
+            "u:sp:farm:bob",
+            members,
+            finance,
+          ],
+          allowed_principal_labels: [
+            {
+              principal: members,
+              kind: "group",
+              display_name: "Alpha Members",
+              external_id: "7",
+            },
+            {
+              principal: "u:sp:farm:alice",
+              kind: "user",
+              display_name: "Alice",
+              email: "alice@corp.example",
+            },
+            {
+              principal: "u:sp:farm:bob",
+              kind: "user",
+              display_name: "Bob",
+              email: "bob@corp.example",
+            },
+          ],
+        }),
+      ],
+    });
+
+    await screen.findByText("Groups", {}, { timeout: 5000 });
+    expect(screen.getByText("Alpha Members")).toBeTruthy();
+    // An unlabelled group falls back to its canonical id.
+    expect(screen.getByText(finance)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Alpha Members/ })).toBeNull();
+    expect(screen.queryByText(/alice|bob/i)).toBeNull();
+    expect(screen.queryByText("Allowed users")).toBeNull();
+  });
+
   it("does not show unlabelled members as direct after opting in before re-sync", async () => {
     serveGroupedFile(true, false);
 

@@ -103,10 +103,31 @@ function namedEntry(
   };
 }
 
+/** Whether any label says how access was granted (`direct` / `via`). */
+function recordsGrants(labels: PrincipalLabel[]): boolean {
+  return labels.some(
+    (label) => label.direct !== undefined || (label.via?.length ?? 0) > 0,
+  );
+}
+
 function buildAccess(file: Access | undefined): AccessView {
   const labels = file?.allowed_principal_labels ?? [];
   const sharePointOnPrem = file?.connector_type === "sharepoint_onprem";
   if (sharePointOnPrem && !file.sharepoint_group_member_details_enabled) {
+    if (!recordsGrants(labels)) {
+      // Indexed before grants were recorded: a user label cannot be told
+      // apart from a group member, so show group names only.
+      const byPrincipal = new Map(
+        labels.map((label) => [label.principal, label]),
+      );
+      return {
+        layout: "group-names",
+        direct: [],
+        groups: (file.allowed_groups ?? []).map((group) =>
+          namedEntry(group, "group", byPrincipal.get(group)),
+        ),
+      };
+    }
     // Enforcement lists include expanded members; only proven direct grants
     // can be shown without falling back to member names, logins or groups.
     const direct: Entry[] = [];
@@ -155,10 +176,7 @@ function buildAccess(file: Access | undefined): AccessView {
     (principal) => !groupIds.has(principal),
   );
 
-  const recordsGrants = labels.some(
-    (label) => label.direct !== undefined || (label.via?.length ?? 0) > 0,
-  );
-  if (!recordsGrants) {
+  if (!recordsGrants(labels)) {
     return {
       layout: "flat",
       users: [...users.values()],
