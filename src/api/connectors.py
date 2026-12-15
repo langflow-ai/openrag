@@ -638,6 +638,33 @@ def classify_remote_file_change(
     return "unchanged"
 
 
+def is_update_available(
+    file_id: str,
+    remote_modified_time: str | None,
+    is_ingested: bool,
+    synced_state_map: dict[str, SyncedFileState],
+    remote_etag: str | None = None,
+) -> bool:
+    """Whether a picker or browser row should read "update available".
+
+    True only when the file changed at source (``classify_remote_file_change``)
+    and this user's re-ingest could replace the indexed copy
+    (``SyncedFileState.replaceable``, see ``_sync_scope_filter``). A changed
+    document another user owns stays plain "Ingested": only that user's sync
+    can apply the change. Every row-level "update available" goes through
+    here, so the plugin picker and the bucket browser cannot disagree.
+    """
+    stored = synced_state_map.get(file_id)
+    if stored is not None and not stored.replaceable:
+        return False
+    return (
+        classify_remote_file_change(
+            file_id, remote_modified_time, is_ingested, synced_state_map, remote_etag
+        )
+        == "changed"
+    )
+
+
 async def enrich_plugin_picker_nodes(
     connector_type: str,
     nodes: list[dict[str, Any]],
@@ -675,16 +702,13 @@ async def enrich_plugin_picker_nodes(
         {
             **node,
             "is_ingested": node["id"] in state,
-            "is_stale": node["id"] in state
-            and state[node["id"]].replaceable
-            and classify_remote_file_change(
+            "is_stale": is_update_available(
                 node["id"],
                 node.get("modified_time"),
-                True,
+                node["id"] in state,
                 state,
                 node.get("etag"),
-            )
-            == "changed",
+            ),
         }
         if node.get("kind") == "file"
         else node
@@ -3604,14 +3628,14 @@ async def browse_connection_files(
         for f in remote_files:
             file_id = f.get("id", "")
             is_ingested = file_id in ingested_set or f.get("name", "") in ingested_set
-            # "Update available": ingested, but the source copy differs from what we
-            # indexed. Uses the same classification as sync so the browser and the
-            # sync agree. The frontend keeps unchanged files disabled but lets the
-            # user re-ingest stale ones (with replace_duplicates).
-            stored = state_map.get(file_id)
-            is_stale = (stored is None or stored.replaceable) and classify_remote_file_change(
+            # "Update available": ingested, the source copy differs from what we
+            # indexed, and this user may replace it. Same rule as the plugin
+            # picker, and the same classification as sync, so all three agree.
+            # The frontend keeps unchanged files disabled but lets the user
+            # re-ingest stale ones (with replace_duplicates).
+            is_stale = is_update_available(
                 file_id, f.get("modified_time"), is_ingested, state_map, f.get("etag")
-            ) == "changed"
+            )
             enriched_files.append(
                 {
                     "id": file_id,

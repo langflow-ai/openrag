@@ -1536,6 +1536,42 @@ async def test_plain_sync_with_nothing_in_scope_explains_why(
     service.sync_specific_files.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("is_ingested", "replaceable", "remote_modified", "expected"),
+    [
+        # Changed at source and ours to replace: update available.
+        (True, True, "2024-06-01T00:00:00Z", True),
+        # Changed at source, but another user owns the indexed copy.
+        (True, False, "2024-06-01T00:00:00Z", False),
+        # Unchanged at source.
+        (True, True, "2024-01-01T00:00:00Z", False),
+        # Not ingested at all: "new", never "update available".
+        (False, True, "2024-06-01T00:00:00Z", False),
+    ],
+)
+def test_is_update_available_requires_change_and_replaceability(
+    is_ingested, replaceable, remote_modified, expected
+):
+    """The single "update available" rule shared by the plugin picker and the
+    bucket browser (gh-123552)."""
+    from api import connectors as connectors_api
+
+    state_map = (
+        {
+            "c::a": connectors_api.SyncedFileState(
+                modified_time_ms=1704067200000.0, replaceable=replaceable
+            )
+        }
+        if is_ingested
+        else {}
+    )
+
+    assert (
+        connectors_api.is_update_available("c::a", remote_modified, is_ingested, state_map)
+        is expected
+    )
+
+
 @pytest.mark.asyncio
 async def test_browse_shows_another_users_changed_file_as_ingested_only(monkeypatch):
     """The bucket browser uses the same rule as the plugin picker: a changed
