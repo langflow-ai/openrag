@@ -26,6 +26,7 @@ wheels/
 !frontend/*.json
 !frontend/messages/**/*.json
 !scripts/eval/retrieval/baseline.json
+!scripts/dev/**/*.postman_collection.json
 .DS_Store
 logs
 

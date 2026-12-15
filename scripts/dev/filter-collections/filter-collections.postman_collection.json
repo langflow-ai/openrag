@@ -1,0 +1,1338 @@
+{
+  "info": {
+    "name": "OpenRAG: Filters as collections (Legal and Marketing)",
+    "description": "Ingest documents into knowledge filters through the public API, then search and chat scoped to each filter. Send the requests in order. Each one saves the IDs that later requests need as collection variables.\n\nSetup:\n0. Start the backend with `OPENRAG_FILTER_COLLECTIONS_ENABLED=true`. While it is off, every ingest request with `filter_ids` returns 400.\n1. Set the `baseUrl` and `apiKey` collection variables. `baseUrl` is the OpenRAG frontend, for example http://localhost:3000.\n2. In Postman settings, set the working directory to this collection's folder (`scripts/dev/filter-collections`). The ingest requests read files from `documents/` relative to it. Otherwise, pick the files again in each ingest request's Body tab.\n\nThe API key needs `knowledge:upload`, `knowledge:read:own`, `kf:create`, `kf:read`, `kf:edit:own`, `search:use` and `chat:use`, plus document delete for cleanup.\n\nThe same steps run end to end with `demo.sh` in the same folder.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "apikey",
+    "apikey": [
+      {
+        "key": "key",
+        "value": "X-API-Key",
+        "type": "string"
+      },
+      {
+        "key": "value",
+        "value": "{{apiKey}}",
+        "type": "string"
+      },
+      {
+        "key": "in",
+        "value": "header",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:3000"
+    },
+    {
+      "key": "apiKey",
+      "value": ""
+    },
+    {
+      "key": "legalId",
+      "value": ""
+    },
+    {
+      "key": "marketingId",
+      "value": ""
+    },
+    {
+      "key": "scopedId",
+      "value": ""
+    },
+    {
+      "key": "legalTaskId",
+      "value": ""
+    },
+    {
+      "key": "marketingTaskId",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Create the filters",
+      "description": "Two filters with no conditions of their own.",
+      "item": [
+        {
+          "name": "Create Legal filter",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/knowledge-filters",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "knowledge-filters"
+              ]
+            },
+            "description": "Saves the new filter's ID as `legalId`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Legal\",\n  \"description\": \"Contracts and policies\",\n  \"queryData\": {\n    \"query\": \"\",\n    \"filters\": {\n      \"data_sources\": [\n        \"*\"\n      ],\n      \"document_types\": [\n        \"*\"\n      ],\n      \"owners\": [\n        \"*\"\n      ],\n      \"connector_types\": [\n        \"*\"\n      ]\n    },\n    \"limit\": 10,\n    \"scoreThreshold\": 0\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Filter created', () => pm.expect(pm.response.json().id).to.be.a('string'));",
+                  "pm.collectionVariables.set('legalId', pm.response.json().id);",
+                  "console.log('legalId =', pm.response.json().id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create Marketing filter",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/knowledge-filters",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "knowledge-filters"
+              ]
+            },
+            "description": "Saves the new filter's ID as `marketingId`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Marketing\",\n  \"description\": \"Campaigns and brand\",\n  \"queryData\": {\n    \"query\": \"\",\n    \"filters\": {\n      \"data_sources\": [\n        \"*\"\n      ],\n      \"document_types\": [\n        \"*\"\n      ],\n      \"owners\": [\n        \"*\"\n      ],\n      \"connector_types\": [\n        \"*\"\n      ]\n    },\n    \"limit\": 10,\n    \"scoreThreshold\": 0\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Filter created', () => pm.expect(pm.response.json().id).to.be.a('string'));",
+                  "pm.collectionVariables.set('marketingId', pm.response.json().id);",
+                  "console.log('marketingId =', pm.response.json().id);"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "2. Ingest into each filter",
+      "description": "Upload each pair with `filter_ids`, then send the task check until it says completed.",
+      "item": [
+        {
+          "name": "Ingest legal documents",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/documents/ingest",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "documents",
+                "ingest"
+              ]
+            },
+            "description": "Uploads the NDA and the privacy policy into Legal. Saves `legalTaskId`.",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "documents/nda-northwind.md"
+                },
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "documents/privacy-policy.md"
+                },
+                {
+                  "key": "filter_ids",
+                  "type": "text",
+                  "value": "{{legalId}}"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Accepted (202)', () => pm.response.to.have.status(202));",
+                  "pm.collectionVariables.set('legalTaskId', pm.response.json().task_id);",
+                  "console.log('legalTaskId =', pm.response.json().task_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Check legal task",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/tasks/{{legalTaskId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "tasks",
+                "{{legalTaskId}}"
+              ]
+            },
+            "description": "Send again until the status is completed."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const status = pm.response.json().status;",
+                  "pm.test(`Task status: ${status} (send again until completed)`, () =>",
+                  "  pm.expect(status).to.eql('completed'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ingest marketing documents",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/documents/ingest",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "documents",
+                "ingest"
+              ]
+            },
+            "description": "Uploads the campaign brief and the brand voice guide into Marketing. Saves `marketingTaskId`.",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "documents/q3-campaign-brief.md"
+                },
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "documents/brand-voice-guide.md"
+                },
+                {
+                  "key": "filter_ids",
+                  "type": "text",
+                  "value": "{{marketingId}}"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Accepted (202)', () => pm.response.to.have.status(202));",
+                  "pm.collectionVariables.set('marketingTaskId', pm.response.json().task_id);",
+                  "console.log('marketingTaskId =', pm.response.json().task_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Check marketing task",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/tasks/{{marketingTaskId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "tasks",
+                "{{marketingTaskId}}"
+              ]
+            },
+            "description": "Send again until the status is completed."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const status = pm.response.json().status;",
+                  "pm.test(`Task status: ${status} (send again until completed)`, () =>",
+                  "  pm.expect(status).to.eql('completed'));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "3. Membership condition",
+      "description": "Each filter gained a `collection:<id>` label condition. Nobody edited it.",
+      "item": [
+        {
+          "name": "Get Legal filter",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/knowledge-filters/{{legalId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "knowledge-filters",
+                "{{legalId}}"
+              ]
+            },
+            "description": "Look at `filter.query_data` → `filters.labels`."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const f = pm.response.json().filter;",
+                  "const labels = JSON.parse(f.query_data).filters.labels;",
+                  "pm.test(`${f.name} carries labels ${JSON.stringify(labels)}`, () =>",
+                  "  pm.expect(labels).to.be.an('array').that.is.not.empty);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Marketing filter",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/knowledge-filters/{{marketingId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "knowledge-filters",
+                "{{marketingId}}"
+              ]
+            },
+            "description": "Look at `filter.query_data` → `filters.labels`."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const f = pm.response.json().filter;",
+                  "const labels = JSON.parse(f.query_data).filters.labels;",
+                  "pm.test(`${f.name} carries labels ${JSON.stringify(labels)}`, () =>",
+                  "  pm.expect(labels).to.be.an('array').that.is.not.empty);"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "4. Search",
+      "description": "The same question three ways. Open the Visualize tab to see the files returned.",
+      "item": [
+        {
+          "name": "Search everything",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/search",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "search"
+              ]
+            },
+            "description": "No filter: all four documents.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"What are the key dates, numbers and deadlines?\",\n  \"limit\": 20\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const files = [...new Set(pm.response.json().results.map(r => r.filename))].sort();",
+                  "pm.visualizer.set('<h3>Files returned</h3><ul>{{#each files}}<li>{{this}}</li>{{/each}}</ul>', { files });",
+                  "pm.test(`Returned ${files.length} files: ${files.join(', ')}`, () => pm.expect(files.length).to.be.above(0));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search Legal",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/search",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "search"
+              ]
+            },
+            "description": "Legal documents only.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"What are the key dates, numbers and deadlines?\",\n  \"limit\": 20,\n  \"filter_id\": \"{{legalId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const files = [...new Set(pm.response.json().results.map(r => r.filename))].sort();",
+                  "pm.visualizer.set('<h3>Files returned</h3><ul>{{#each files}}<li>{{this}}</li>{{/each}}</ul>', { files });",
+                  "const expected = [\"nda-northwind.md\", \"privacy-policy.md\"];",
+                  "pm.test(`Only ${expected.join(', ')}`, () =>",
+                  "  pm.expect(files.every(f => expected.includes(f)) && files.length > 0).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search Marketing",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/search",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "search"
+              ]
+            },
+            "description": "Marketing documents only.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"What are the key dates, numbers and deadlines?\",\n  \"limit\": 20,\n  \"filter_id\": \"{{marketingId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const files = [...new Set(pm.response.json().results.map(r => r.filename))].sort();",
+                  "pm.visualizer.set('<h3>Files returned</h3><ul>{{#each files}}<li>{{this}}</li>{{/each}}</ul>', { files });",
+                  "const expected = [\"brand-voice-guide.md\", \"q3-campaign-brief.md\"];",
+                  "pm.test(`Only ${expected.join(', ')}`, () =>",
+                  "  pm.expect(files.every(f => expected.includes(f)) && files.length > 0).to.be.true);"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "5. Chat",
+      "description": "",
+      "item": [
+        {
+          "name": "Chat scoped to Legal",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/chat",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "chat"
+              ]
+            },
+            "description": "The answer and its sources come only from Legal.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"Summarize our obligations and deadlines.\",\n  \"filter_id\": \"{{legalId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const files = [...new Set((pm.response.json().sources || []).map(s => s.filename))];",
+                  "const legal = [\"nda-northwind.md\", \"privacy-policy.md\"];",
+                  "pm.test(`Sources: ${files.join(', ') || 'none'}`, () =>",
+                  "  pm.expect(files.every(f => legal.includes(f))).to.be.true);"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "6. Guardrails",
+      "description": "",
+      "item": [
+        {
+          "name": "Ingest into an unknown filter",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/documents/ingest",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "documents",
+                "ingest"
+              ]
+            },
+            "description": "Expect 404. No task is created.",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "documents/nda-northwind.md"
+                },
+                {
+                  "key": "filter_ids",
+                  "type": "text",
+                  "value": "does-not-exist"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Rejected with 404', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create a PDFs-only filter",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/knowledge-filters",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "knowledge-filters"
+              ]
+            },
+            "description": "A filter with its own condition. Saves `scopedId`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"PDFs only\",\n  \"queryData\": {\n    \"filters\": {\n      \"document_types\": [\n        \"application/pdf\"\n      ]\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Filter created', () => pm.expect(pm.response.json().id).to.be.a('string'));",
+                  "pm.collectionVariables.set('scopedId', pm.response.json().id);",
+                  "console.log('scopedId =', pm.response.json().id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ingest into the PDFs-only filter",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/documents/ingest",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "documents",
+                "ingest"
+              ]
+            },
+            "description": "Expect 400 with `scoped_by`. Documents can only join a filter with no other conditions.",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "documents/nda-northwind.md"
+                },
+                {
+                  "key": "filter_ids",
+                  "type": "text",
+                  "value": "{{scopedId}}"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Rejected with 400', () => pm.response.to.have.status(400));",
+                  "pm.test(`scoped_by: ${JSON.stringify(pm.response.json().scoped_by)}`, () =>",
+                  "  pm.expect(pm.response.json().scoped_by).to.exist);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Add to the PDFs-only filter",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/knowledge-filters/{{scopedId}}/documents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "knowledge-filters",
+                "{{scopedId}}",
+                "documents"
+              ]
+            },
+            "description": "Adding an existing document to a filter with other conditions is rejected the same way as ingest.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"add\",\n  \"documents\": [\n    \"nda-northwind.md\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('400 with scoped_by', () => {",
+                  "  pm.response.to.have.status(400);",
+                  "  pm.expect(pm.response.json().scoped_by).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "7. Add and remove documents",
+      "item": [
+        {
+          "name": "Add the NDA to Marketing",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/knowledge-filters/{{marketingId}}/documents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "knowledge-filters",
+                "{{marketingId}}",
+                "documents"
+              ]
+            },
+            "description": "No re-upload. missing-file.md isn't in the index, so it comes back under not_found.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"add\",\n  \"documents\": [\n    \"nda-northwind.md\",\n    \"missing-file.md\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const r = pm.response.json();",
+                  "pm.test('NDA updated, missing file not found', () => {",
+                  "  pm.expect(r.updated).to.include('nda-northwind.md');",
+                  "  pm.expect(r.not_found).to.include('missing-file.md');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search Legal for the NDA",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/search",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "search"
+              ]
+            },
+            "description": "Still in Legal.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"Northwind confidentiality\",\n  \"limit\": 20,\n  \"filter_id\": \"{{legalId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const files = [...new Set(pm.response.json().results.map(r => r.filename))].sort();",
+                  "pm.visualizer.set('<h3>Files returned</h3><ul>{{#each files}}<li>{{this}}</li>{{/each}}</ul>', { files });",
+                  "pm.test('includes nda-northwind.md', () =>",
+                  "  pm.expect(files.includes('nda-northwind.md')).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search Marketing for the NDA",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/search",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "search"
+              ]
+            },
+            "description": "Now in Marketing too.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"Northwind confidentiality\",\n  \"limit\": 20,\n  \"filter_id\": \"{{marketingId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const files = [...new Set(pm.response.json().results.map(r => r.filename))].sort();",
+                  "pm.visualizer.set('<h3>Files returned</h3><ul>{{#each files}}<li>{{this}}</li>{{/each}}</ul>', { files });",
+                  "pm.test('includes nda-northwind.md', () =>",
+                  "  pm.expect(files.includes('nda-northwind.md')).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Add the NDA again",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/knowledge-filters/{{marketingId}}/documents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "knowledge-filters",
+                "{{marketingId}}",
+                "documents"
+              ]
+            },
+            "description": "Repeating the request is safe: the NDA comes back under unchanged.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"add\",\n  \"documents\": [\n    \"nda-northwind.md\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('NDA unchanged', () => pm.expect(pm.response.json().unchanged).to.include('nda-northwind.md'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Remove the NDA from Marketing",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/knowledge-filters/{{marketingId}}/documents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "knowledge-filters",
+                "{{marketingId}}",
+                "documents"
+              ]
+            },
+            "description": "Takes the NDA out of Marketing. Legal keeps it.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"remove\",\n  \"documents\": [\n    \"nda-northwind.md\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('NDA updated', () => pm.expect(pm.response.json().updated).to.include('nda-northwind.md'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search Marketing after removal",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/search",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "search"
+              ]
+            },
+            "description": "The NDA is gone from Marketing.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"Northwind confidentiality\",\n  \"limit\": 20,\n  \"filter_id\": \"{{marketingId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const files = [...new Set(pm.response.json().results.map(r => r.filename))].sort();",
+                  "pm.visualizer.set('<h3>Files returned</h3><ul>{{#each files}}<li>{{this}}</li>{{/each}}</ul>', { files });",
+                  "pm.test('does not include nda-northwind.md', () =>",
+                  "  pm.expect(files.includes('nda-northwind.md')).to.be.false);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search Legal after removal",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/search",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "search"
+              ]
+            },
+            "description": "Legal still has the NDA.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"Northwind confidentiality\",\n  \"limit\": 20,\n  \"filter_id\": \"{{legalId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const files = [...new Set(pm.response.json().results.map(r => r.filename))].sort();",
+                  "pm.visualizer.set('<h3>Files returned</h3><ul>{{#each files}}<li>{{this}}</li>{{/each}}</ul>', { files });",
+                  "pm.test('includes nda-northwind.md', () =>",
+                  "  pm.expect(files.includes('nda-northwind.md')).to.be.true);"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Cleanup",
+      "description": "Delete the demo documents and filters.",
+      "item": [
+        {
+          "name": "Delete nda-northwind.md",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/documents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "documents"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"filename\": \"nda-northwind.md\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Delete privacy-policy.md",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/documents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "documents"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"filename\": \"privacy-policy.md\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Delete q3-campaign-brief.md",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/documents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "documents"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"filename\": \"q3-campaign-brief.md\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Delete brand-voice-guide.md",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/documents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "documents"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"filename\": \"brand-voice-guide.md\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Delete Legal filter",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/knowledge-filters/{{legalId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "knowledge-filters",
+                "{{legalId}}"
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "Delete Marketing filter",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/knowledge-filters/{{marketingId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "knowledge-filters",
+                "{{marketingId}}"
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "Delete PDFs-only filter",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/knowledge-filters/{{scopedId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "knowledge-filters",
+                "{{scopedId}}"
+              ]
+            },
+            "description": ""
+          }
+        }
+      ]
+    }
+  ]
+}
