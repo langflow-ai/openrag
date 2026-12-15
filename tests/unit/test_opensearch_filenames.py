@@ -11,6 +11,7 @@ import pytest
 
 from utils.opensearch_filenames import (
     FILENAME_LOOKUP_BATCH_SIZE,
+    IncompleteFilenameLookupError,
     filename_exists,
     find_existing_filenames,
 )
@@ -87,7 +88,7 @@ async def test_find_existing_filenames_batches_large_candidate_sets():
     client = AsyncMock()
     candidates = [f"file-{i:05d}.pdf" for i in range(FILENAME_LOOKUP_BATCH_SIZE * 2 + 1)]
 
-    async def search(*, index, body):
+    async def search(*, index, body, **_params):
         asked = body["query"]["terms"]["filename"]
         assert len(asked) <= FILENAME_LOOKUP_BATCH_SIZE
         # One hit per batch, so the union has to come from every call.
@@ -99,3 +100,47 @@ async def test_find_existing_filenames_batches_large_candidate_sets():
 
     assert client.search.await_count == 3
     assert result == {"file-00000.pdf", "file-01024.pdf", "file-02048.pdf"}
+
+
+@pytest.mark.asyncio
+async def test_find_existing_filenames_disallows_partial_results():
+    """Shards that fail must fail the lookup, not shrink its answer."""
+    client = AsyncMock()
+    client.search.return_value = _agg_response()
+
+    await find_existing_filenames(["a.pdf"], client, "docs")
+
+    assert client.search.await_args.kwargs["allow_partial_search_results"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        {"_shards": {"total": 2, "successful": 1, "failed": 1}},
+        {"timed_out": True, "_shards": {"total": 2, "successful": 2, "failed": 0}},
+    ],
+    ids=["failed_shard", "timed_out"],
+)
+async def test_find_existing_filenames_rejects_incomplete_response(envelope):
+    """gh-123552 review: an empty answer from only some shards is not evidence
+    that a filename is absent. The shard holding another user's report.pdf can
+    be the one that failed; reading its silence as "absent" let the re-check
+    after a zero-delete replace ingest a same-named duplicate."""
+    client = AsyncMock()
+    client.search.return_value = {**_agg_response(), **envelope}
+
+    with pytest.raises(IncompleteFilenameLookupError):
+        await find_existing_filenames(["report.pdf"], client, "docs")
+
+
+@pytest.mark.asyncio
+async def test_find_existing_filenames_accepts_complete_empty_response():
+    client = AsyncMock()
+    client.search.return_value = {
+        **_agg_response(),
+        "timed_out": False,
+        "_shards": {"total": 2, "successful": 2, "failed": 0},
+    }
+
+    assert await find_existing_filenames(["report.pdf"], client, "docs") == set()

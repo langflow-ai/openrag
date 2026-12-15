@@ -243,7 +243,9 @@ class TaskProcessor:
         Returns True if any chunks with this filename exist.
 
         ``on_error`` picks the answer when OpenSearch stays unreachable after
-        retries, as on ``check_document_exists``:
+        retries, or keeps answering from only some shards (a partial result
+        raises ``IncompleteFilenameLookupError`` and is retried like any other
+        failure), as on ``check_document_exists``:
           * ``"assume_missing"`` (duplicate gate): safer to reprocess than skip.
           * ``"assume_exists"`` (the re-check after a replace deleted nothing):
             "missing" would ingest the file next to a document the user may
@@ -292,7 +294,7 @@ class TaskProcessor:
                     )
                     if on_error == "assume_exists":
                         logger.warning(
-                            "Filename check inconclusive due to connection issues; "
+                            "Filename check inconclusive after retries; "
                             "assuming the filename exists",
                             filename=filename,
                         )

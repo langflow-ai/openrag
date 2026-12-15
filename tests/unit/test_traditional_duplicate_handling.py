@@ -208,6 +208,50 @@ async def test_resolve_duplicate_proceeds_when_document_vanished_before_delete()
 
 
 @pytest.mark.asyncio
+async def test_resolve_duplicate_keeps_skip_when_recheck_is_partial(monkeypatch):
+    """gh-123552 review: after a replace deleted nothing, a re-check answered
+    by only some shards must not read as "the document vanished". The failed
+    shard can hold the other user's document, so proceeding would ingest a
+    same-named duplicate beside it. The partial answer is retried and then
+    treated as inconclusive, which keeps the skip."""
+    from models.processors import TaskProcessor
+
+    monkeypatch.setattr("models.processors.get_index_name", lambda: "documents")
+    monkeypatch.setattr("models.processors.asyncio.sleep", AsyncMock())
+
+    complete_hit = {
+        "_shards": {"total": 2, "successful": 2, "failed": 0},
+        "aggregations": {"filenames": {"buckets": [{"key": "report.pdf", "doc_count": 3}]}},
+    }
+    partial_miss = {
+        "_shards": {"total": 2, "successful": 1, "failed": 1},
+        "aggregations": {"filenames": {"buckets": []}},
+    }
+    opensearch_client = AsyncMock()
+    # First call: the duplicate gate sees the document. Every later call (the
+    # re-check and its retries) only hears from the shard that lacks it.
+    opensearch_client.search = AsyncMock(side_effect=[complete_hit] + [partial_miss] * 3)
+
+    processor = TaskProcessor()
+    processor.delete_document_by_filename = AsyncMock(return_value=0)
+
+    result = await processor.resolve_duplicate_filename(
+        "report.pdf",
+        opensearch_client,
+        replace=True,
+        owner_user_id="alice",
+        allow_anonymous_delete=False,
+    )
+
+    assert result == "skip_not_replaceable"
+    assert opensearch_client.search.await_count == 4
+    assert all(
+        call.kwargs["allow_partial_search_results"] is False
+        for call in opensearch_client.search.await_args_list
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("on_error", "expected"), [("assume_missing", False), ("assume_exists", True)]
 )

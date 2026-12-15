@@ -23,6 +23,23 @@ from utils.opensearch_queries import build_existing_filenames_agg_body
 FILENAME_LOOKUP_BATCH_SIZE = 1024
 
 
+class IncompleteFilenameLookupError(RuntimeError):
+    """A filename lookup came back without every shard's answer.
+
+    Its buckets cover only the shards that replied, so "not found" in it is not
+    evidence that a filename is absent: treat it like any other failed lookup.
+    """
+
+
+def _raise_if_incomplete(response: dict) -> None:
+    shards = response.get("_shards") or {}
+    if response.get("timed_out") or shards.get("failed", 0) > 0:
+        raise IncompleteFilenameLookupError(
+            f"Filename lookup was incomplete (timed_out={bool(response.get('timed_out'))}, "
+            f"failed_shards={shards.get('failed', 0)}, total_shards={shards.get('total')})"
+        )
+
+
 async def find_existing_filenames(
     candidates: Iterable[str],
     opensearch_client,
@@ -33,6 +50,13 @@ async def find_existing_filenames(
 
     Callers own alias expansion (pass every variant that should count) and
     error handling — OpenSearch exceptions propagate.
+
+    A partial result raises ``IncompleteFilenameLookupError`` instead of
+    returning the shards that did answer: a missing shard can hold the very
+    filename asked about, and callers act on "absent" (the re-check after a
+    replace that deleted nothing would ingest a same-named duplicate). The
+    request disallows partial results, and the response is checked as well in
+    case a cluster setting or a timeout still lets one through.
     """
     unique = sorted({c for c in candidates if c})
     if not unique:
@@ -43,7 +67,9 @@ async def find_existing_filenames(
         response = await opensearch_client.search(
             index=index,
             body=build_existing_filenames_agg_body(batch),
+            allow_partial_search_results=False,
         )
+        _raise_if_incomplete(response)
         buckets = response.get("aggregations", {}).get("filenames", {}).get("buckets", [])
         found.update(bucket["key"] for bucket in buckets if bucket.get("key"))
     return found

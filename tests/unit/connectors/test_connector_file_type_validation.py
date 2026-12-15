@@ -531,7 +531,7 @@ async def test_bucket_duplicate_check_logs_its_outcome(monkeypatch):
 
     indexed = {"taken.pdf"}
 
-    async def search(*, index, body):
+    async def search(*, index, body, **_params):
         terms = body["query"].get("terms")
         if terms is not None:
             asked = terms["filename"]

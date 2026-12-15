@@ -17,7 +17,7 @@ async def test_check_filename_exists_bulk_queries_all_aliases_and_retries():
 
     calls = []
 
-    async def _search_side_effect(*, index, body):
+    async def _search_side_effect(*, index, body, **_params):
         calls.append(body)
         if len(calls) == 1:
             raise TimeoutError("transient timeout")
