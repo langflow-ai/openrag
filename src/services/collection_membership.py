@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi.responses import JSONResponse
 
@@ -400,13 +400,15 @@ def _with_collection_condition(query_data: dict, label: str) -> dict | None:
     return {**query_data, "filters": {**filters, LABELS_FIELD: [*concrete, label]}}
 
 
-async def _ensure_filter_condition(os_client, filter_id: str) -> bool:
+async def _ensure_filter_condition(
+    os_client, filter_id: str
+) -> Literal["missing", "present", "written"]:
     """Add ``labels: [collection:<id>]`` to the filter if it isn't there yet.
 
     Reads the current filter and writes back with its sequence number, so an
     edit made since the read is never overwritten: on a conflict it reloads
-    and merges again. Returns False if the filter no longer exists, True once
-    the condition is in place.
+    and merges again. Returns ``"missing"`` if the filter no longer exists,
+    ``"present"`` if it already had the condition, or ``"written"``.
     """
     label = collection_label(filter_id)
     for attempt in range(1, _MAX_WRITE_ATTEMPTS + 1):
@@ -416,10 +418,10 @@ async def _ensure_filter_condition(os_client, filter_id: str) -> bool:
                 "Knowledge filter no longer exists; skipping collection condition",
                 filter_id=filter_id,
             )
-            return False
+            return "missing"
         updated = _with_collection_condition(_query_data(hit.get("_source") or {}), label)
         if updated is None:
-            return True
+            return "present"
         try:
             await os_client.update(
                 index=KNOWLEDGE_FILTERS_INDEX,
@@ -439,8 +441,17 @@ async def _ensure_filter_condition(os_client, filter_id: str) -> bool:
                 continue
             raise
         logger.info("Added collection condition to knowledge filter", filter_id=filter_id)
-        return True
-    return False  # unreachable: the last attempt returns or raises
+        return "written"
+    raise AssertionError("unreachable: the last attempt returns or raises")
+
+
+class ChunkLabelError(RuntimeError):
+    """A label write that didn't finish. ``changed`` chunks were written first."""
+
+    def __init__(self, message: str, *, matched: int, changed: int):
+        super().__init__(message)
+        self.matched = matched
+        self.changed = changed
 
 
 async def _update_chunk_labels(
@@ -452,8 +463,8 @@ async def _update_chunk_labels(
     under it, but those chunks are left unchanged; the scripts are idempotent,
     so rerunning picks them up. Returns ``(matched, changed)``: the chunks the
     query matched on the first pass and the chunks changed over all passes.
-    Raises on a reported failure, or if chunks are still conflicted after the
-    last attempt.
+    Raises ``ChunkLabelError``, with the counts so far, on a reported failure
+    or if chunks are still conflicted after the last attempt.
     """
     matched: int | None = None
     changed = 0
@@ -471,11 +482,15 @@ async def _update_chunk_labels(
         response = response if isinstance(response, dict) else {}
         failures = response.get("failures") or []
         conflicts = response.get("version_conflicts") or 0
-        if failures:
-            raise RuntimeError(f"update_by_query reported {len(failures)} failure(s)")
         if matched is None:
             matched = response.get("total") or 0
         changed += response.get("updated") or 0
+        if failures:
+            raise ChunkLabelError(
+                f"update_by_query reported {len(failures)} failure(s)",
+                matched=matched,
+                changed=changed,
+            )
         if not matched or not conflicts:
             return matched, changed
         logger.debug(
@@ -483,8 +498,10 @@ async def _update_chunk_labels(
             version_conflicts=conflicts,
             attempt=attempt,
         )
-    raise RuntimeError(
-        f"{conflicts} chunk(s) still conflicted after {_MAX_WRITE_ATTEMPTS} attempts"
+    raise ChunkLabelError(
+        f"{conflicts} chunk(s) still conflicted after {_MAX_WRITE_ATTEMPTS} attempts",
+        matched=matched or 0,
+        changed=changed,
     )
 
 
@@ -703,7 +720,10 @@ async def update_filter_documents(
     labels = [collection_label(filter_id)]
 
     result: dict[str, list[str]] = {"updated": [], "unchanged": [], "not_found": [], "failed": []}
+    # Whether any chunk carries the label now (so the filter needs its
+    # condition), and whether any chunk may have changed (so caches are stale).
     joined = False
+    wrote = False
     for identifier in normalize_filter_ids(list(documents)):
         try:
             matched, changed = await _update_chunk_labels(
@@ -722,11 +742,18 @@ async def update_filter_documents(
                 error=str(e),
             )
             result["failed"].append(identifier)
+            # Some chunks may have been written before the error. Only a
+            # known partial write counts as joined: writing the condition for
+            # nothing would turn an unscoped filter into an empty collection.
+            partial = e.changed if isinstance(e, ChunkLabelError) else 0
+            joined = joined or partial > 0
+            wrote = True
             continue
         if not matched:
             result["not_found"].append(identifier)
         elif changed:
             result["updated"].append(identifier)
+            wrote = True
         else:
             result["unchanged"].append(identifier)
         joined = joined or bool(matched)
@@ -736,7 +763,7 @@ async def update_filter_documents(
             # Also on a repeated add: it repairs a condition an earlier call
             # failed to write. A no-op when the condition is already there.
             try:
-                present = await _ensure_filter_condition(os_client, filter_id)
+                condition = await _ensure_filter_condition(os_client, filter_id)
             except Exception as e:
                 logger.error(
                     "Failed to add collection condition to knowledge filter",
@@ -744,13 +771,14 @@ async def update_filter_documents(
                     error=str(e),
                 )
                 raise CollectionConditionError(filter_id, result) from e
-            if not present:
+            # A repaired condition changes what the filter matches.
+            wrote = wrote or condition == "written"
+            if condition == "missing":
                 # Deleted (or mid-PUT, which deletes and recreates it) since
                 # the access check, so it may come back without the condition.
                 raise CollectionConditionError(filter_id, result)
     finally:
-        # A failed document may still have had some chunks changed.
-        if result["updated"] or result["failed"]:
+        if wrote:
             try:
                 from services.search_cache import invalidate_corpus_caches
 

@@ -157,11 +157,19 @@ async def test_an_unexpected_error_is_500(flag_on, monkeypatch):
         {"action": "add", "documents": []},
         {"action": "add", "documents": ["x"] * (knowledge_filters.MAX_FILTER_DOCUMENTS + 1)},
         {"action": "add"},
+        {"action": "add", "documents": [" "]},
+        {"action": "add", "documents": ["a.pdf", ""]},
     ],
 )
 def test_body_validation(body):
     with pytest.raises(ValidationError):
         UpdateFilterDocumentsBody(**body)
+
+
+def test_document_entries_are_trimmed():
+    body = UpdateFilterDocumentsBody(action="add", documents=[" a.pdf ", "doc-1"])
+
+    assert body.documents == ["a.pdf", "doc-1"]
 
 
 def test_requires_filter_edit_permission():

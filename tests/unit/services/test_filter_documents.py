@@ -355,3 +355,59 @@ async def test_a_partly_applied_failure_still_invalidates_caches(install):
 
     assert result["failed"] == ["doc-a"]
     assert invalidations
+
+
+@pytest.mark.asyncio
+async def test_a_partly_labeled_add_still_writes_the_condition(install):
+    # Some chunks joined before the conflicts ran out the retries. Without the
+    # condition, an unscoped filter would keep matching every document.
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf")])
+    partial = {"total": 2, "updated": 1, "noops": 0, "version_conflicts": 1, "failures": []}
+    conflicted = {"total": 1, "updated": 0, "noops": 0, "version_conflicts": 1, "failures": []}
+    fake.forced = [partial] + [conflicted] * (collection_membership._MAX_WRITE_ATTEMPTS - 1)
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert result["failed"] == ["doc-a"]
+    assert _labels_condition(fake) == [LABEL]
+
+
+@pytest.mark.asyncio
+async def test_a_sole_document_that_errors_outright_leaves_the_filter_alone(install):
+    # Nothing is known to have joined, so the filter is not turned into an
+    # empty collection.
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf")])
+    fake.forced = [RuntimeError("connection reset")]
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert result["failed"] == ["doc-a"]
+    assert fake.filter_updates == []
+
+
+@pytest.mark.asyncio
+async def test_repairing_the_condition_invalidates_caches(install):
+    # A retry after a failed condition write: the chunks are already labeled.
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf", labels=[LABEL])])
+    invalidations = install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert result["unchanged"] == ["doc-a"]
+    assert _labels_condition(fake) == [LABEL]
+    assert invalidations
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_add_with_the_condition_in_place_keeps_caches(install):
+    fake = _FakeOpenSearch(
+        [_chunk("doc-a", "a.pdf", labels=[LABEL])],
+        {"f1": {"query_data": json.dumps({"filters": {"labels": [LABEL]}})}},
+    )
+    invalidations = install(fake)
+
+    await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert not invalidations

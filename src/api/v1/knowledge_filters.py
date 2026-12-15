@@ -10,7 +10,7 @@ from typing import Literal
 
 from fastapi import Depends
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from api import knowledge_filter
 from dependencies import (
@@ -135,6 +135,14 @@ class UpdateFilterDocumentsBody(BaseModel):
             "matches its .txt/.md alias."
         ),
     )
+
+    @field_validator("documents")
+    @classmethod
+    def _no_blank_documents(cls, documents: list[str]) -> list[str]:
+        trimmed = [document.strip() for document in documents]
+        if not all(trimmed):
+            raise ValueError("Document IDs and filenames must not be blank")
+        return trimmed
 
 
 async def update_documents_endpoint(
