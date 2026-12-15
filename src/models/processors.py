@@ -66,7 +66,17 @@ def _prompt_tokens(response: Any) -> int:
 # duplicate warning — but only "skip" means a document with this name is
 # actually indexed. "skip_in_flight" means another file in this batch is still
 # writing it, which is a different fact about the index.
-DUPLICATE_SKIP_ACTIONS = ("skip", "skip_in_flight")
+#
+# "skip_not_replaceable" finishes the same way too, but means the caller asked
+# for a replace and the indexed document is outside what this user may delete:
+# another user owns it (it is visible here only through the source's ACL), or
+# it is shared and the user lacks knowledge:delete:anonymous. It gets its own
+# reason, so the user is told why the update did not apply instead of "already
+# exists".
+DUPLICATE_SKIP_ACTIONS = ("skip", "skip_in_flight", "skip_not_replaceable")
+DUPLICATE_NOT_REPLACEABLE_WARNING = (
+    "A document with this name already exists, and you don't have permission to replace it."
+)
 DUPLICATE_CONTENT_WARNING = (
     "Identical content already exists in the knowledge base under a different filename."
 )
@@ -298,7 +308,7 @@ class TaskProcessor:
         shared: bool = False,
         claim_holder: str | None = None,
         file_task: FileTask | None = None,
-    ) -> Literal["proceed", "skip", "skip_in_flight", "replaced"]:
+    ) -> Literal["proceed", "skip", "skip_in_flight", "skip_not_replaceable", "replaced"]:
         """Single duplicate-filename policy shared by every processor.
 
         Checks whether a document with this filename (or one of its aliases)
@@ -313,6 +323,11 @@ class TaskProcessor:
                              but nothing is indexed under the name *yet*, so a
                              caller must not treat it as a statement about what
                              is in the index (see ``_reconcile_shared_owner``).
+          * ``"skip_not_replaceable"`` — duplicate and ``replace`` is True,
+                             but the delete matched none of its chunks: they
+                             belong to another user, or are shared and
+                             ``allow_anonymous_delete`` is False. Finishes via
+                             ``mark_duplicate_skipped`` with its own reason.
           * ``"replaced"`` — duplicate and ``replace`` is True; the existing
                              chunks were deleted and the index refreshed, so
                              ingestion can continue.
@@ -356,11 +371,19 @@ class TaskProcessor:
             allow_anonymous_delete=allow_anonymous_delete,
         )
         if deleted == 0:
+            # The existence check above is owner-agnostic (it sees whatever DLS
+            # shows this user), but the delete is limited to what the user may
+            # replace. Zero means the indexed document is outside that scope.
             logger.warning(
-                "Replacement requested but deletion removed no chunks",
+                "Failed to replace the existing document. Error: it is owned by "
+                "another user, or is shared and the user may not delete shared "
+                "documents; skipping the file.",
                 filename=filename,
+                owner_user_id=owner_user_id,
+                shared=shared,
+                allow_anonymous_delete=allow_anonymous_delete,
             )
-            return "skip"
+            return "skip_not_replaceable"
         # Refresh so the delete is visible before re-ingest. refresh is
         # index-wide (indices:admin/refresh) and cannot be DLS-scoped, so it
         # must run under the admin/service client, not the user client.
@@ -378,16 +401,29 @@ class TaskProcessor:
         """Identity of this file's run, for the in-flight filename claim."""
         return claim_holder(upload_task.task_id, file_task.file_path)
 
-    def mark_duplicate_skipped(self, upload_task: UploadTask, file_task: FileTask) -> None:
+    def mark_duplicate_skipped(
+        self,
+        upload_task: UploadTask,
+        file_task: FileTask,
+        action: str = "skip",
+    ) -> None:
         """Uniform terminal state for a duplicate that was not replaced:
         SKIPPED, counted toward successful files, with a warning the task view
-        surfaces. A declined replacement is a chosen outcome, not an error."""
+        surfaces. A declined replacement is a chosen outcome, not an error.
+
+        ``action`` is what ``resolve_duplicate_filename`` returned. A replace
+        that was not allowed (``"skip_not_replaceable"``) says so; every other
+        skip reports a plain duplicate filename."""
+        if action == "skip_not_replaceable":
+            reason, warning = "duplicate_not_replaceable", DUPLICATE_NOT_REPLACEABLE_WARNING
+        else:
+            reason, warning = "duplicate_filename", DUPLICATE_FILENAME_WARNING
         file_task.status = TaskStatus.SKIPPED
         file_task.error = None
         file_task.result = {
             "status": "skipped",
-            "reason": "duplicate_filename",
-            "warning": DUPLICATE_FILENAME_WARNING,
+            "reason": reason,
+            "warning": warning,
         }
         file_task.updated_at = time.time()
         upload_task.successful_files += 1
@@ -1064,7 +1100,7 @@ class DocumentFileProcessor(TaskProcessor):
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
-                self.mark_duplicate_skipped(upload_task, file_task)
+                self.mark_duplicate_skipped(upload_task, file_task, duplicate_action)
                 return
 
             # Compute hash
@@ -1542,7 +1578,7 @@ class ConnectorFileProcessor(TaskProcessor):
                 # would stamp this file's answer onto another file's chunks.
                 if duplicate_action == "skip":
                     await self._reconcile_shared_owner(file_task.filename, shared)
-                self.mark_duplicate_skipped(upload_task, file_task)
+                self.mark_duplicate_skipped(upload_task, file_task, duplicate_action)
                 return
 
             # Rename cleanup: a connector file keeps a stable id across renames,
@@ -1875,7 +1911,7 @@ class S3FileProcessor(TaskProcessor):
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
-                self.mark_duplicate_skipped(upload_task, file_task)
+                self.mark_duplicate_skipped(upload_task, file_task, duplicate_action)
                 return
 
             suffix = os.path.splitext(item)[1]
@@ -1989,7 +2025,7 @@ class LangflowFileProcessor(TaskProcessor):
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
-                self.mark_duplicate_skipped(upload_task, file_task)
+                self.mark_duplicate_skipped(upload_task, file_task, duplicate_action)
                 return
 
             # Compute the content hash early — before reading file bytes into

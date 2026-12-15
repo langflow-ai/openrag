@@ -39,7 +39,20 @@ def _patch_preview(monkeypatch, preview):
 
 
 def _user():
-    return SimpleNamespace(user_id="alice", jwt_token="token")
+    return SimpleNamespace(user_id="alice", db_user_id=None, jwt_token="token")
+
+
+def _rbac(*granted: str):
+    """RBAC stub granting exactly ``granted``. Unit tests run with RBAC enforced
+    (tests/unit/conftest.py), and both previews resolve
+    knowledge:delete:anonymous to count the same files the sync would."""
+    rbac = MagicMock()
+
+    async def has_permission(user_id, perm, role_override=None):
+        return perm in granted
+
+    rbac.has_permission = has_permission
+    return rbac
 
 
 @pytest.mark.asyncio
@@ -60,6 +73,7 @@ async def test_preview_returns_changed_files(monkeypatch):
         session_manager=MagicMock(),
         user=_user(),
         session=MagicMock(),
+        rbac=_rbac(),
     )
 
     body = _json(response)
@@ -86,6 +100,7 @@ async def test_preview_marks_updates_unavailable_for_replace_always_connectors(m
         session_manager=MagicMock(),
         user=_user(),
         session=MagicMock(),
+        rbac=_rbac(),
     )
 
     body = _json(response)
@@ -112,6 +127,7 @@ async def test_sync_all_preview_groups_updates_by_connector_type(monkeypatch):
         session_manager=MagicMock(),
         user=_user(),
         session=MagicMock(),
+        rbac=_rbac(),
     )
 
     body = _json(response)
@@ -134,6 +150,7 @@ async def test_sync_all_preview_survives_a_failing_connector(monkeypatch):
         session_manager=MagicMock(),
         user=_user(),
         session=MagicMock(),
+        rbac=_rbac(),
     )
 
     assert response.status_code == 200
@@ -141,3 +158,58 @@ async def test_sync_all_preview_survives_a_failing_connector(monkeypatch):
     # Nothing synced and no orphans → the type is omitted entirely.
     assert body["updates_by_type"] == {}
     assert body["orphans_by_type"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("granted", [(), ("knowledge:delete:anonymous",)])
+async def test_preview_counts_with_the_same_permission_the_sync_uses(monkeypatch, granted):
+    """gh-123552: the dialog's "N files will be re-checked" must count only the
+    files the sync will actually touch, so both previews resolve
+    knowledge:delete:anonymous and hand it to the per-type preview."""
+    preview = AsyncMock(
+        return_value=connectors_api.ConnectorSyncPreview(orphans=[], updates=None, synced_count=1)
+    )
+    monkeypatch.setattr(connectors_api, "_preview_for_connector_type", preview)
+    expected = bool(granted)
+
+    await connectors_api.connector_sync_preview(
+        "sharepoint_onprem",
+        MagicMock(state=SimpleNamespace()),
+        connector_service=MagicMock(),
+        session_manager=MagicMock(),
+        user=_user(),
+        session=MagicMock(),
+        rbac=_rbac(*granted),
+    )
+    assert preview.await_args.kwargs["allow_anonymous_delete"] is expected
+
+    preview.reset_mock()
+    await connectors_api.connectors_sync_all_preview(
+        MagicMock(state=SimpleNamespace()),
+        connector_service=MagicMock(),
+        session_manager=MagicMock(),
+        user=_user(),
+        session=MagicMock(),
+        rbac=_rbac(*granted),
+    )
+    assert preview.await_args.kwargs["allow_anonymous_delete"] is expected
+
+
+@pytest.mark.asyncio
+async def test_per_type_preview_counts_only_replaceable_files(monkeypatch):
+    """The synced count comes from the sync's own scope, not from everything DLS
+    shows: another user's document visible through the source ACL is excluded."""
+    synced_ids = AsyncMock(return_value=([], [], "connector_file_id"))
+    monkeypatch.setattr(connectors_api, "get_synced_file_ids_for_connector", synced_ids)
+
+    preview = await connectors_api._preview_for_connector_type(
+        connector_type="sharepoint_onprem",
+        user_id="alice",
+        connector_service=MagicMock(),
+        session_manager=MagicMock(),
+        jwt_token="token",
+        allow_anonymous_delete=False,
+    )
+
+    assert preview.synced_count == 0
+    assert synced_ids.await_args.kwargs["scope_filter"] == {"term": {"owner": "alice"}}

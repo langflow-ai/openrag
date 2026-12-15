@@ -17,7 +17,12 @@ from fastapi import FastAPI
 from api import plugin_connectors
 from connectors import registry
 from connectors.connection_manager import ConnectionConfig, ConnectionManager
-from dependencies import get_connector_service, get_db_session, get_session_manager
+from dependencies import (
+    get_connector_service,
+    get_db_session,
+    get_rbac_service,
+    get_session_manager,
+)
 from session_manager import User
 from utils import encryption
 
@@ -228,6 +233,12 @@ def _plugin_app(manager, session_manager, user):
     )
     app.dependency_overrides[get_session_manager] = lambda: session_manager
     app.dependency_overrides[get_db_session] = _no_db_session
+    # Unit tests run with RBAC enforced (tests/unit/conftest.py). The picker
+    # resolves knowledge:delete:anonymous to scope "update available"; grant
+    # nothing, so it stays owner-only.
+    app.dependency_overrides[get_rbac_service] = lambda: SimpleNamespace(
+        has_permission=AsyncMock(return_value=False)
+    )
     for route in app.routes:
         if hasattr(route, "dependant"):
             for dependency in route.dependant.dependencies:

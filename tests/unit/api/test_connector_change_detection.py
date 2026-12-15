@@ -481,6 +481,10 @@ async def test_plugin_picker_shows_indexed_and_changed_files_beyond_global_aggre
             if "document_id" in clause.get("terms", {})
         ]
         assert ["late-file-id", "new-file-id"] in requested
+        # "Update available" is scoped to what alice may replace.
+        assert body["aggs"]["by_connector_file_id"]["aggs"]["replaceable"] == {
+            "filter": {"term": {"owner": "alice"}}
+        }
         return {
             "aggregations": {
                 "by_connector_file_id": {
@@ -489,6 +493,7 @@ async def test_plugin_picker_shows_indexed_and_changed_files_beyond_global_aggre
                             "key": "late-file-id",
                             "latest_modified": {"value": 1704067200000.0},
                             "etag": {"buckets": []},
+                            "replaceable": {"doc_count": 3},
                         }
                     ]
                 },
@@ -510,7 +515,7 @@ async def test_plugin_picker_shows_indexed_and_changed_files_beyond_global_aggre
         {"id": "new-file-id", "kind": "file", "name": "first.pdf"},
     ]
     enriched = await connectors_api.enrich_plugin_picker_nodes(
-        "sharepoint_onprem", nodes, sm, "alice", "token"
+        "sharepoint_onprem", nodes, sm, "alice", "token", allow_anonymous_delete=False
     )
 
     assert enriched[0] == nodes[0]
@@ -530,8 +535,121 @@ async def test_plugin_picker_refuses_to_misreport_index_state_on_search_failure(
     sm.get_user_opensearch_client.return_value = client
     with pytest.raises(RuntimeError):
         await connectors_api.enrich_plugin_picker_nodes(
-            "sharepoint_onprem", [{"id": "file-1", "kind": "file"}], sm, "alice", "token"
+            "sharepoint_onprem",
+            [{"id": "file-1", "kind": "file"}],
+            sm,
+            "alice",
+            "token",
+            allow_anonymous_delete=False,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allow_anonymous_delete", "expected_scope"),
+    [
+        (False, {"term": {"owner": "bob"}}),
+        (
+            True,
+            {
+                "bool": {
+                    "should": [
+                        {"term": {"owner": "bob"}},
+                        {"bool": {"must_not": {"exists": {"field": "owner"}}}},
+                    ],
+                    "minimum_should_match": 1,
+                }
+            },
+        ),
+    ],
+)
+async def test_plugin_picker_shows_another_users_changed_document_as_ingested_only(
+    monkeypatch, allow_anonymous_delete, expected_scope
+):
+    """gh-123552: bob sees alice's document through its SharePoint ACL and the
+    source has changed, but only alice's sync can replace it. The picker must
+    say "Ingested", not "Update available", or it promises an update that bob's
+    re-ingest would only skip."""
+    from api import connectors as connectors_api
+
+    monkeypatch.setattr(connectors_api, "get_index_name", lambda: "idx")
+    opensearch_client = AsyncMock()
+
+    async def search(*, index, body):
+        sub_aggs = body["aggs"]["by_connector_file_id"]["aggs"]
+        assert sub_aggs["replaceable"] == {"filter": expected_scope}
+        return {
+            "aggregations": {
+                "by_connector_file_id": {
+                    "buckets": [
+                        {
+                            "key": "alices-file-id",
+                            "latest_modified": {"value": 1704067200000.0},
+                            "etag": {"buckets": [{"key": '"v1"'}]},
+                            # Visible, but none of its chunks are bob's to replace.
+                            "replaceable": {"doc_count": 0},
+                        }
+                    ]
+                },
+                "by_document_id": {"buckets": []},
+            }
+        }
+
+    opensearch_client.search.side_effect = search
+    sm = MagicMock()
+    sm.get_user_opensearch_client.return_value = opensearch_client
+    nodes = [
+        {
+            "id": "alices-file-id",
+            "kind": "file",
+            "name": "t06-reader-ingest.txt",
+            "modified_time": "2024-06-01T00:00:00Z",
+            "etag": '"v2"',
+        }
+    ]
+
+    enriched = await connectors_api.enrich_plugin_picker_nodes(
+        "sharepoint_onprem",
+        nodes,
+        sm,
+        "bob",
+        "token",
+        allow_anonymous_delete=allow_anonymous_delete,
+    )
+
+    assert enriched[0]["is_ingested"] is True
+    assert enriched[0]["is_stale"] is False
+
+
+@pytest.mark.asyncio
+async def test_state_map_without_a_scope_marks_every_file_replaceable(monkeypatch):
+    """Callers that only ask "is it indexed?" pass no scope and get the old
+    answer: no extra sub-aggregation, and every entry replaceable."""
+    from api import connectors as connectors_api
+
+    monkeypatch.setattr(connectors_api, "get_index_name", lambda: "idx")
+    opensearch_client = AsyncMock()
+
+    async def search(*, index, body):
+        assert "replaceable" not in body["aggs"]["by_connector_file_id"]["aggs"]
+        return {
+            "aggregations": {
+                "by_connector_file_id": {
+                    "buckets": [
+                        {"key": "f1", "latest_modified": {"value": None}, "etag": {"buckets": []}}
+                    ]
+                },
+                "by_document_id": {"buckets": []},
+            }
+        }
+
+    opensearch_client.search.side_effect = search
+    sm = MagicMock()
+    sm.get_user_opensearch_client.return_value = opensearch_client
+
+    state = await connectors_api.get_synced_file_state_map("ibm_cos", "alice", sm, "token")
+
+    assert state["f1"].replaceable is True
 
 
 # ---------------------------------------------------------------------------
@@ -819,6 +937,56 @@ async def test_bucket_filter_ingests_only_new_and_changed(monkeypatch):
     # filenames instead of raw "<bucket>::<key>" ids.
     assert [f["id"] for f in new_call.kwargs["file_infos"]] == ["c::new"]
     assert [f["id"] for f in changed_call.kwargs["file_infos"]] == ["c::ingested_changed"]
+
+
+@pytest.mark.asyncio
+async def test_bucket_filter_leaves_another_users_changed_blob_alone(monkeypatch):
+    """gh-123552: a blob another user ingested is changed at source, but only
+    their sync can replace it. It is neither re-ingested as "new" (the indexed
+    set stays visibility-wide) nor sent for replacement (it would only be
+    skipped); the state map carries the scope that says so."""
+    from api import connectors as connectors_api
+
+    monkeypatch.setattr(connectors_api.TelemetryClient, "send_event", AsyncMock())
+    monkeypatch.setattr(connectors_api, "_connector_access_denied", AsyncMock(return_value=None))
+    synced_ids = AsyncMock(
+        return_value=(["c::mine_changed", "c::theirs_changed"], [], "connector_file_id")
+    )
+    monkeypatch.setattr(connectors_api, "get_synced_file_ids_for_connector", synced_ids)
+    state_map = AsyncMock(
+        return_value={
+            "c::mine_changed": _stored(1704067200000.0),
+            "c::theirs_changed": connectors_api.SyncedFileState(
+                modified_time_ms=1704067200000.0, replaceable=False
+            ),
+        }
+    )
+    monkeypatch.setattr(connectors_api, "get_synced_file_state_map", state_map)
+
+    remote_files = [
+        {"id": "c::mine_changed", "modified_time": "2024-06-01T00:00:00Z"},
+        {"id": "c::theirs_changed", "modified_time": "2024-06-01T00:00:00Z"},
+    ]
+    service = _bucket_sync_service(remote_files)
+
+    response = await connectors_api.connector_sync(
+        "azure_blob",
+        connectors_api.ConnectorSyncBody(connection_id="conn-1", bucket_filter=["c"]),
+        request=MagicMock(),
+        connector_service=service,
+        session_manager=MagicMock(),
+        user=SimpleNamespace(user_id="alice", jwt_token="token", db_user_id="alice"),
+        session=MagicMock(),
+        rbac=_rbac_allowing(),
+    )
+
+    assert response.status_code == 201
+    service.sync_specific_files.assert_awaited_once()
+    call = service.sync_specific_files.await_args
+    assert call.args[2] == ["c::mine_changed"]
+    assert call.kwargs["replace_duplicates"] is True
+    assert synced_ids.await_args.kwargs.get("scope_filter") is None
+    assert state_map.await_args.kwargs["scope_filter"] == {"term": {"owner": "alice"}}
 
 
 @pytest.mark.asyncio
@@ -1202,3 +1370,130 @@ async def test_sync_all_bucket_reingests_only_changed(monkeypatch):
     call = service.sync_specific_files.await_args
     assert call.args[2] == ["c::b"]
     assert call.kwargs["replace_duplicates"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted", "expected_scope"),
+    [
+        ((), {"term": {"owner": "alice"}}),
+        (
+            ("knowledge:delete:anonymous",),
+            {
+                "bool": {
+                    "should": [
+                        {"term": {"owner": "alice"}},
+                        {"bool": {"must_not": {"exists": {"field": "owner"}}}},
+                    ],
+                    "minimum_should_match": 1,
+                }
+            },
+        ),
+    ],
+)
+@pytest.mark.parametrize("entry_point", ["sync", "sync_all"])
+async def test_plain_sync_selects_only_documents_the_user_may_replace(
+    monkeypatch, granted, expected_scope, entry_point
+):
+    """gh-123552: Sync used to pick every document the user could *see*,
+    including another user's visible through its SharePoint ACL, and then skip
+    it as an unreplaceable duplicate. Both entry points now select by the same
+    scope the replace-delete uses."""
+    from api import connectors as connectors_api
+
+    monkeypatch.setattr(connectors_api.TelemetryClient, "send_event", AsyncMock())
+    monkeypatch.setattr(connectors_api, "_connector_access_denied", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        connectors_api,
+        "_allowed_connector_types_for_request",
+        AsyncMock(return_value=["azure_blob"]),
+    )
+    synced_ids = AsyncMock(return_value=([], [], "connector_file_id"))
+    monkeypatch.setattr(connectors_api, "get_synced_file_ids_for_connector", synced_ids)
+    service = _bucket_sync_service([])
+    user = SimpleNamespace(user_id="alice", jwt_token="token", db_user_id="alice")
+
+    if entry_point == "sync":
+        await connectors_api.connector_sync(
+            "azure_blob",
+            connectors_api.ConnectorSyncBody(),
+            request=MagicMock(),
+            connector_service=service,
+            session_manager=MagicMock(),
+            user=user,
+            session=MagicMock(),
+            rbac=_rbac_allowing(*granted),
+        )
+    else:
+        await connectors_api.sync_all_connectors(
+            request=MagicMock(),
+            connector_service=service,
+            session_manager=MagicMock(),
+            user=user,
+            session=MagicMock(),
+            rbac=_rbac_allowing(*granted),
+        )
+
+    assert synced_ids.await_args.kwargs["scope_filter"] == expected_scope
+    service.sync_specific_files.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_browse_shows_another_users_changed_file_as_ingested_only(monkeypatch):
+    """The bucket browser uses the same rule as the plugin picker: a changed
+    file this user may not replace is "Ingested", not "update available"."""
+    from api import connectors as connectors_api
+
+    monkeypatch.setattr(connectors_api, "_connector_access_denied", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        connectors_api,
+        "get_synced_file_ids_for_connector",
+        AsyncMock(return_value=(["c::mine", "c::theirs"], [], "connector_file_id")),
+    )
+    state_map = AsyncMock(
+        return_value={
+            "c::mine": _stored(1704067200000.0),
+            "c::theirs": connectors_api.SyncedFileState(
+                modified_time_ms=1704067200000.0, replaceable=False
+            ),
+        }
+    )
+    monkeypatch.setattr(connectors_api, "get_synced_file_state_map", state_map)
+    remote_files = [
+        {"id": "c::mine", "name": "mine.pdf", "modified_time": "2024-06-01T00:00:00Z"},
+        {"id": "c::theirs", "name": "theirs.pdf", "modified_time": "2024-06-01T00:00:00Z"},
+    ]
+    service = _bucket_sync_service(remote_files)
+    service.connection_manager.get_connection = AsyncMock(
+        return_value=SimpleNamespace(user_id="alice", connector_type="azure_blob", is_active=True)
+    )
+
+    response = await connectors_api.browse_connection_files(
+        "azure_blob",
+        "conn-1",
+        MagicMock(),
+        connector_service=service,
+        session_manager=MagicMock(),
+        user=SimpleNamespace(user_id="alice", jwt_token="token", db_user_id="alice"),
+        session=MagicMock(),
+        rbac=_rbac_allowing(),
+    )
+
+    assert response.status_code == 200
+    files = {f["id"]: f for f in _json(response)["files"]}
+    assert files["c::mine"]["is_ingested"] and files["c::mine"]["is_stale"] is True
+    assert files["c::theirs"]["is_ingested"] and files["c::theirs"]["is_stale"] is False
+    assert state_map.await_args.kwargs["scope_filter"] == {"term": {"owner": "alice"}}
+
+
+def test_sync_scope_without_a_user_id_fails_closed():
+    """A connection with no recorded owner owns nothing: the scope never sends a
+    null owner term (OpenSearch rejects it) and never widens to everyone."""
+    from api import connectors as connectors_api
+
+    assert connectors_api._sync_scope_filter(None, allow_anonymous_delete=False) == {
+        "match_none": {}
+    }
+    assert connectors_api._sync_scope_filter("", allow_anonymous_delete=True) == {
+        "bool": {"must_not": {"exists": {"field": "owner"}}}
+    }

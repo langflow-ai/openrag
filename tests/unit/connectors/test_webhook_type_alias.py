@@ -181,6 +181,34 @@ async def test_webhook_sync_runs_without_the_permission_to_delete_shared_documen
     assert sync_kwargs["shared"] is None
 
 
+@pytest.mark.asyncio
+async def test_webhook_considers_only_documents_the_connection_owner_owns(monkeypatch):
+    """gh-123552: another user's document can be visible to this connection's
+    owner through its source ACL. The webhook's replace could not delete it, so
+    it must not be in scope at all; that user's own connection re-syncs it."""
+    import api.connectors as api_connectors
+    from api.connectors import connector_webhook
+
+    connection = _scope_guard_connection()
+    service = _scope_guard_service(connection)
+    service._get_connector = AsyncMock(
+        return_value=MagicMock(handle_webhook=AsyncMock(return_value=["file-1"]))
+    )
+    _mock_indexed_files(monkeypatch, ["file-1"])
+
+    request = _FakeRequest({"content-type": "application/json", "x-goog-channel-id": "chan-1"})
+    await connector_webhook(
+        "google_drive",
+        request,
+        connector_service=service,
+        session_manager=MagicMock(),
+        session=MagicMock(),
+    )
+
+    lookup = api_connectors.get_synced_file_ids_for_connector.await_args.kwargs
+    assert lookup["scope_filter"] == {"term": {"owner": "user-1"}}
+
+
 # ---------------------------------------------------------------------------
 # connector_webhook — scope guard (only ingest files already indexed)
 # ---------------------------------------------------------------------------

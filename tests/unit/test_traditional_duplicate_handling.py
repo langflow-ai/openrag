@@ -13,6 +13,8 @@ import pytest
 
 from models.processors import (
     DUPLICATE_FILENAME_WARNING,
+    DUPLICATE_NOT_REPLACEABLE_WARNING,
+    DUPLICATE_SKIP_ACTIONS,
     DocumentFileProcessor,
     LangflowFileProcessor,
     S3FileProcessor,
@@ -153,8 +155,9 @@ async def test_langflow_processor_duplicate_exists_no_replace():
 @pytest.mark.asyncio
 async def test_resolve_duplicate_skips_when_delete_removes_nothing():
     """If replace is requested but deletion removes 0 chunks (e.g. owner_user_id
-    missing on a private sync), resolve_duplicate_filename must return 'skip'
-    instead of falsely reporting 'replaced'."""
+    missing on a private sync), resolve_duplicate_filename must return a skip
+    instead of falsely reporting 'replaced'. It is the not-replaceable skip, so
+    the user is told the replace was not allowed rather than "already exists"."""
     from models.processors import TaskProcessor
 
     processor = TaskProcessor()
@@ -171,7 +174,8 @@ async def test_resolve_duplicate_skips_when_delete_removes_nothing():
         allow_anonymous_delete=True,
     )
 
-    assert result == "skip"
+    assert result == "skip_not_replaceable"
+    assert result in DUPLICATE_SKIP_ACTIONS
     processor.delete_document_by_filename.assert_awaited_once()
 
 
@@ -440,3 +444,40 @@ async def test_resolve_duplicate_filename_forwards_the_permission(monkeypatch):
     assert (
         processor.delete_document_by_filename.await_args.kwargs["allow_anonymous_delete"] is False
     )
+
+
+def test_mark_duplicate_skipped_reports_a_replace_that_was_not_allowed():
+    """A confirmed overwrite of a document the user may not replace (another
+    user's, visible only through the source ACL) must not read as a plain
+    "already exists": the reason and warning say the replace was not allowed."""
+    from models.processors import TaskProcessor
+
+    upload_task = UploadTask(task_id="t", total_files=1)
+    file_task = FileTask(file_path="report.pdf", filename="report.pdf")
+
+    TaskProcessor().mark_duplicate_skipped(upload_task, file_task, "skip_not_replaceable")
+
+    assert file_task.status == TaskStatus.SKIPPED
+    assert file_task.result == {
+        "status": "skipped",
+        "reason": "duplicate_not_replaceable",
+        "warning": DUPLICATE_NOT_REPLACEABLE_WARNING,
+    }
+    # Still a chosen outcome, not a failure.
+    assert upload_task.successful_files == 1
+    assert upload_task.failed_files == 0
+
+
+@pytest.mark.parametrize("action", ["skip", "skip_in_flight"])
+def test_mark_duplicate_skipped_keeps_the_duplicate_filename_reason(action):
+    """The in-flight correction in TaskService keys on reason
+    "duplicate_filename", so every other skip must keep it."""
+    from models.processors import TaskProcessor
+
+    upload_task = UploadTask(task_id="t", total_files=1)
+    file_task = FileTask(file_path="report.pdf", filename="report.pdf")
+
+    TaskProcessor().mark_duplicate_skipped(upload_task, file_task, action)
+
+    assert file_task.result["reason"] == "duplicate_filename"
+    assert file_task.result["warning"] == DUPLICATE_FILENAME_WARNING
