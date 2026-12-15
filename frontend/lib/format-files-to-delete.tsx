@@ -1,9 +1,18 @@
-import { type ReactNode } from "react";
+import { useTranslations } from "next-intl";
 
-export function formatFilesToDelete(
-  files: Array<{ filename: string }>,
+/**
+ * Bulleted list of the files a delete will remove, with "… and N more
+ * documents" once there are more than `maxVisible`. A component rather than a
+ * plain function because it shows translated text.
+ */
+export function FilesToDeleteList({
+  files,
   maxVisible = 5,
-): ReactNode {
+}: {
+  files: Array<{ filename: string }>;
+  maxVisible?: number;
+}) {
+  const t = useTranslations("app.filesToDelete");
   const visibleFiles = files.slice(0, maxVisible);
   const remainingCount = files.length - maxVisible;
   return (
@@ -15,14 +24,7 @@ export function formatFilesToDelete(
           </p>
         </li>
       ))}
-      {remainingCount > 0 ? (
-        <li>
-          &hellip; and {remainingCount} more document
-          {remainingCount > 1 ? "s" : ""}
-        </li>
-      ) : (
-        ""
-      )}
+      {remainingCount > 0 && <li>{t("more", { count: remainingCount })}</li>}
     </ul>
   );
 }

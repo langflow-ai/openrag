@@ -1,3 +1,4 @@
+import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -25,30 +26,28 @@ export function UpdateWithoutBackupDialog({
   onBackupAndUpdate,
   onContinueWithoutBackup,
 }: UpdateWithoutBackupDialogProps) {
+  const t = useTranslations("app.flowsUpdate.withoutBackup");
+  const tCommon = useTranslations("common");
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-[540px]">
         <DialogHeader>
-          <DialogTitle>Update without a backup</DialogTitle>
+          <DialogTitle>{t("title")}</DialogTitle>
           <DialogDescription className="sr-only">
-            Update without a backup confirmation
+            {t("description")}
           </DialogDescription>
         </DialogHeader>
 
         <div className="py-2 text-sm text-muted-foreground leading-relaxed">
-          <p>
-            If you&apos;ve customized any OpenRAG flows, updating without a
-            backup permanently removes those customizations. You won&apos;t be
-            able to restore them after the update.
-          </p>
+          <p>{t("warning")}</p>
         </div>
 
         <DialogFooter>
           <Button onClick={onBackupAndUpdate} disabled={isUpdating}>
             <div>
               {isUpdating && isUpdatingWithBackup
-                ? "Updating..."
-                : "Back up my flows"}
+                ? tCommon("updating")
+                : t("backUp")}
             </div>
           </Button>
           <Button
@@ -58,8 +57,8 @@ export function UpdateWithoutBackupDialog({
           >
             <div>
               {isUpdating && isUpdatingWithBackup === false
-                ? "Updating..."
-                : "Continue without backup"}
+                ? tCommon("updating")
+                : t("continue")}
             </div>
           </Button>
         </DialogFooter>

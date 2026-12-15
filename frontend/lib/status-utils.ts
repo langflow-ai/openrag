@@ -57,7 +57,7 @@ export function getApiError(body: unknown, status: number): string {
 }
 /** Converts any supported timestamp format to a Date.
  *  Handles ISO-8601 strings, Unix epoch integers (s or ms), and Unix floats. */
-function parseDate(value: string): Date {
+export function parseStatusDate(value: string): Date {
   // Pure integer — Unix seconds (<= 10 digits) or milliseconds (> 10 digits)
   if (/^\d+$/.test(value)) {
     const n = parseInt(value, 10);
@@ -76,7 +76,7 @@ function parseDate(value: string): Date {
  *  Returns "—" for null/undefined and "Unknown time" for unparseable input. */
 export function formatRelative(value?: string | null): string {
   if (!value) return "—";
-  const date = parseDate(value);
+  const date = parseStatusDate(value);
   if (Number.isNaN(date.getTime())) return "Unknown time";
 
   const diffMs = Date.now() - date.getTime();

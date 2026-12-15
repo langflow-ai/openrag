@@ -473,6 +473,7 @@ export function KnowledgeFilterPanel() {
                   handleFilterChange("data_sources", values)
                 }
                 placeholder="Select sources..."
+                selectedCountLabel={(count) => `${count} sources`}
                 allOptionLabel="All sources"
               />
             </div>
@@ -490,6 +491,7 @@ export function KnowledgeFilterPanel() {
                   handleFilterChange("document_types", values)
                 }
                 placeholder="Select types..."
+                selectedCountLabel={(count) => `${count} types`}
                 allOptionLabel="All types"
               />
             </div>
@@ -503,6 +505,7 @@ export function KnowledgeFilterPanel() {
                 value={selectedFilters.owners}
                 onValueChange={(values) => handleFilterChange("owners", values)}
                 placeholder="Select owners..."
+                selectedCountLabel={(count) => `${count} owners`}
                 allOptionLabel="All Owners"
               />
             </div>
@@ -520,6 +523,7 @@ export function KnowledgeFilterPanel() {
                   handleFilterChange("connector_types", values)
                 }
                 placeholder="Select connectors..."
+                selectedCountLabel={(count) => `${count} connectors`}
                 allOptionLabel="All connectors"
               />
             </div>

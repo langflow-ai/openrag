@@ -1,4 +1,5 @@
 import { AlertTriangle } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,31 +22,28 @@ export function NonAdminUpdateDialog({
   onClose,
   onDismiss,
 }: NonAdminUpdateDialogProps) {
+  const t = useTranslations("app.flowsUpdate.nonAdmin");
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => !nextOpen && onClose()}>
       <DialogContent className="sm:max-w-[540px]">
         <DialogHeader>
-          <DialogTitle>Langflow flow updates available</DialogTitle>
-          <DialogDescription>
-            Action required by an administrator
-          </DialogDescription>
+          <DialogTitle>{t("title")}</DialogTitle>
+          <DialogDescription>{t("description")}</DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4 py-2">
           <Alert>
             <AlertTriangle className="h-4 w-4" />
-            <AlertTitle>Updates Available</AlertTitle>
+            <AlertTitle>{t("alertTitle")}</AlertTitle>
             <AlertDescription className="text-muted-foreground leading-relaxed">
-              New versions of one or more Langflow flows are available. An
-              administrator must review and apply the updates. Until then, some
-              flows might not work as expected.
+              {t("alertDescription")}
             </AlertDescription>
           </Alert>
         </div>
 
         <DialogFooter>
           <Button onClick={onDismiss}>
-            <div>Understood</div>
+            <div>{t("understood")}</div>
           </Button>
         </DialogFooter>
       </DialogContent>

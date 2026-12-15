@@ -949,6 +949,7 @@ export function IngestSettingsSection() {
                       }}
                       showAllOption={false}
                       placeholder="Select languages..."
+                      selectedCountLabel={(count) => `${count} languages`}
                       searchPlaceholder="Search languages..."
                       className="w-64"
                       inlineLabelLimit={2}

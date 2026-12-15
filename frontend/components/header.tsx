@@ -1,6 +1,7 @@
 "use client";
 
 import { Bell, PanelLeft } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { BrandSwitcher } from "@/components/brand-switcher";
 import { ConsoleStatusButton } from "@/components/console-status";
 import { DevRoleToggle } from "@/components/dev-role-toggle";
@@ -19,6 +20,7 @@ import { cn } from "@/lib/utils";
 import { useProviderHealth } from "./provider-health-banner";
 
 export function Header() {
+  const t = useTranslations("app.header");
   const isCloudBrand = useIsCloudBrand();
   const { tasks } = useTask();
   const activeTaskCount = tasks.filter(
@@ -60,7 +62,7 @@ export function Header() {
           {isNarrow ? (
             <button
               type="button"
-              aria-label={isPinned ? "Close navigation" : "Open navigation"}
+              aria-label={isPinned ? t("closeNavigation") : t("openNavigation")}
               onMouseEnter={showSidebar}
               onMouseLeave={hideSidebar}
               onClick={isPinned ? unpinSidebar : pinSidebar}
@@ -71,7 +73,7 @@ export function Header() {
           ) : isCollapsed ? (
             <button
               type="button"
-              aria-label="Open navigation"
+              aria-label={t("openNavigation")}
               onMouseEnter={showSidebar}
               onMouseLeave={hideSidebar}
               onClick={expandSidebar}
@@ -86,7 +88,7 @@ export function Header() {
               className="text-lg font-semibold pl-2.5"
               style={{ fontFamily: '"IBM Plex Mono", monospace' }}
             >
-              OpenRAG
+              {t("productName")}
             </span>
           </div>
         </div>

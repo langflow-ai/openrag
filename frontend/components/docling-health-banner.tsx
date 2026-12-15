@@ -1,6 +1,7 @@
 "use client";
 
 import { AlertTriangle, Copy, ExternalLink } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { useState } from "react";
 import { useDoclingHealthQuery } from "@/app/api/queries/useDoclingHealthQuery";
 import {
@@ -20,6 +21,9 @@ import {
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 
+/** Shell command that starts docling-serve. Not translated. */
+const DOCLING_START_COMMAND = "uv run openrag";
+
 interface DoclingHealthBannerProps {
   className?: string;
 }
@@ -36,10 +40,12 @@ function DoclingSetupDialog({
   onOpenChange,
   className,
 }: DoclingSetupDialogProps) {
+  const t = useTranslations("app.doclingHealth");
+  const tCommon = useTranslations("common");
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText("uv run openrag");
+    await navigator.clipboard.writeText(DOCLING_START_COMMAND);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -50,39 +56,39 @@ function DoclingSetupDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
             <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-            docling-serve is stopped. Knowledge ingest is unavailable.
+            {t("dialogTitle")}
           </DialogTitle>
-          <DialogDescription>Start docling-serve by running:</DialogDescription>
+          <DialogDescription>{t("dialogDescription")}</DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4">
           <div className="flex items-center gap-2">
             <code className="flex-1 bg-muted px-3 py-2.5 rounded-md text-sm font-mono">
-              uv run openrag
+              {DOCLING_START_COMMAND}
             </code>
             <Button
               variant="ghost"
               size="icon"
               onClick={handleCopy}
               className="shrink-0"
-              title={copied ? "Copied!" : "Copy to clipboard"}
+              title={copied ? t("copied") : t("copy")}
             >
               <Copy className="h-4 w-4" />
             </Button>
           </div>
 
           <DialogDescription>
-            Then, select{" "}
-            <span className="font-semibold text-foreground">
-              Start All Services
-            </span>{" "}
-            in the TUI. Once docling-serve is running, refresh OpenRAG.
+            {t.rich("thenStart", {
+              strong: (chunks) => (
+                <span className="font-semibold text-foreground">{chunks}</span>
+              ),
+            })}
           </DialogDescription>
         </div>
 
         <DialogFooter>
           <Button variant="default" onClick={() => onOpenChange(false)}>
-            Close
+            {tCommon("close")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -112,6 +118,7 @@ export function useDoclingHealth() {
 }
 
 export function DoclingHealthBanner({ className }: DoclingHealthBannerProps) {
+  const t = useTranslations("app.doclingHealth");
   const { isLoading, isHealthy, isUnhealthy } = useDoclingHealth();
   const [showDialog, setShowDialog] = useState(false);
 
@@ -133,15 +140,12 @@ export function DoclingHealthBanner({ className }: DoclingHealthBannerProps) {
             icon={AlertTriangle}
             className="text-accent-amber-foreground"
           />
-          <BannerTitle className="font-medium">
-            docling-serve native service is stopped. Knowledge ingest is
-            unavailable.
-          </BannerTitle>
+          <BannerTitle className="font-medium">{t("banner")}</BannerTitle>
           <BannerAction
             onClick={() => setShowDialog(true)}
             className="bg-foreground text-background hover:bg-primary/90"
           >
-            Setup Docling Serve
+            {t("setup")}
             <ExternalLink className="h-3 w-3 ml-1" />
           </BannerAction>
         </Banner>

@@ -8,11 +8,13 @@ import {
   TrendingUp,
   Wrench,
 } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { type ReactNode, useCallback, useState } from "react";
 import { toast } from "sonner";
 import { useComponentSyncMutation } from "@/app/api/queries/useComponentActions";
 import type { ComponentStatus } from "@/app/api/queries/useConsoleStatusQuery";
-import { formatRelative, statusTokens } from "@/lib/status-utils";
+import { useFormatRelative } from "@/hooks/use-format-relative";
+import { statusTokens } from "@/lib/status-utils";
 import { cn } from "@/lib/utils";
 import { ComponentDiagnoseModal } from "./diagnose-modal";
 import { ComponentLogsModal } from "./logs-modal";
@@ -79,6 +81,8 @@ function ComponentCardDetails({
   onDebugOpen: () => void;
   onSync: () => void;
 }) {
+  const t = useTranslations("app.consoleStatus.card");
+  const formatRelative = useFormatRelative();
   const { latency_ms, build, metadata, checked_at } = component;
 
   const hasBuildDetails =
@@ -90,27 +94,30 @@ function ComponentCardDetails({
     <div className="border-t border-zinc-700/50 px-3.5 py-2.5 space-y-1">
       {isRealComponent && (
         <>
-          <MetaRow label="Last Sync" value={formatRelative(checked_at)} />
+          <MetaRow label={t("lastSync")} value={formatRelative(checked_at)} />
           <div className="flex items-center justify-between gap-2 py-1">
             <span className="text-xs text-zinc-500 shrink-0">
-              Response Time
+              {t("responseTime")}
             </span>
             <span className="flex items-center gap-1 text-xs text-zinc-300 tabular-nums">
               <TrendingUp size={12} className="text-emerald-400" />
-              {latency_ms != null ? `${latency_ms}ms` : "—"}
+              {latency_ms != null ? t("latency", { ms: latency_ms }) : "—"}
             </span>
           </div>
         </>
       )}
       {build?.git_sha && (
-        <MetaRow label="Git SHA" value={build.git_sha.slice(0, 12)} />
+        <MetaRow label={t("gitSha")} value={build.git_sha.slice(0, 12)} />
       )}
       {build?.build_time && (
-        <MetaRow label="Build Time" value={build.build_time} />
+        <MetaRow label={t("buildTime")} value={build.build_time} />
       )}
-      {build?.image && <MetaRow label="Image" value={build.image} />}
+      {build?.image && <MetaRow label={t("image")} value={build.image} />}
       {build?.image_digest && (
-        <MetaRow label="Digest" value={`${build.image_digest.slice(0, 20)}…`} />
+        <MetaRow
+          label={t("digest")}
+          value={t("truncated", { value: build.image_digest.slice(0, 20) })}
+        />
       )}
       {hasMetadata
         ? Object.entries(metadata).map(([k, v]) => (
@@ -118,22 +125,20 @@ function ComponentCardDetails({
           ))
         : null}
       {!isRealComponent && !hasBuildDetails && !hasMetadata && (
-        <p className="text-xs text-zinc-500 italic">
-          No additional details available.
-        </p>
+        <p className="text-xs text-zinc-500 italic">{t("noDetails")}</p>
       )}
 
       {isRealComponent && (
         <div className="flex items-center justify-between gap-2 pt-2">
           <ActionButton
             icon={<Wrench size={14} />}
-            ariaLabel="Debug this component"
+            ariaLabel={t("debug")}
             onClick={onDebugOpen}
           />
           <div className="flex items-center gap-1.5">
             <ActionButton
               icon={<ScrollText size={13} />}
-              label="Logs"
+              label={t("logs")}
               onClick={onLogsOpen}
             />
             <ActionButton
@@ -143,7 +148,7 @@ function ComponentCardDetails({
                   className={cn(syncing && "animate-spin")}
                 />
               }
-              label="Sync"
+              label={t("sync")}
               disabled={syncing}
               onClick={onSync}
             />
@@ -155,6 +160,7 @@ function ComponentCardDetails({
 }
 
 export function ComponentCard({ component }: { component: ComponentStatus }) {
+  const t = useTranslations("app.consoleStatus");
   const [expanded, setExpanded] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [debugOpen, setDebugOpen] = useState(false);
@@ -167,11 +173,13 @@ export function ComponentCard({ component }: { component: ComponentStatus }) {
     mutate(component.name, {
       onError: (err) => {
         toast.error(
-          `Sync failed: ${err instanceof Error ? err.message : "unknown error"}`,
+          t("card.syncFailed", {
+            error: err instanceof Error ? err.message : t("card.unknownError"),
+          }),
         );
       },
     });
-  }, [mutate, component.name]);
+  }, [mutate, component.name, t]);
 
   const { display_name, status, version, latency_ms, message } = component;
 
@@ -201,10 +209,12 @@ export function ComponentCard({ component }: { component: ComponentStatus }) {
                 statusTokens(status).badge,
               )}
             >
-              {status}
+              {t(`states.${status}`)}
             </span>
             {version && (
-              <span className="text-xxs text-zinc-500">• v{version}</span>
+              <span className="text-xxs text-zinc-500">
+                {t("card.version", { version })}
+              </span>
             )}
           </div>
           {message && (
@@ -215,7 +225,7 @@ export function ComponentCard({ component }: { component: ComponentStatus }) {
         <div className="flex items-center gap-2 shrink-0">
           {latency_ms != null && (
             <span className="text-xxs text-zinc-500 tabular-nums">
-              {latency_ms}ms
+              {t("card.latency", { ms: latency_ms })}
             </span>
           )}
           <span className="text-zinc-500">

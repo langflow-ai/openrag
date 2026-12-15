@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useBulkDeleteSessionsMutation } from "@/app/api/mutations/useBulkDeleteSessionsMutation";
@@ -101,6 +102,8 @@ export function Navigation({
 }: NavigationProps = {}) {
   const isCloudBrand = useIsCloudBrand();
   const pathname = usePathname();
+  const t = useTranslations("app.navigation");
+  const tCommon = useTranslations("common");
   const {
     endpoint,
     loadConversation,
@@ -141,7 +144,7 @@ export function Navigation({
   // Delete session mutation
   const deleteSessionMutation = useDeleteSessionMutation({
     onSuccess: () => {
-      toast.success("Conversation deleted successfully");
+      toast.success(t("deleted"));
 
       // If we deleted the current conversation, select another one
       if (
@@ -172,7 +175,7 @@ export function Navigation({
       setConversationToDelete(null);
     },
     onError: (error) => {
-      toast.error(`Failed to delete conversation: ${error.message}`);
+      toast.error(t("deleteFailed", { error: error.message }));
     },
   });
 
@@ -181,10 +184,13 @@ export function Navigation({
       const deletedSet = new Set(res.deleted);
 
       if (res.failed.length == 0) {
-        toast.success(`${res.deleted.length} conversations deleted`);
+        toast.success(t("bulkDeleted", { count: res.deleted.length }));
       } else {
         toast.success(
-          `${res.deleted.length} deleted, ${res.failed.length} couldn't be removed`,
+          t("bulkPartial", {
+            deleted: res.deleted.length,
+            failed: res.failed.length,
+          }),
         );
       }
 
@@ -205,7 +211,7 @@ export function Navigation({
       selection.exit();
     },
     onError: (error) => {
-      toast.error(`Failed to delete conversations: ${error.message}`);
+      toast.error(t("bulkDeleteFailed", { error: error.message }));
     },
   });
 
@@ -261,14 +267,14 @@ export function Navigation({
   const { can, canAny } = usePermissions();
   const allRoutes = [
     {
-      label: "Chat",
+      label: t("routes.chat"),
       icon: MessageSquare,
       href: "/chat",
       active: pathname === "/" || pathname.startsWith("/chat"),
       visible: can("chat:use"),
     },
     {
-      label: "Knowledge",
+      label: t("routes.knowledge"),
       icon: Library,
       href: "/knowledge",
       active: pathname.startsWith("/knowledge"),
@@ -279,7 +285,7 @@ export function Navigation({
       ]),
     },
     {
-      label: "Settings",
+      label: t("routes.settings"),
       icon: Settings2,
       href: "/settings",
       active: pathname.startsWith("/settings"),
@@ -428,7 +434,7 @@ export function Navigation({
                     {tabContent}
                   </Link>
                 )}
-                {route.label === "Settings" && (
+                {route.href === "/settings" && (
                   <div className="my-2 border-t border-border" />
                 )}
               </div>
@@ -451,7 +457,7 @@ export function Navigation({
           <div className="shrink-0">
             <div className="flex items-center justify-between mb-3 mx-3">
               <h3 className="text-xs font-medium text-muted-foreground">
-                Conversations
+                {t("conversations")}
               </h3>
               <div className="flex items-center gap-1">
                 {!selection.isSelecting && (
@@ -460,7 +466,7 @@ export function Navigation({
                     className="p-1 hover:bg-accent rounded"
                     data-testid="new-conversation-button"
                     onClick={handleNewConversation}
-                    title="Start new conversation"
+                    title={t("newConversation")}
                     disabled={loading}
                   >
                     <Plus
@@ -481,7 +487,7 @@ export function Navigation({
                     selection.isSelecting ? selection.exit() : selection.enter()
                   }
                 >
-                  {selection.isSelecting ? "Cancel" : "Select"}
+                  {selection.isSelecting ? tCommon("cancel") : t("select")}
                 </button>
               </div>
             </div>
@@ -509,7 +515,7 @@ export function Navigation({
                   !isConversationsLoading &&
                   !placeholderConversation ? (
                     <div className="text-mmd text-muted-foreground py-2 pl-3">
-                      No conversations yet
+                      {t("noConversations")}
                     </div>
                   ) : (
                     <>
@@ -568,7 +574,7 @@ export function Navigation({
                               <div className="flex items-center justify-between">
                                 <div className="flex-1 min-w-0">
                                   <div className="text-sm font-medium text-foreground truncate">
-                                    New chat...
+                                    {t("newChat")}
                                   </div>
                                 </div>
                               </div>
@@ -581,15 +587,15 @@ export function Navigation({
                           <label className="flex items-center gap-2 cursor-pointer font-bold">
                             <input
                               type="checkbox"
-                              aria-label="Select all conversations"
+                              aria-label={t("selectAll")}
                               data-testid="chat-select-all"
                               checked={selection.isAllSelected(allIds)}
                               onChange={() => selection.toggleAll(allIds)}
                             />
-                            Select all
+                            {t("selectAllLabel")}
                           </label>
                           <span className="text-muted-foreground/50 text-xs">
-                            {conversations.length} chats
+                            {t("chatCount", { count: conversations.length })}
                           </span>
                         </div>
                       )}
@@ -626,7 +632,9 @@ export function Navigation({
                               {selection.isSelecting && (
                                 <input
                                   type="checkbox"
-                                  aria-label={`Select ${conversation.title}`}
+                                  aria-label={t("selectConversation", {
+                                    title: conversation.title,
+                                  })}
                                   data-testid={`chat-select-${conversation.response_id}`}
                                   checked={selection.selectedIds.has(
                                     conversation.response_id,
@@ -666,7 +674,7 @@ export function Navigation({
                                 >
                                   <div
                                     className="opacity-0 group-hover:opacity-100 data-[state=open]:opacity-100 data-[state=open]:text-foreground transition-opacity p-1 hover:bg-accent rounded text-muted-foreground hover:text-foreground ml-2 shrink-0 cursor-pointer"
-                                    title="More options"
+                                    title={t("moreOptions")}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                     }}
@@ -691,7 +699,7 @@ export function Navigation({
                                     className="cursor-pointer text-destructive focus:text-destructive"
                                   >
                                     <Trash2 className="mr-2 h-4 w-4" />
-                                    Delete conversation
+                                    {t("deleteConversation")}
                                   </DropdownMenuItem>
                                 </DropdownMenuContent>
                               </DropdownMenu>
@@ -708,7 +716,7 @@ export function Navigation({
               <div className="shrink-0 mt-4">
                 <div className="flex items-center justify-between mb-3 mx-3">
                   <h3 className="text-xs font-medium text-muted-foreground">
-                    Files
+                    {t("files")}
                   </h3>
                 </div>
                 <div className="overflow-y-auto scrollbar-hide space-y-1">
@@ -729,8 +737,8 @@ export function Navigation({
           {selection.isSelecting && (
             <div className="shrink-0 py-3 border-t mx-3">
               <div className="flex items-center justify-between pb-1 text-xs text-muted-foreground">
-                <span>{selection.count} selected</span>
-                <span>of {conversations.length}</span>
+                <span>{t("selectedCount", { count: selection.count })}</span>
+                <span>{t("ofTotal", { total: conversations.length })}</span>
               </div>
               <div className="pt-1 pb-3 w-full">
                 <BulkDeleteButton

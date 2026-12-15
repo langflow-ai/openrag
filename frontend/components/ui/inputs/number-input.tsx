@@ -1,4 +1,5 @@
 import { Minus, Plus } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { LabelWrapper } from "@/components/label-wrapper";
 import { Button } from "../button";
 import { Input } from "../input";
@@ -24,6 +25,7 @@ export const NumberInput = ({
   disabled,
   unit,
 }: NumberInputProps) => {
+  const t = useTranslations("app.numberInput");
   return (
     <LabelWrapper id={id} label={label}>
       <div className="relative">
@@ -48,7 +50,7 @@ export const NumberInput = ({
             </span>
             <div className="flex flex-col mt-[2px] mb-[2px]">
               <Button
-                aria-label={`Increase ${label} value`}
+                aria-label={t("increase", { label })}
                 className="h-5 rounded-l-none rounded-br-none border-input border-t-transparent border-r-transparent border-b-[0.5px] hover:border-t-[.5px] hover:border-foreground"
                 variant="outline"
                 size="iconSm"
@@ -60,7 +62,7 @@ export const NumberInput = ({
                 />
               </Button>
               <Button
-                aria-label={`Decrease ${label} value`}
+                aria-label={t("decrease", { label })}
                 className="h-5 rounded-l-none rounded-tr-none border-input border-b-transparent border-r-transparent hover:border-b hover:border-b-[.5px] hover:border-foreground"
                 variant="outline"
                 size="iconSm"

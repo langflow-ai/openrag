@@ -1,6 +1,7 @@
 "use client";
 
 import { EvCharger } from "lucide-react";
+import { useTranslations } from "next-intl";
 import type { ComponentState } from "@/app/api/queries/useConsoleStatusQuery";
 import { useNarrowLayout } from "@/hooks/use-narrow-layout";
 import { statusTokens } from "@/lib/status-utils";
@@ -17,6 +18,7 @@ export function ConsoleStatusButton({
   isOpen,
   overallStatus,
 }: ConsoleStatusButtonProps) {
+  const t = useTranslations("app.consoleStatus");
   const isNarrow = useNarrowLayout();
 
   return (
@@ -27,7 +29,7 @@ export function ConsoleStatusButton({
       aria-expanded={isOpen}
       aria-controls="console-status-panel"
       aria-haspopup="dialog"
-      aria-label="Console Status"
+      aria-label={t("title")}
       className={cn(
         "relative flex items-center gap-2 rounded-lg transition-colors",
         isNarrow
@@ -40,7 +42,7 @@ export function ConsoleStatusButton({
         size={isNarrow ? 16 : 14}
         className="shrink-0 text-muted-foreground"
       />
-      {!isNarrow && <span>Console Status</span>}
+      {!isNarrow && <span>{t("title")}</span>}
       {overallStatus &&
         (isNarrow ? (
           /* Narrow: top-right corner dot, matching the bell */

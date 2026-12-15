@@ -1,5 +1,6 @@
 "use client";
 
+import { useTranslations } from "next-intl";
 import { useEffect } from "react";
 import { isChunkLoadError } from "@/lib/utils";
 
@@ -10,6 +11,7 @@ export default function ErrorPage({
   error: Error & { digest?: string };
   reset: () => void;
 }) {
+  const t = useTranslations("app.error");
   useEffect(() => {
     console.error("Application error:", error);
   }, [error]);
@@ -18,16 +20,11 @@ export default function ErrorPage({
     return (
       <div className="min-h-screen flex items-center justify-center bg-background">
         <div className="flex flex-col items-center gap-4 text-center max-w-md px-4">
-          <h2 className="text-xl font-semibold">Application loading error</h2>
-          <p className="text-muted-foreground">
-            Some application resources failed to load. This can occur due to a
-            bad / slow Internet connection, the application server not being
-            fully initialized, or the browser cache containing old code chunk
-            references.
-          </p>
+          <h2 className="text-xl font-semibold">{t("chunkLoadTitle")}</h2>
+          <p className="text-muted-foreground">{t("chunkLoadDescription")}</p>
           {error.digest && (
             <p className="text-xs text-muted-foreground/60">
-              Error ID: {error.digest}
+              {t("errorId", { digest: error.digest })}
             </p>
           )}
           <button
@@ -35,7 +32,7 @@ export default function ErrorPage({
             onClick={() => window.location.reload()}
             className="px-4 py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90"
           >
-            Reload Page
+            {t("reload")}
           </button>
         </div>
       </div>
@@ -45,14 +42,11 @@ export default function ErrorPage({
   return (
     <div className="min-h-screen flex items-center justify-center bg-background">
       <div className="flex flex-col items-center gap-4 text-center max-w-md px-4">
-        <h2 className="text-xl font-semibold">Component rendering error</h2>
-        <p className="text-muted-foreground">
-          An unexpected component error occurred. See JavaScript Console for
-          further details.
-        </p>
+        <h2 className="text-xl font-semibold">{t("renderTitle")}</h2>
+        <p className="text-muted-foreground">{t("renderDescription")}</p>
         {error.digest && (
           <p className="text-xs text-muted-foreground/60">
-            Error ID: {error.digest}
+            {t("errorId", { digest: error.digest })}
           </p>
         )}
         <button
@@ -60,7 +54,7 @@ export default function ErrorPage({
           onClick={() => reset()}
           className="px-4 py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90"
         >
-          Reset Component
+          {t("reset")}
         </button>
       </div>
     </div>

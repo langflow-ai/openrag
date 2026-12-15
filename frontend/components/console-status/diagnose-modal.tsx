@@ -1,6 +1,7 @@
 "use client";
 
 import { Wrench } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { useComponentDiagnoseQuery } from "@/app/api/queries/useComponentActions";
 import {
   Dialog,
@@ -22,6 +23,7 @@ export function ComponentDiagnoseModal({
   open,
   onOpenChange,
 }: ComponentDiagnoseModalProps) {
+  const t = useTranslations("app.consoleStatus.diagnose");
   const { data, isLoading, isError, error } = useComponentDiagnoseQuery(
     open ? component : null,
   );
@@ -32,7 +34,7 @@ export function ComponentDiagnoseModal({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-sm font-semibold">
             <Wrench size={14} className="text-zinc-400" />
-            {displayName} — Debug
+            {t("title", { name: displayName })}
           </DialogTitle>
         </DialogHeader>
 
@@ -40,7 +42,7 @@ export function ComponentDiagnoseModal({
           <div className="h-24 rounded bg-zinc-800/60 animate-pulse" />
         ) : isError ? (
           <p className="text-sm text-red-400">
-            {error instanceof Error ? error.message : "Failed to diagnose."}
+            {error instanceof Error ? error.message : t("failed")}
           </p>
         ) : data ? (
           <div className="space-y-3 text-sm">
@@ -48,7 +50,7 @@ export function ComponentDiagnoseModal({
             {data.likely_cause && (
               <div>
                 <p className="text-xxs uppercase tracking-wide text-zinc-500">
-                  Likely cause
+                  {t("likelyCause")}
                 </p>
                 <p className="text-zinc-300 mt-0.5">{data.likely_cause}</p>
               </div>
@@ -56,7 +58,7 @@ export function ComponentDiagnoseModal({
             {data.remediation.length > 0 && (
               <div>
                 <p className="text-xxs uppercase tracking-wide text-zinc-500">
-                  How to fix
+                  {t("howToFix")}
                 </p>
                 <ul className="mt-1 space-y-1 list-disc list-inside text-zinc-300">
                   {data.remediation.map((step) => (
@@ -67,7 +69,10 @@ export function ComponentDiagnoseModal({
             )}
             {data.target && (
               <p className="text-xxs text-zinc-500">
-                Endpoint: <span className="font-mono">{data.target}</span>
+                {t.rich("endpoint", {
+                  target: data.target,
+                  code: (chunks) => <span className="font-mono">{chunks}</span>,
+                })}
               </p>
             )}
             {data.last_error && (
