@@ -3,7 +3,7 @@ import mimetypes
 import os
 import time
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from config.settings import clients, get_embedding_model, get_index_name, get_openrag_config
 from observability.spans import trace_root, trace_span
@@ -73,7 +73,10 @@ def _prompt_tokens(response: Any) -> int:
 # it is shared and the user lacks knowledge:delete:anonymous. It gets its own
 # reason, so the user is told why the update did not apply instead of "already
 # exists".
-DUPLICATE_SKIP_ACTIONS = ("skip", "skip_in_flight", "skip_not_replaceable")
+DuplicateSkipAction = Literal["skip", "skip_in_flight", "skip_not_replaceable"]
+DuplicateAction = Literal["proceed", "replaced", DuplicateSkipAction]
+# Derived from the type, so the runtime check and the type cannot drift apart.
+DUPLICATE_SKIP_ACTIONS: tuple[DuplicateSkipAction, ...] = get_args(DuplicateSkipAction)
 DUPLICATE_NOT_REPLACEABLE_WARNING = (
     "A document with this name already exists, and you don't have permission to replace it."
 )
@@ -323,7 +326,7 @@ class TaskProcessor:
         shared: bool = False,
         claim_holder: str | None = None,
         file_task: FileTask | None = None,
-    ) -> Literal["proceed", "skip", "skip_in_flight", "skip_not_replaceable", "replaced"]:
+    ) -> DuplicateAction:
         """Single duplicate-filename policy shared by every processor.
 
         Checks whether a document with this filename (or one of its aliases)
@@ -437,7 +440,7 @@ class TaskProcessor:
         self,
         upload_task: UploadTask,
         file_task: FileTask,
-        action: str = "skip",
+        action: DuplicateSkipAction,
     ) -> None:
         """Uniform terminal state for a duplicate that was not replaced:
         SKIPPED, counted toward successful files, with a warning the task view

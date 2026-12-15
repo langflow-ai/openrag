@@ -534,3 +534,15 @@ def test_mark_duplicate_skipped_keeps_the_duplicate_filename_reason(action):
 
     assert file_task.result["reason"] == "duplicate_filename"
     assert file_task.result["warning"] == DUPLICATE_FILENAME_WARNING
+
+
+def test_duplicate_skip_actions_match_the_skip_action_type():
+    """DUPLICATE_SKIP_ACTIONS is derived from DuplicateSkipAction, so a new skip
+    action added to the type is also one every processor finishes as a skip."""
+    from typing import get_args
+
+    from models.processors import DuplicateAction, DuplicateSkipAction
+
+    assert DUPLICATE_SKIP_ACTIONS == ("skip", "skip_in_flight", "skip_not_replaceable")
+    assert set(DUPLICATE_SKIP_ACTIONS) == set(get_args(DuplicateSkipAction))
+    assert set(get_args(DuplicateAction)) == {"proceed", "replaced", *DUPLICATE_SKIP_ACTIONS}
