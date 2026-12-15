@@ -168,7 +168,10 @@ describe("ChunksPage — highlight wiring", () => {
  * The query aggregates these onto the File object, making them visible in the
  * detail panel when chunkCount > 0.
  */
-function searchHandler(chunkOverrides: Partial<ChunkResult>) {
+function searchHandler(
+  chunkOverrides: Partial<ChunkResult>,
+  sharePointGroupMemberDetailsEnabled?: boolean,
+) {
   const baseChunk: ChunkResult = {
     filename: "access-test.pdf",
     mimetype: "application/pdf",
@@ -181,6 +184,8 @@ function searchHandler(chunkOverrides: Partial<ChunkResult>) {
     HttpResponse.json({
       results: [{ ...baseChunk, ...chunkOverrides }],
       warnings: [],
+      sharepoint_group_member_details_enabled:
+        sharePointGroupMemberDetailsEnabled,
     }),
   );
 }
@@ -272,28 +277,39 @@ describe("ChunksPage — access-control sections", () => {
 
   const members = "g:sp:farm:members";
   const finance = "g:sp:farm:finance";
+  const engineering = "g:sp:farm:engineering";
   // Alice: direct and via Members; Bob: via Members only; Carol: a label with
   // no direct/via (written before grants were recorded); finance: an AD group
-  // with no listed members.
-  const serveGroupedFile = () => {
+  // with no listed members; engineering: a group with no label at all.
+  const serveGroupedFile = ({
+    enabled,
+    memberLabelsRecorded = true,
+    connectorType = "sharepoint_onprem",
+  }: {
+    enabled?: boolean;
+    memberLabelsRecorded?: boolean;
+    connectorType?: string;
+  } = {}) => {
     setMockLocation({
       pathname: "/knowledge/chunks",
       searchParams: { filename: "access-test.pdf" },
     });
-    const handler = searchHandler({
+    const file: Partial<ChunkResult> = {
       filename: "access-test.pdf",
+      connector_type: connectorType,
       allowed_users: [
         "alice@corp.example",
         "bob@corp.example",
         "carol@corp.example",
       ],
-      allowed_groups: [members, finance],
+      allowed_groups: [members, finance, engineering],
       allowed_principals: [
         "u:sp:farm:alice",
         "u:sp:farm:bob",
         "u:sp:farm:carol",
         members,
         finance,
+        engineering,
       ],
       allowed_principal_labels: [
         {
@@ -315,16 +331,20 @@ describe("ChunksPage — access-control sections", () => {
           display_name: "Alice",
           email: "alice@corp.example",
           direct: true,
-          via: [members],
+          via: memberLabelsRecorded ? [members] : undefined,
         },
-        {
-          principal: "u:sp:farm:bob",
-          kind: "user",
-          display_name: "Bob",
-          email: "bob@corp.example",
-          direct: false,
-          via: [members],
-        },
+        ...(memberLabelsRecorded
+          ? [
+              {
+                principal: "u:sp:farm:bob",
+                kind: "user",
+                display_name: "Bob",
+                email: "bob@corp.example",
+                direct: false,
+                via: [members],
+              },
+            ]
+          : []),
         {
           principal: "u:sp:farm:carol",
           kind: "user",
@@ -332,16 +352,119 @@ describe("ChunksPage — access-control sections", () => {
           email: "carol@corp.example",
         },
       ],
-    });
+    };
     renderWithProviders(<ProtectedChunksPage />, {
       providers: ["tooltip", "auth", "knowledgeFilter"],
       auth: authPresets.admin,
-      handlers: [handler],
+      handlers: [searchHandler(file, enabled)],
     });
   };
 
+  it.each([
+    undefined,
+    false,
+  ])("shows only direct grants with member details = %s", async (enabled) => {
+    serveGroupedFile({ enabled });
+
+    await screen.findByText("Direct access", {}, { timeout: 5000 });
+    expect(screen.getByText("Alice")).toBeTruthy();
+    expect(screen.getByText("Alpha Members")).toBeTruthy();
+    expect(screen.getByText("CORP\\finance")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Alpha Members/ })).toBeNull();
+    expect(screen.queryByText(/bob|carol/i)).toBeNull();
+    expect(screen.queryByText(engineering)).toBeNull();
+    expect(screen.queryByText("no members listed")).toBeNull();
+  });
+
+  it("shows only group names for a file indexed before grants were recorded", async () => {
+    setMockLocation({
+      pathname: "/knowledge/chunks",
+      searchParams: { filename: "access-test.pdf" },
+    });
+    // No label has direct/via: Alice may be a direct grant or a member.
+    renderWithProviders(<ProtectedChunksPage />, {
+      providers: ["tooltip", "auth", "knowledgeFilter"],
+      auth: authPresets.admin,
+      handlers: [
+        searchHandler({
+          filename: "access-test.pdf",
+          connector_type: "sharepoint_onprem",
+          allowed_users: ["alice@corp.example", "bob@corp.example"],
+          allowed_groups: [members, finance],
+          allowed_principals: [
+            "u:sp:farm:alice",
+            "u:sp:farm:bob",
+            members,
+            finance,
+          ],
+          allowed_principal_labels: [
+            {
+              principal: members,
+              kind: "group",
+              display_name: "Alpha Members",
+              external_id: "7",
+            },
+            {
+              principal: "u:sp:farm:alice",
+              kind: "user",
+              display_name: "Alice",
+              email: "alice@corp.example",
+            },
+            {
+              principal: "u:sp:farm:bob",
+              kind: "user",
+              display_name: "Bob",
+              email: "bob@corp.example",
+            },
+          ],
+        }),
+      ],
+    });
+
+    await screen.findByText("Groups", {}, { timeout: 5000 });
+    expect(screen.getByText("Alpha Members")).toBeTruthy();
+    // An unlabelled group falls back to its canonical id.
+    expect(screen.getByText(finance)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Alpha Members/ })).toBeNull();
+    expect(screen.queryByText(/alice|bob/i)).toBeNull();
+    expect(screen.queryByText("Allowed users")).toBeNull();
+  });
+
+  it("does not show unlabelled members as direct after opting in before re-sync", async () => {
+    serveGroupedFile({ enabled: true, memberLabelsRecorded: false });
+
+    await screen.findByText("Direct access", {}, { timeout: 5000 });
+    expect(screen.getByText("Alice")).toBeTruthy();
+    expect(screen.getByText("Alpha Members")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Alpha Members/ })).toBeNull();
+    expect(screen.queryByText(/bob/i)).toBeNull();
+    // An unlabelled group may only have been reached through another group.
+    expect(screen.queryByText(engineering)).toBeNull();
+  });
+
+  it("lists unlabelled grants as direct access for other connectors", async () => {
+    serveGroupedFile({
+      enabled: false,
+      memberLabelsRecorded: false,
+      connectorType: "google_drive",
+    });
+
+    await screen.findByText("Direct access", {}, { timeout: 5000 });
+    // The SharePoint flag does not apply: the grouped view is used.
+    expect(screen.getByText("Alice")).toBeTruthy();
+    expect(screen.getByText("Carol")).toBeTruthy();
+    // Values no label explains are still access: shown as they are.
+    expect(screen.getByText("bob@corp.example")).toBeTruthy();
+    expect(screen.getByText("u:sp:farm:bob")).toBeTruthy();
+    // So is a group without a label: listed by its canonical id.
+    expect(screen.getByText(engineering)).toBeTruthy();
+    expect(screen.getByText("Alpha Members")).toBeTruthy();
+    expect(screen.getByText("CORP\\finance")).toBeTruthy();
+    expect(screen.getAllByText("no members listed")).toHaveLength(3);
+  });
+
   it("groups members under the group that granted them when labels say how", async () => {
-    serveGroupedFile();
+    serveGroupedFile({ enabled: true });
 
     await screen.findByText("Direct access", {}, { timeout: 5000 });
     expect(screen.queryByText("Allowed principals")).toBeNull();
@@ -364,7 +487,7 @@ describe("ChunksPage — access-control sections", () => {
 
   it("expands a group and explains a memberless group from the keyboard", async () => {
     const user = userEvent.setup();
-    serveGroupedFile();
+    serveGroupedFile({ enabled: true });
 
     const button = await screen.findByRole(
       "button",

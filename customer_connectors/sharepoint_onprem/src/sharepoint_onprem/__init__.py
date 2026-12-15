@@ -31,6 +31,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 import requests
 from requests_ntlm import HttpNtlmAuth
 
+from config.settings import is_sharepoint_group_member_details_enabled
 from connectors.base import BaseConnector, ConnectorDocument, DocumentACL
 from utils.group_acl import (
     acl_principal_label,
@@ -220,14 +221,17 @@ def _sharepoint_group_role(origin, site, group_id):
 class _AclBuilder:
     """Collects one file's readers in the host's canonical ACL vocabulary."""
 
-    def __init__(self, origin):
+    def __init__(self, origin, *, include_group_member_details=False):
         self._origin = origin
+        self._include_group_member_details = include_group_member_details
         self._users = []
         self._groups = []
         self._principals = []
         self._labels = []
 
     def _label(self, principal, kind, member, *, external_id, via=None):
+        if via is not None and not self._include_group_member_details:
+            return
         self._labels.append(
             acl_principal_label(
                 principal,
@@ -1145,7 +1149,10 @@ class SharePointOnPremConnector(BaseConnector):
         if level not in (_PUBLISHED, _DRAFT):
             raise ValueError("Unknown SharePoint file level")
         item = self._file_endpoint(path) + "/ListItemAllFields"
-        readers = _AclBuilder(self._approved_origin)
+        readers = _AclBuilder(
+            self._approved_origin,
+            include_group_member_details=is_sharepoint_group_member_details_enabled(),
+        )
         right = _VIEW_LIST_ITEMS
         if level != _PUBLISHED:
             library = self._json(
