@@ -61,7 +61,9 @@ describe("ConsoleStatusPanel", () => {
     for (const state of ["Healthy", "Unhealthy", "Degraded", "Unknown"]) {
       expect(screen.getAllByText(state).length).toBeGreaterThan(0);
     }
-    expect(screen.getByText(/^Last updated: /)).toBeInTheDocument();
+    expect(
+      screen.getByText(/^Last updated: \d{1,2}:\d{2}:\d{2}\s?[AP]M$/),
+    ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Refresh All" }),
     ).toBeInTheDocument();

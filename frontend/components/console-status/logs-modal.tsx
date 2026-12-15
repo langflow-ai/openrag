@@ -112,7 +112,10 @@ export function ComponentLogsModal({
                     {entry.level}
                   </span>
                   <span className="text-[10px] text-zinc-500 tabular-nums shrink-0">
-                    {format.dateTime(new Date(entry.timestamp), "time")}
+                    {format.dateTime(
+                      new Date(entry.timestamp),
+                      "timeWithSeconds",
+                    )}
                   </span>
                   <span className="text-xs text-zinc-200 break-all">
                     {entry.message}

@@ -16,13 +16,13 @@ function renderModal(response: () => Response) {
 }
 
 describe("ComponentLogsModal", () => {
-  it("lists entries with their time and a count", async () => {
+  it("lists entries with their time, to the second, and a count", async () => {
     renderModal(() =>
       HttpResponse.json({
         component: "backend",
         entries: [
           {
-            timestamp: "2026-01-10T15:04:00Z",
+            timestamp: "2026-01-10T15:04:27Z",
             level: "error",
             message: "Index missing",
             detail: "documents",
@@ -34,7 +34,7 @@ describe("ComponentLogsModal", () => {
     expect(screen.getByText("Backend — Logs")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Refresh" })).toBeInTheDocument();
     expect(await screen.findByText("Index missing")).toBeInTheDocument();
-    expect(screen.getByText("3:04 PM")).toBeInTheDocument();
+    expect(screen.getByText("3:04:27 PM")).toBeInTheDocument();
     expect(screen.getByText("1 entry (most recent 100)")).toBeInTheDocument();
   });
 

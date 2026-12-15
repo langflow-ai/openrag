@@ -120,7 +120,7 @@ export function ConsoleStatusPanel({
   const isRefreshing = isFetching || isProviderFetching;
   const lastUpdatedAt = Math.max(dataUpdatedAt, providerUpdatedAt);
   const lastUpdated = lastUpdatedAt
-    ? format.dateTime(new Date(lastUpdatedAt), "time")
+    ? format.dateTime(new Date(lastUpdatedAt), "timeWithSeconds")
     : null;
 
   const chromeBottom = useTopChromeBottom();

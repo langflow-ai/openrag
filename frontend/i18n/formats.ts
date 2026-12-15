@@ -20,5 +20,7 @@ export const formats = {
     },
     // 3:04 PM
     time: { hour: "numeric", minute: "2-digit" },
+    // 3:04:27 PM, for log entries and refresh times where seconds matter
+    timeWithSeconds: { hour: "numeric", minute: "2-digit", second: "2-digit" },
   },
 } satisfies Formats;
