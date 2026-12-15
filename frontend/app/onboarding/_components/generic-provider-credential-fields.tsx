@@ -1,3 +1,4 @@
+import { useTranslations } from "next-intl";
 import type { ReactNode } from "react";
 import { LabelInput } from "@/components/label-input";
 import type { CatalogCredentialField } from "@/components/models/catalog-models";
@@ -6,7 +7,6 @@ import {
   fieldsForKeys,
   ON_PREM_AUTH_GROUPS,
   type RhoaiSectionsOpen,
-  SECRET_REENTRY_HINT,
 } from "@/components/models/provider-credentials";
 import { RhoaiCredentialSections } from "@/components/models/rhoai-credential-sections";
 import {
@@ -41,6 +41,7 @@ export function GenericProviderCredentialFields({
   onOnPremAuthMethodChange: (method: string) => void;
   renderField: (field: CatalogCredentialField) => ReactNode;
 }) {
+  const t = useTranslations("onboarding");
   if (provider === "azure") {
     return (
       <>
@@ -54,10 +55,10 @@ export function GenericProviderCredentialFields({
           {AZURE_AUTH_GROUPS.map((group) => (
             <AccordionItem key={group.key} value={group.key}>
               <AccordionTrigger>
-                {group.label}
+                {t(`auth.${group.key}`)}
                 {group.key === "api_key" && (
                   <span className="ml-2 rounded bg-muted px-2 py-0.5 text-xs">
-                    Recommended
+                    {t("recommended")}
                   </span>
                 )}
               </AccordionTrigger>
@@ -69,7 +70,7 @@ export function GenericProviderCredentialFields({
         </Accordion>
         <Accordion type="single" collapsible className="space-y-2">
           <AccordionItem value="advanced">
-            <AccordionTrigger>Advanced settings</AccordionTrigger>
+            <AccordionTrigger>{t("advanced")}</AccordionTrigger>
             <AccordionContent className="space-y-4">
               {fieldsForKeys(fields, ["api_version"]).map(renderField)}
             </AccordionContent>
@@ -91,10 +92,10 @@ export function GenericProviderCredentialFields({
           {ON_PREM_AUTH_GROUPS.map((group) => (
             <AccordionItem key={group.key} value={group.key}>
               <AccordionTrigger>
-                {group.label}
+                {t(`auth.${group.key}`)}
                 {group.key === "username_api_key" && (
                   <span className="ml-2 rounded bg-muted px-2 py-0.5 text-xs">
-                    Recommended
+                    {t("recommended")}
                   </span>
                 )}
               </AccordionTrigger>
@@ -106,7 +107,7 @@ export function GenericProviderCredentialFields({
         </Accordion>
         <Accordion type="single" collapsible className="space-y-2">
           <AccordionItem value="advanced">
-            <AccordionTrigger>Advanced settings</AccordionTrigger>
+            <AccordionTrigger>{t("advanced")}</AccordionTrigger>
             <AccordionContent className="space-y-4">
               {fieldsForKeys(fields, [
                 "ssl_verify",
@@ -151,6 +152,7 @@ export function GenericCredentialInput({
   needsReentry: boolean;
   onChange: (value: string) => void;
 }) {
+  const t = useTranslations("onboarding");
   const isSecret =
     field.field_type === "password" || field.field_type === "textarea";
   const hasSaved = isSecret && hasSavedSecret;
@@ -162,17 +164,17 @@ export function GenericCredentialInput({
         id={id}
         type={field.field_type === "password" ? "password" : "text"}
         required={field.required && !hasSaved}
-        placeholder={hasSaved ? "•••••••••" : (field.placeholder ?? undefined)}
+        placeholder={
+          hasSaved ? t("savedMask") : (field.placeholder ?? undefined)
+        }
         value={value}
         onChange={(e) => onChange(e.target.value)}
       />
       {hasSaved && (
-        <p className="text-mmd text-muted-foreground">
-          A value is already saved. Leave this blank to keep it.
-        </p>
+        <p className="text-mmd text-muted-foreground">{t("keepSaved")}</p>
       )}
       {needsReentry && (
-        <p className="text-mmd text-muted-foreground">{SECRET_REENTRY_HINT}</p>
+        <p className="text-mmd text-muted-foreground">{t("reentryHint")}</p>
       )}
     </div>
   );

@@ -1,3 +1,4 @@
+import { useTranslations } from "next-intl";
 import type { Dispatch, SetStateAction } from "react";
 import { useState } from "react";
 import IBMLogo from "@/components/icons/ibm-logo";
@@ -32,6 +33,7 @@ export function IBMOnboarding({
   existingProjectId?: string;
   hasEnvApiKey?: boolean;
 }) {
+  const t = useTranslations("onboarding");
   const [endpoint, setEndpoint] = useState(
     alreadyConfigured
       ? ""
@@ -149,8 +151,8 @@ export function IBMOnboarding({
     <>
       <div className="space-y-4">
         <LabelWrapper
-          label="watsonx.ai API Endpoint"
-          helperText="Base URL of the API"
+          label={t("endpoint")}
+          helperText={t("endpointHelp")}
           id="api-endpoint"
           required
         >
@@ -163,22 +165,20 @@ export function IBMOnboarding({
                 alreadyConfigured || getFromEnv ? () => {} : setEndpoint
               }
               disabled={alreadyConfigured || getFromEnv}
-              searchPlaceholder="Search endpoint..."
+              searchPlaceholder={t("endpointSearch")}
               noOptionsPlaceholder={
-                alreadyConfigured
-                  ? "https://•••••••••••••••••••••••••••••••••••••••••"
-                  : "No endpoints available"
+                alreadyConfigured ? t("endpointMask") : t("noEndpoints")
               }
-              placeholder="Select endpoint..."
+              placeholder={t("selectEndpoint")}
             />
             {alreadyConfigured && (
               <p className="text-mmd text-muted-foreground">
-                Reusing endpoint from model provider selection.
+                {t("reuseEndpoint")}
               </p>
             )}
             {getFromEnv && !alreadyConfigured && (
               <p className="text-mmd text-muted-foreground">
-                Reusing endpoint from environment config.
+                {t("environmentEndpoint")}
               </p>
             )}
           </div>
@@ -186,12 +186,12 @@ export function IBMOnboarding({
 
         <div className="space-y-1">
           <LabelInput
-            label="watsonx Project ID"
-            helperText="Project ID for the model"
+            label={t("project")}
+            helperText={t("projectHelp")}
             id="project-id"
             required
             placeholder={
-              alreadyConfigured ? "••••••••••••••••••••••••" : "your-project-id"
+              alreadyConfigured ? t("projectMask") : t("projectExample")
             }
             value={projectId}
             onChange={(e) => setProjectId(e.target.value)}
@@ -199,19 +199,19 @@ export function IBMOnboarding({
           />
           {alreadyConfigured && (
             <p className="text-mmd text-muted-foreground">
-              Reusing project ID from model provider selection.
+              {t("reuseProject")}
             </p>
           )}
           {getFromEnv && !alreadyConfigured && (
             <p className="text-mmd text-muted-foreground">
-              Reusing project ID from environment config.
+              {t("environmentProject")}
             </p>
           )}
         </div>
         <LabelWrapper
-          label="Use environment watsonx API key"
+          label={t("watsonxEnvironment")}
           id="get-api-key"
-          description="Reuse the key from your environment config. Turn off to enter a different key."
+          description={t("reuseKey")}
           flex
         >
           <Tooltip>
@@ -226,28 +226,26 @@ export function IBMOnboarding({
               </div>
             </TooltipTrigger>
             {!hasEnvApiKey && !alreadyConfigured && (
-              <TooltipContent>
-                watsonx API key not detected in the environment.
-              </TooltipContent>
+              <TooltipContent>{t("watsonxMissing")}</TooltipContent>
             )}
           </Tooltip>
         </LabelWrapper>
         {!getFromEnv && !alreadyConfigured && (
           <div className="space-y-1">
             <LabelInput
-              label="watsonx API key"
-              helperText="API key to access watsonx.ai"
+              label={t("watsonxKey")}
+              helperText={t("watsonxHelp")}
               className={showModelsError ? "border-destructive!" : ""}
               id="api-key"
               type="password"
               required
-              placeholder="your-api-key"
+              placeholder={t("apiKeyExample")}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
             />
             {(isLoadingModels || isFetchingModels) && (
               <p className="text-mmd text-muted-foreground">
-                Validating API key...
+                {t("validating")}
               </p>
             )}
             {showModelsError && (
@@ -258,24 +256,24 @@ export function IBMOnboarding({
         {alreadyConfigured && (
           <div className="space-y-1">
             <LabelInput
-              label="watsonx API key"
-              helperText="API key to access watsonx.ai"
+              label={t("watsonxKey")}
+              helperText={t("watsonxHelp")}
               id="api-key"
               type="password"
               required
-              placeholder="•••••••••••••••••••••••••••••••••••••••••"
+              placeholder={t("keyMask")}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
               disabled={true}
             />
             <p className="text-mmd text-muted-foreground">
-              Reusing API key from model provider selection.
+              {t("reuseSelectedKey")}
             </p>
           </div>
         )}
         {getFromEnv && (isLoadingModels || isFetchingModels) && (
           <p className="text-mmd text-muted-foreground">
-            Validating configuration...
+            {t("validatingConfiguration")}
           </p>
         )}
         {getFromEnv && showModelsError && (

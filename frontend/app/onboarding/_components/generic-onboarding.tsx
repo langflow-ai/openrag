@@ -1,3 +1,4 @@
+import { useTranslations } from "next-intl";
 import {
   type Dispatch,
   type SetStateAction,
@@ -63,6 +64,7 @@ export function GenericOnboarding({
   providers?: SavedProvidersSnapshot;
   onCompletionBlockerChange?: (blocker: string | null) => void;
 }) {
+  const t = useTranslations("onboarding");
   const { data: catalog } = useGetModelCatalogQuery();
   const chrome = getProviderChrome(provider, displayName);
   const Logo = chrome.logo;
@@ -323,8 +325,9 @@ export function GenericOnboarding({
         )}
         {models.length === 0 && !discovers && (
           <p className="text-mmd text-muted-foreground">
-            {chrome.name} publishes no {isEmbedding ? "embedding" : "language"}{" "}
-            models in the catalogue. Pick a different provider for this step.
+            {t(isEmbedding ? "noEmbeddings" : "noLanguages", {
+              provider: chrome.name,
+            })}
           </p>
         )}
       </div>
@@ -332,7 +335,7 @@ export function GenericOnboarding({
         icon={<Logo className="w-4 h-4" />}
         searchPlaceholder={
           requiresExplicitModelSelection(provider)
-            ? "Search models or type Azure deployment name"
+            ? t("azureSearch")
             : undefined
         }
         languageModels={isEmbedding ? undefined : models}

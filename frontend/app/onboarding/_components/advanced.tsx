@@ -1,3 +1,4 @@
+import { useTranslations } from "next-intl";
 import { LabelWrapper } from "@/components/label-wrapper";
 import { ModelSelector } from "@/components/models/model-selector";
 
@@ -20,6 +21,7 @@ export function AdvancedOnboarding({
   setLanguageModel?: (model: string) => void;
   setEmbeddingModel?: (model: string) => void;
 }) {
+  const t = useTranslations("onboarding");
   const hasEmbeddingModels =
     embeddingModels !== undefined &&
     embeddingModel !== undefined &&
@@ -33,8 +35,8 @@ export function AdvancedOnboarding({
     <div className="space-y-6">
       {hasEmbeddingModels && (
         <LabelWrapper
-          label="Embedding model"
-          helperText="Model used for knowledge ingest and retrieval"
+          label={t("embeddingModel")}
+          helperText={t("embeddingHelp")}
           id="embedding-model"
           required={true}
         >
@@ -44,7 +46,7 @@ export function AdvancedOnboarding({
             previewLimit={5}
             searchPlaceholder={searchPlaceholder}
             data-testid="embedding-model-selector"
-            aria-label="Embedding model"
+            aria-label={t("embeddingModel")}
             icon={icon}
             value={embeddingModel}
             onValueChange={setEmbeddingModel}
@@ -53,8 +55,8 @@ export function AdvancedOnboarding({
       )}
       {hasLanguageModels && (
         <LabelWrapper
-          label="Language model"
-          helperText="Model used for chat"
+          label={t("languageModel")}
+          helperText={t("languageHelp")}
           id="embedding-model"
           required={true}
         >
@@ -64,7 +66,7 @@ export function AdvancedOnboarding({
             previewLimit={5}
             searchPlaceholder={searchPlaceholder}
             data-testid="language-model-selector"
-            aria-label="Language model"
+            aria-label={t("languageModel")}
             icon={icon}
             value={languageModel}
             onValueChange={setLanguageModel}
