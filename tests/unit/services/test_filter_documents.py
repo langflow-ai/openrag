@@ -411,3 +411,37 @@ async def test_a_repeated_add_with_the_condition_in_place_keeps_caches(install):
     await update_filter_documents("f1", "add", ["doc-a"], "user-1")
 
     assert not invalidations
+
+
+@pytest.mark.asyncio
+async def test_a_retry_that_raises_keeps_the_earlier_partial_write(install):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf")])
+    partial = {"total": 2, "updated": 1, "noops": 0, "version_conflicts": 1, "failures": []}
+    fake.forced = [partial, ConnectionError("connection reset")]
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert result["failed"] == ["doc-a"]
+    assert _labels_condition(fake) == [LABEL]
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [{"labels": ["important"]}, {"document_types": ["application/pdf"]}],
+)
+@pytest.mark.asyncio
+async def test_a_filter_scoped_since_the_check_is_not_widened(install, filters):
+    # Someone edited the filter between the endpoint's scope check and the
+    # condition write. Merging collection:f1 next to "important" would match
+    # every document labeled "important".
+    fake = _FakeOpenSearch(
+        [_chunk("doc-a", "a.pdf")], {"f1": {"query_data": json.dumps({"filters": filters})}}
+    )
+    install(fake)
+
+    with pytest.raises(CollectionConditionError) as excinfo:
+        await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert excinfo.value.result["updated"] == ["doc-a"]
+    assert fake.filter_updates == []

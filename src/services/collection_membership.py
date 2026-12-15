@@ -402,13 +402,19 @@ def _with_collection_condition(query_data: dict, label: str) -> dict | None:
 
 async def _ensure_filter_condition(
     os_client, filter_id: str
-) -> Literal["missing", "present", "written"]:
+) -> Literal["missing", "scoped", "present", "written"]:
     """Add ``labels: [collection:<id>]`` to the filter if it isn't there yet.
 
     Reads the current filter and writes back with its sequence number, so an
     edit made since the read is never overwritten: on a conflict it reloads
     and merges again. Returns ``"missing"`` if the filter no longer exists,
     ``"present"`` if it already had the condition, or ``"written"``.
+
+    Every version read is checked against ``filter_scope``: a filter edited
+    since the caller's own check to add another condition returns
+    ``"scoped"`` and is left unchanged. Merging the collection label next to,
+    say, ``labels: ["important"]`` would widen it to everything labeled
+    ``important``.
     """
     label = collection_label(filter_id)
     for attempt in range(1, _MAX_WRITE_ATTEMPTS + 1):
@@ -419,7 +425,16 @@ async def _ensure_filter_condition(
                 filter_id=filter_id,
             )
             return "missing"
-        updated = _with_collection_condition(_query_data(hit.get("_source") or {}), label)
+        source = hit.get("_source") or {}
+        scoped_by = filter_scope(source, own_label=label)
+        if scoped_by:
+            logger.warning(
+                "Knowledge filter gained other conditions; skipping collection condition",
+                filter_id=filter_id,
+                scoped_by=scoped_by,
+            )
+            return "scoped"
+        updated = _with_collection_condition(_query_data(source), label)
         if updated is None:
             return "present"
         try:
@@ -470,15 +485,25 @@ async def _update_chunk_labels(
     changed = 0
     conflicts = 0
     for attempt in range(1, _MAX_WRITE_ATTEMPTS + 1):
-        response = await os_client.update_by_query(
-            index=index_name,
-            body={
-                "query": query,
-                "script": {"lang": "painless", "source": script, "params": {"labels": labels}},
-            },
-            refresh=True,
-            conflicts="proceed",
-        )
+        try:
+            response = await os_client.update_by_query(
+                index=index_name,
+                body={
+                    "query": query,
+                    "script": {
+                        "lang": "painless",
+                        "source": script,
+                        "params": {"labels": labels},
+                    },
+                },
+                refresh=True,
+                conflicts="proceed",
+            )
+        except Exception as e:
+            # Keep what earlier passes wrote: the caller may need to act on it.
+            raise ChunkLabelError(
+                f"update_by_query failed: {e}", matched=matched or 0, changed=changed
+            ) from e
         response = response if isinstance(response, dict) else {}
         failures = response.get("failures") or []
         conflicts = response.get("version_conflicts") or 0
@@ -647,7 +672,8 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
     failed_conditions: set[str] = set()
     for filter_id in labeled_filters:
         try:
-            await _ensure_filter_condition(os_client, filter_id)
+            if await _ensure_filter_condition(os_client, filter_id) == "scoped":
+                failed_conditions.add(filter_id)
         except Exception as e:
             failed_conditions.add(filter_id)
             logger.error(
@@ -773,9 +799,11 @@ async def update_filter_documents(
                 raise CollectionConditionError(filter_id, result) from e
             # A repaired condition changes what the filter matches.
             wrote = wrote or condition == "written"
-            if condition == "missing":
-                # Deleted (or mid-PUT, which deletes and recreates it) since
-                # the access check, so it may come back without the condition.
+            if condition in ("missing", "scoped"):
+                # Since the access check it was deleted (or is mid-PUT, which
+                # deletes and recreates it, so it may come back without the
+                # condition), or it gained another condition. A retry gets a
+                # clear 404 or 400, or finishes the job.
                 raise CollectionConditionError(filter_id, result)
     finally:
         if wrote:

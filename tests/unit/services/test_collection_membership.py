@@ -696,15 +696,30 @@ def test_anonymous_user_also_owns_ownerless_chunks():
 @pytest.mark.asyncio
 async def test_wildcard_label_is_replaced_by_the_collection_label(monkeypatch):
     fake = _FakeOpenSearch(
-        {"f1": {"query_data": _query_data({"data_sources": ["*"], "labels": ["*", "team:a"]})}}
+        {"f1": {"query_data": _query_data({"data_sources": ["*"], "labels": ["*"]})}}
     )
     _install(monkeypatch, fake)
 
     await apply_collection_labels(_task(_file("a", TaskStatus.COMPLETED)), "user-1")
 
     saved = json.loads(fake.filters["f1"]["query_data"])
-    assert saved["filters"]["labels"] == ["team:a", "collection:f1"]
-    assert _strip_wildcards(saved["filters"])["labels"] == ["team:a", "collection:f1"]
+    assert saved["filters"]["labels"] == ["collection:f1"]
+    assert _strip_wildcards(saved["filters"])["labels"] == ["collection:f1"]
+
+
+@pytest.mark.asyncio
+async def test_wildcard_next_to_another_label_is_left_alone(monkeypatch):
+    # Dropping "*" would leave ["team:a", "collection:f1"], which matches
+    # everything labeled team:a, not only members.
+    original = _query_data({"data_sources": ["*"], "labels": ["*", "team:a"]})
+    fake = _FakeOpenSearch({"f1": {"query_data": original}})
+    _install(monkeypatch, fake)
+    ft = _file("a", TaskStatus.COMPLETED)
+
+    await apply_collection_labels(_task(ft), "user-1")
+
+    assert fake.filters["f1"]["query_data"] == original
+    assert "collection_warning" in ft.result
 
 
 @pytest.mark.asyncio
@@ -782,6 +797,22 @@ async def test_failed_condition_write_leaves_file_retryable_until_it_succeeds(mo
     assert fake.filters["f1"]["name"] == "new"
     assert saved["limit"] == 25
     assert saved["filters"]["labels"] == ["collection:f1"]
+
+
+@pytest.mark.asyncio
+async def test_filter_scoped_while_the_task_ran_gets_no_condition(monkeypatch):
+    # Edited after the request was accepted: merging the collection label next
+    # to "important" would widen the filter to everything labeled "important".
+    scoped = json.dumps({"filters": {"labels": ["important"]}})
+    fake = _FakeOpenSearch({"f1": {"query_data": scoped}})
+    _install(monkeypatch, fake)
+    ft = _file("a", TaskStatus.COMPLETED, document_id="doc-a")
+
+    await apply_collection_labels(_task(ft), "user-1")
+
+    assert fake.filter_updates == []
+    assert not ft.collection_labels_applied
+    assert "collection_warning" in ft.result
 
 
 # --- task completion order ---------------------------------------------------
