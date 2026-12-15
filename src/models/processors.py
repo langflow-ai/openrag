@@ -233,10 +233,18 @@ class TaskProcessor:
         opensearch_client,
         *,
         wait_for_visibility: bool = False,
+        on_error: Literal["assume_missing", "assume_exists"] = "assume_missing",
     ) -> bool:
         """
         Check if a document with the given filename already exists in OpenSearch.
         Returns True if any chunks with this filename exist.
+
+        ``on_error`` picks the answer when OpenSearch stays unreachable after
+        retries, as on ``check_document_exists``:
+          * ``"assume_missing"`` (duplicate gate): safer to reprocess than skip.
+          * ``"assume_exists"`` (the re-check after a replace deleted nothing):
+            "missing" would ingest the file next to a document the user may
+            not replace, so an inconclusive answer must keep the skip.
 
         When ``wait_for_visibility`` is True, an empty result is retried a few
         times with backoff before concluding the document is absent. This is for
@@ -279,7 +287,14 @@ class TaskProcessor:
                         error=str(e),
                         attempt=attempt + 1,
                     )
-                    # On final failure, assume document doesn't exist (safer to reprocess than skip)
+                    if on_error == "assume_exists":
+                        logger.warning(
+                            "Filename check inconclusive due to connection issues; "
+                            "assuming the filename exists",
+                            filename=filename,
+                        )
+                        return True
+                    # Safer to reprocess than skip for the duplicate gate.
                     logger.warning(
                         "Assuming filename doesn't exist due to connection issues",
                         filename=filename,
@@ -314,7 +329,9 @@ class TaskProcessor:
         Checks whether a document with this filename (or one of its aliases)
         is already indexed and applies the caller's replace decision:
 
-          * ``"proceed"``  — no duplicate; continue ingestion.
+          * ``"proceed"``  — no duplicate; continue ingestion. Also returned
+                             when a replace deleted nothing because the
+                             document disappeared in the meantime.
           * ``"skip"``     — a document with this name is indexed and
                              ``replace`` is False; the caller should finish via
                              ``mark_duplicate_skipped``.
@@ -324,9 +341,10 @@ class TaskProcessor:
                              caller must not treat it as a statement about what
                              is in the index (see ``_reconcile_shared_owner``).
           * ``"skip_not_replaceable"`` — duplicate and ``replace`` is True,
-                             but the delete matched none of its chunks: they
-                             belong to another user, or are shared and
-                             ``allow_anonymous_delete`` is False. Finishes via
+                             but the delete matched none of its chunks and the
+                             document is still there: it belongs to another
+                             user, or is shared and ``allow_anonymous_delete``
+                             is False. Finishes via
                              ``mark_duplicate_skipped`` with its own reason.
           * ``"replaced"`` — duplicate and ``replace`` is True; the existing
                              chunks were deleted and the index refreshed, so
@@ -371,13 +389,27 @@ class TaskProcessor:
             allow_anonymous_delete=allow_anonymous_delete,
         )
         if deleted == 0:
-            # The existence check above is owner-agnostic (it sees whatever DLS
-            # shows this user), but the delete is limited to what the user may
-            # replace. Zero means the indexed document is outside that scope.
+            # Zero has two causes. The document can vanish between the existence
+            # check and the delete (a concurrent DELETE /documents takes no
+            # filename claim); then there is nothing left to replace, and
+            # ingesting it as new is the replace the user asked for. Otherwise
+            # it is still there and outside what this user may delete: the
+            # existence check is owner-agnostic (it sees whatever DLS shows),
+            # the delete is not.
+            if not await self.check_filename_exists(
+                filename, opensearch_client, on_error="assume_exists"
+            ):
+                logger.info(
+                    "Existing document disappeared before it could be replaced; "
+                    "ingesting the file as new",
+                    filename=filename,
+                )
+                return "proceed"
             logger.warning(
-                "Failed to replace the existing document. Error: it is owned by "
-                "another user, or is shared and the user may not delete shared "
-                "documents; skipping the file.",
+                "Failed to replace the existing document. Error: it is outside the "
+                "user's replace scope (owned by another user, shared without "
+                "knowledge:delete:anonymous, or no owner id to scope by); "
+                "skipping the file.",
                 filename=filename,
                 owner_user_id=owner_user_id,
                 shared=shared,

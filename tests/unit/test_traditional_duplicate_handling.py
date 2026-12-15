@@ -177,6 +177,59 @@ async def test_resolve_duplicate_skips_when_delete_removes_nothing():
     assert result == "skip_not_replaceable"
     assert result in DUPLICATE_SKIP_ACTIONS
     processor.delete_document_by_filename.assert_awaited_once()
+    # The document is re-checked before blaming permissions, and an
+    # inconclusive re-check must keep the skip.
+    assert processor.check_filename_exists.await_count == 2
+    assert processor.check_filename_exists.await_args.kwargs["on_error"] == "assume_exists"
+
+
+@pytest.mark.asyncio
+async def test_resolve_duplicate_proceeds_when_document_vanished_before_delete():
+    """A document deleted between the existence check and the replace-delete
+    (e.g. a concurrent DELETE /documents) leaves nothing to replace. That is
+    not a permission problem: ingest the file as new."""
+    from models.processors import TaskProcessor
+
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(side_effect=[True, False])
+    processor.delete_document_by_filename = AsyncMock(return_value=0)
+
+    result = await processor.resolve_duplicate_filename(
+        "report.pdf",
+        AsyncMock(),
+        replace=True,
+        owner_user_id="user-123",
+        allow_anonymous_delete=False,
+    )
+
+    assert result == "proceed"
+    assert result not in DUPLICATE_SKIP_ACTIONS
+    processor.delete_document_by_filename.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("on_error", "expected"), [("assume_missing", False), ("assume_exists", True)]
+)
+async def test_check_filename_exists_on_error_picks_the_inconclusive_answer(
+    monkeypatch, on_error, expected
+):
+    """When OpenSearch stays unreachable, the duplicate gate assumes missing
+    (reprocess rather than skip), while the post-zero-delete re-check assumes
+    the document is still there so it never ingests beside someone else's."""
+    from models.processors import TaskProcessor
+
+    monkeypatch.setattr(
+        "utils.opensearch_filenames.find_existing_filenames",
+        AsyncMock(side_effect=TimeoutError("opensearch down")),
+    )
+    monkeypatch.setattr("models.processors.asyncio.sleep", AsyncMock())
+
+    result = await TaskProcessor().check_filename_exists(
+        "report.pdf", AsyncMock(), on_error=on_error
+    )
+
+    assert result is expected
 
 
 @pytest.mark.asyncio
