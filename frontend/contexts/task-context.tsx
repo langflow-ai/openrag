@@ -617,6 +617,18 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
             });
           }
 
+          // A requested overwrite that was refused leaves the existing document
+          // as it was. Every description that can coexist with one names it, so
+          // a mixed outcome never hides it.
+          const notReplacedPart =
+            notReplaceableFiles > 0
+              ? `${notReplaceableFiles} file${
+                  notReplaceableFiles !== 1 ? "s" : ""
+                } not replaced — you may not have permission to replace the existing document${
+                  notReplaceableFiles !== 1 ? "s" : ""
+                }`
+              : null;
+
           let description = "";
           if (failedFiles > 0) {
             if (allFailuresAreCancellations) {
@@ -630,7 +642,10 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
                 failedFiles !== 1 ? "s" : ""
               } failed`;
             }
-          } else if (notReplaceableFiles > 0) {
+            if (notReplacedPart) {
+              description = `${description}, ${notReplacedPart}`;
+            }
+          } else if (notReplacedPart) {
             // A requested overwrite was refused: the existing document stays as
             // it was, so this must not read as a successful upload.
             const parts: string[] = [];
@@ -648,13 +663,7 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
                 } skipped (duplicate content)`,
               );
             }
-            parts.push(
-              `${notReplaceableFiles} file${
-                notReplaceableFiles !== 1 ? "s" : ""
-              } not replaced — you may not have permission to replace the existing document${
-                notReplaceableFiles !== 1 ? "s" : ""
-              }`,
-            );
+            parts.push(notReplacedPart);
             description = parts.join(", ");
           } else if (duplicateFiles > 0 && successfulFiles === 0) {
             // All files were duplicate-skipped — no new content was indexed.
@@ -687,12 +696,9 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
                 description: getTaskFailureToastDescription(currentTask),
                 action: toastAction,
               });
-            } else if (allFailuresAreCancellations && failedFiles > 0) {
-              toast.info("File ingestion cancelled", {
-                description,
-                action: toastAction,
-              });
-            } else if (notReplaceableFiles > 0 && failedFiles === 0) {
+            } else if (notReplaceableFiles > 0) {
+              // Ahead of the cancelled and success toasts: a refusal next to
+              // cancelled or failed files must still not read as a clean run.
               toast.warning(
                 notReplaceableFiles === 1
                   ? "Existing document not replaced"
@@ -702,6 +708,11 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
                   action: toastAction,
                 },
               );
+            } else if (allFailuresAreCancellations && failedFiles > 0) {
+              toast.info("File ingestion cancelled", {
+                description,
+                action: toastAction,
+              });
             } else if (
               duplicateFiles > 0 &&
               successfulFiles === 0 &&

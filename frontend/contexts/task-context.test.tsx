@@ -603,6 +603,7 @@ describe("TaskProvider — skipped files (duplicate detection)", () => {
     name: string;
     files: NonNullable<Task["files"]>;
     successful_files: number;
+    failed_files?: number;
     title: string;
     description: string;
   }> = [
@@ -650,6 +651,47 @@ describe("TaskProvider — skipped files (duplicate detection)", () => {
       description:
         "1 file uploaded successfully, 1 file skipped (duplicate content), 2 files not replaced — you may not have permission to replace the existing documents",
     },
+    {
+      // r4938157142: the failure branch used to drop the refusal and fall
+      // through to "Task completed".
+      name: "one file uploaded, one refused, one failed",
+      files: {
+        "new.pdf": { status: "completed", error: "" },
+        "theirs.pdf": {
+          status: "skipped",
+          error: "",
+          result: { reason: "duplicate_not_replaceable" },
+        },
+        "broken.pdf": { status: "failed", error: "Docling conversion failed" },
+      },
+      // 1 real + 1 skipped.
+      successful_files: 2,
+      failed_files: 1,
+      title: "Existing document not replaced",
+      description:
+        "1 file uploaded successfully, 1 file failed, 1 file not replaced — you may not have permission to replace the existing document",
+    },
+    {
+      // The refusal outranks the "cancelled" info toast.
+      name: "one file refused, one cancelled",
+      files: {
+        "theirs.pdf": {
+          status: "skipped",
+          error: "",
+          result: { reason: "duplicate_not_replaceable" },
+        },
+        "stopped.pdf": {
+          status: "failed",
+          error: "File cancelled by user",
+          failure_phase: "cancelled",
+        },
+      },
+      successful_files: 1,
+      failed_files: 1,
+      title: "Existing document not replaced",
+      description:
+        "1 file cancelled, 1 file not replaced — you may not have permission to replace the existing document",
+    },
   ];
 
   it.each(
@@ -657,6 +699,7 @@ describe("TaskProvider — skipped files (duplicate detection)", () => {
   )("emits a warning toast, not 'Task completed', when $name", async ({
     files,
     successful_files,
+    failed_files = 0,
     title,
     description,
   }) => {
@@ -680,7 +723,7 @@ describe("TaskProvider — skipped files (duplicate detection)", () => {
       ...runningTask,
       status: "completed",
       successful_files,
-      failed_files: 0,
+      failed_files,
       files,
     };
 
@@ -704,6 +747,8 @@ describe("TaskProvider — skipped files (duplicate detection)", () => {
       { timeout: 5000 },
     );
     expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
   });
 
   it("keeps skipped file overlays in the table after task completion", async () => {
