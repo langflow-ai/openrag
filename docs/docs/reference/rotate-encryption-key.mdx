@@ -1,0 +1,57 @@
+---
+title: OpenRAG encryption key rotation
+slug: /reference/rotate-encryption-key
+---
+
+OpenRAG encrypts stored secrets with `OPENRAG_ENCRYPTION_KEY`: provider API keys, connector credentials, OAuth token caches, and user profile fields. You can replace that key while OpenRAG keeps serving, by running with two keys for a short time.
+
+Langflow's Fernet key (`LANGFLOW_SECRET_KEY`) is separate. Rotating `OPENRAG_ENCRYPTION_KEY` doesn't touch Langflow data.
+
+## How two-key rotation works
+
+| Variable | Role |
+| --- | --- |
+| `OPENRAG_ENCRYPTION_KEY` | Primary key. Encrypts everything OpenRAG writes, and is tried first on every read. |
+| `OPENRAG_ENCRYPTION_KEY2` | Previous key, decrypt-only. Reads values the primary key can't. Set it only while rotating. |
+
+- **The new key goes in `OPENRAG_ENCRYPTION_KEY`.** Move the current key to `OPENRAG_ENCRYPTION_KEY2`. `OPENRAG_ENCRYPTION_KEY2` never encrypts, so a new key placed there would never be used.
+- **Each encrypted value records its key id (`kid`).** The id is derived from the key but doesn't reveal it. OpenRAG uses it to try the right key first. Values written before two-key support have no `kid`, and OpenRAG tries the primary key, then the previous key. An existing single-key deployment needs no changes when it upgrades.
+- **OpenRAG re-encrypts in the background.** When `OPENRAG_ENCRYPTION_KEY2` is set, the backend re-encrypts every stored value that still needs the previous key, without delaying startup or overwriting concurrent changes. When nothing needs the previous key, it logs `Key rotation complete`.
+- **A status check tells you when the previous key can go.** The status command reports how many values each key can read, per store, and exits non-zero while any value still needs `OPENRAG_ENCRYPTION_KEY2`.
+
+## Rotate the key
+
+1. **Upgrade first.** Deploy a release with two-key support, and keep the current key unchanged. Nothing changes for users. Let it run before you continue, so that any image rollback goes to a release that understands both keys.
+2. **Add the new key.** Generate the new key with `openssl rand -base64 32` and store it in your secrets manager. In one change, set `OPENRAG_ENCRYPTION_KEY` to the new key and `OPENRAG_ENCRYPTION_KEY2` to the current key, then restart the backend. All existing data stays readable.
+3. **Wait for the re-encryption to finish.** Wait for `Key rotation complete` in the backend logs. Then, inside the backend container, run:
+
+   ```bash
+   cd /app && PYTHONPATH=/app/src /app/.venv/bin/python -m utils.key_rotation status --require-primary
+   ```
+
+   It must exit `0`. It never prints secret values.
+4. **Remove the previous key.** Unset `OPENRAG_ENCRYPTION_KEY2` and restart the backend. Then sign in, use a model with a stored provider key, and sync a connector.
+
+To roll back during steps 2 or 3, swap the two keys and restart. OpenRAG then re-encrypts everything back to the old key.
+
+Backups taken before step 2 are still encrypted with the old key. Keep the old key in your secrets manager until those backups expire.
+
+For Docker Compose and Kubernetes commands, log messages, and emergency rotation, see the [two-key rotation runbook](https://github.com/langflow-ai/openrag/blob/main/scripts/runbooks/openrag-two-key-rotation.md). Restart the backend so the old process stops before the new one starts (Kubernetes: `Recreate` strategy).
+
+:::caution
+Two-key rotation needs both variables in the backend environment. The OpenRAG Helm chart doesn't render `OPENRAG_ENCRYPTION_KEY2`, and the OpenRAG Operator rejects any change to the encryption key. Deployments managed by either use the offline procedure below.
+:::
+
+## Offline rotation (legacy)
+
+The offline procedure stops the backend, rotates an isolated restored copy of the data, and promotes that copy. Use it only when two-key rotation can't run:
+
+- the backend can't start
+- token caches are stored where the backend can't find them
+- the old key must never be loaded into the running backend
+- the deployment uses the OpenRAG Helm chart or Operator
+
+The tools and instructions are in [`scripts/legacy/offline-key-rotation`](https://github.com/langflow-ai/openrag/tree/main/scripts/legacy/offline-key-rotation):
+
+- the [offline rotation reference](https://github.com/langflow-ai/openrag/blob/main/scripts/legacy/offline-key-rotation/offline-rotation-reference.md), for SQLite and PostgreSQL
+- the [Kubernetes full-restore runbook](https://github.com/langflow-ai/openrag/blob/main/scripts/legacy/offline-key-rotation/full-restore-runbook.md)
