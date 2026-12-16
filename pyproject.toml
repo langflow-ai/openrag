@@ -23,6 +23,7 @@ classifiers = [
 dependencies = [
     "agentd>=0.13.0",
     "aiofiles>=24.1.0",
+    # Draft only: replace the beta floor with a stable release containing the discovery issuer check before merging.
     "authlib>=1.10.0b3,<2.0.0",
     "aiohttp>=3.14.4",
     "cryptography>=48.0.1",
