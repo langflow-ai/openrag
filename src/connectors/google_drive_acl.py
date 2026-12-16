@@ -9,6 +9,7 @@ import jwt
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
+from connectors.google_drive.oauth import is_permanent_refresh_failure
 from utils.group_acl import (
     acl_principal_label,
     canonical_group_role,
@@ -73,8 +74,22 @@ def _email_from_id_token(id_token: str | None) -> str | None:
     return None
 
 
+class GoogleGrantRevokedError(Exception):
+    """Google permanently rejected the stored grant (e.g. ``invalid_grant``).
+
+    Raised by ``_execute_google_request`` and deliberately re-raised by every
+    lookup helper below, instead of being swallowed like other lookup errors,
+    so the connector can discard the dead token and stop retrying it.
+    """
+
+
 async def _execute_google_request(request: Any) -> dict[str, Any]:
-    return await asyncio.to_thread(request.execute)
+    try:
+        return await asyncio.to_thread(request.execute)
+    except Exception as e:
+        if is_permanent_refresh_failure(e):
+            raise GoogleGrantRevokedError(str(e)) from e
+        raise
 
 
 def _cel_string(value: str) -> str:
@@ -94,6 +109,8 @@ async def _get_drive_user_email(drive_service: Any, credentials: Any) -> str | N
             drive_service.about().get(fields="user(emailAddress)")
         )
         return about.get("user", {}).get("emailAddress")
+    except GoogleGrantRevokedError:
+        raise
     except Exception as e:
         logger.warning("Google Drive group ACL lookup could not resolve user email", error=str(e))
         return None
@@ -155,6 +172,8 @@ async def _get_cloud_identity_group_roles(
             return None
         logger.warning("Google Cloud Identity group ACL lookup failed", error=str(e))
         return None
+    except GoogleGrantRevokedError:
+        raise
     except Exception as e:
         logger.debug("Google Cloud Identity group ACL lookup errored", error=str(e))
         return None
@@ -229,6 +248,8 @@ async def get_current_user_google_group_roles(
             return []
         logger.warning("Google Directory group ACL lookup failed", error=str(e))
         return []
+    except GoogleGrantRevokedError:
+        raise
     except Exception as e:
         logger.warning("Google Directory group ACL lookup errored", error=str(e))
         return []
@@ -306,6 +327,8 @@ async def _get_cloud_identity_group_labels(
             return None
         logger.warning("Google Cloud Identity group label lookup failed", error=str(e))
         return None
+    except GoogleGrantRevokedError:
+        raise
     except Exception as e:
         logger.debug("Google Cloud Identity group label lookup errored", error=str(e))
         return None
@@ -368,6 +391,8 @@ async def _get_directory_group_labels(credentials: Any, user_email: str) -> list
             return []
         logger.warning("Google Directory group label lookup failed", error=str(e))
         return []
+    except GoogleGrantRevokedError:
+        raise
     except Exception as e:
         logger.warning("Google Directory group label lookup errored", error=str(e))
         return []
