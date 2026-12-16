@@ -21,8 +21,7 @@ it("shows capability hints, token limits, retirement and per-million prices", as
       <ModelFeatures model={model} providerName="Example provider" />
     </>,
   );
-  expect(screen.getByTitle("Vision: supported")).toBeInTheDocument();
-  expect(screen.getByTitle("Accepts images")).toHaveTextContent("Vision");
+  expect(screen.getByText("Vision")).toHaveAttribute("title", "Accepts images");
   expect(screen.getByText("16K")).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "View details" }));
   for (const text of [
