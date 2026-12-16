@@ -292,9 +292,7 @@ class TestIngestIntoFilter:
 
             knowledge_filter = await client.knowledge_filters.get(filter_id)
             assert knowledge_filter is not None
-            assert knowledge_filter.query_data.filters["labels"] == [
-                f"collection:{filter_id}"
-            ]
+            assert knowledge_filter.query_data.filters["labels"] == [f"collection:{filter_id}"]
 
             results = await client.search.query("animals", filter_id=filter_id)
             for r in results.results:
