@@ -200,6 +200,14 @@ const result = await client.documents.ingest({
   filename: "report.pdf",
 });
 
+// Add the document to saved knowledge filters once ingestion completes.
+// Search and chat with that filterId then return only the filter's members.
+// Requires OPENRAG_FILTER_COLLECTIONS_ENABLED=true on the server.
+const result = await client.documents.ingest({
+  filePath: "./report.pdf",
+  filterIds: ["<filter-id>"],
+});
+
 // Delete a document
 const result = await client.documents.delete("report.pdf");
 console.log(`Success: ${result.success}`);
@@ -319,6 +327,51 @@ const response = await client.chat.create({
 
 // Use filter in search
 const results = await client.search.query("API endpoints", { filterId });
+```
+
+## Connectors
+
+Sync any connector type from a script or scheduler. `list()` shows what each type can sync
+(`capabilities.sync_scopes`) and your connections; their config and secrets are never returned.
+
+```typescript
+const { connectors } = await client.connectors.list();
+
+// Re-sync what is already indexed from this connector
+let result = await client.connectors.sync("sharepoint_onprem");
+
+// Or sync chosen files from one connection, labelled with knowledge filters
+result = await client.connectors.sync("sharepoint_onprem", {
+  connectionId,
+  selectedFiles: ["file-id-1", "file-id-2"],
+  filterIds: [filterId],
+});
+
+// A sync can start several tasks; wait() waits for all of them
+const statuses = await client.connectors.wait(result); // [] when status is "no_files"
+```
+
+Plugin connectors such as SharePoint on-prem (`capabilities.connection_api`) can also be connected
+without the UI. The fields are in `config_fields`; the config is signed in before it is saved.
+
+```typescript
+const config = {
+  root_url: "https://intranet.example",
+  username: "svc",
+  password: "...",
+  domain: "DOMAIN",
+  site_paths: "sites/finance",
+};
+await client.connectors.testConnection("sharepoint_onprem", { config });
+const conn = await client.connectors.createConnection("sharepoint_onprem", {
+  config,
+  name: "Intranet",
+});
+
+// Rotate the password; fields left out keep their stored value
+await client.connectors.updateConnection("sharepoint_onprem", conn.connection_id, {
+  config: { username: "svc", password: "new" },
+});
 ```
 
 ## Error Handling

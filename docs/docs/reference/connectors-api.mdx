@@ -1,0 +1,270 @@
+---
+title: Sync connectors with the API
+slug: /reference/connectors-api
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+You can start connector syncs from a script, a scheduler, or another service instead of the OpenRAG UI.
+The same routes work for every connector type, and plugin connectors such as SharePoint on-prem can also be connected without the UI.
+
+All routes are relative to `<OPENRAG_URL>/api` and take your OpenRAG API key in the `X-API-Key` header.
+The [Python](https://github.com/langflow-ai/openrag/tree/main/sdks/python) and [TypeScript](https://github.com/langflow-ai/openrag/tree/main/sdks/typescript) SDKs wrap them as `client.connectors`.
+
+| Route | What it does | Permission |
+|---|---|---|
+| `GET /v1/connectors` | List connector types, what each can sync, and your connections | `connectors:list:own` |
+| `POST /v1/connectors/{type}/sync` | Start a sync | `connectors:use` |
+| `POST /v1/connectors/{type}/connections` | Create a connection (plugin connectors only) | `connectors:create` |
+| `PATCH /v1/connectors/{type}/connections/{connection_id}` | Update a connection | `connectors:create` |
+| `POST /v1/connectors/{type}/connections/test` | Check a connection config without saving it | `connectors:create` |
+
+Permissions apply when role-based access control is enabled (`OPENRAG_RBAC_ENFORCE=true`).
+If an administrator blocks a connector type for your workspace, its routes return `403`.
+
+## List connectors
+
+`GET /v1/connectors` returns each connector type available to you, with your connections to it.
+Connection config and secrets are never returned.
+
+```json
+{
+  "connectors": [
+    {
+      "type": "sharepoint_onprem",
+      "name": "SharePoint (on-prem)",
+      "kind": "bucket",
+      "available": true,
+      "capabilities": {
+        "sync_scopes": ["indexed", "files"],
+        "sync_modes": ["full"],
+        "connection_api": true
+      },
+      "connections": [
+        {
+          "connection_id": "6f1c...",
+          "name": "Intranet",
+          "is_active": true,
+          "created_at": "2026-12-01T10:00:00",
+          "last_sync": null
+        }
+      ],
+      "config_fields": [
+        { "name": "root_url", "label": "Server URL (HTTPS)", "type": "text", "required": true },
+        { "name": "username", "label": "Username", "type": "secret", "required": true },
+        { "name": "password", "label": "Password", "type": "secret", "required": true },
+        { "name": "domain", "label": "NTLM domain", "type": "text", "required": false },
+        { "name": "site_paths", "label": "Site paths (one per line)", "type": "text", "required": true }
+      ]
+    }
+  ]
+}
+```
+
+* `capabilities.sync_scopes` lists the scopes that `POST .../sync` accepts for this type. See [Sync scopes](#sync-scopes).
+* `capabilities.sync_modes` is `["full"]`: every sync compares the source with what is indexed.
+* `capabilities.connection_api` is `true` for connector types that you can connect through the API. Those types also list `config_fields`, the fields that a connection's `config` takes.
+
+Listing doesn't contact the source, so it doesn't tell you whether a connection can still sign in.
+
+## Start a sync
+
+`POST /v1/connectors/{type}/sync` starts a sync in the background and returns the IDs of the tasks it started.
+
+| Field | Type | Description |
+|---|---|---|
+| `connection_id` | string | The connection to sync. When omitted, the first of your active connections that signs in is used. A plugin connector such as SharePoint on-prem requires it when you send `selected_files`. |
+| `selected_files` | list | File IDs to sync. |
+| `bucket_filter` | list of strings | Buckets to sync. |
+| `sync_all` | boolean | Sync every file that the connection can reach. |
+| `max_files` | integer | The maximum number of files to sync. |
+| `replace_duplicates` | boolean | Re-ingest files that are already indexed. |
+| `filter_ids` | list of strings | [Knowledge filter](/knowledge-filters) IDs to add the synced documents to. Requires `OPENRAG_FILTER_COLLECTIONS_ENABLED=true`, and you must be able to edit each filter. |
+
+<Tabs groupId="client">
+<TabItem value="curl" label="curl" default>
+
+```bash
+curl -X POST "$OPENRAG_URL/api/v1/connectors/sharepoint_onprem/sync" \
+  -H "X-API-Key: $OPENRAG_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"connection_id": "6f1c...", "selected_files": ["file-id-1"], "filter_ids": ["<filter-id>"]}'
+```
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+result = await client.connectors.sync(
+    "sharepoint_onprem",
+    connection_id=connection_id,
+    selected_files=["file-id-1"],
+    filter_ids=[filter_id],
+)
+statuses = await client.connectors.wait(result)
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```typescript
+const result = await client.connectors.sync("sharepoint_onprem", {
+  connectionId,
+  selectedFiles: ["file-id-1"],
+  filterIds: [filterId],
+});
+const statuses = await client.connectors.wait(result);
+```
+
+</TabItem>
+</Tabs>
+
+A started sync returns `202`:
+
+```json
+{ "status": "sync_started", "task_ids": ["3b0e..."] }
+```
+
+If there is nothing to sync, the response is `200` with `"status": "no_files"` and no tasks.
+
+### Adding synced documents to knowledge filters
+
+With `filter_ids`, newly ingested documents join the filters when their task completes.
+Documents that are already indexed and are not re-ingested, such as unchanged files or files you selected that already exist, join the filters before the response is returned.
+
+Only documents you own join a filter, the same as when you add documents to a filter directly.
+Already-indexed documents you don't own, such as shared documents or another user's copy of the same file, are left out and counted in `filters_skipped`.
+
+* On a `no_files` response, `"filters_applied": true` and `filter_ids` mean at least one already-indexed document joined the filters.
+* `filters_skipped` appears on both `202` and `200` responses when documents were left out.
+* If a document you own can't be added, the request fails with `500` and no task is started. Retrying is safe.
+
+### Sync scopes {#sync-scopes}
+
+Send at most one of `selected_files`, `bucket_filter` or `sync_all`.
+If you send none, OpenRAG re-syncs the files that are already indexed from this connector.
+
+| Scope | Field | Connector types |
+|---|---|---|
+| `indexed` | none | All except managed connectors |
+| `files` | `selected_files` | All except managed connectors |
+| `buckets` | `bucket_filter` | Built-in bucket connectors, such as AWS S3 |
+| `all` | `sync_all` | Built-in connectors |
+
+Plugin connectors, such as SharePoint on-prem, sync the `indexed` and `files` scopes.
+A `files` sync for a plugin connector needs `connection_id`. Without it the request is `400`.
+A scope that the type doesn't support returns `400` with the type's `supported_scopes`.
+
+### Track progress
+
+A sync can start more than one task. For example, a `bucket_filter` sync starts one task for new files and one for changed files.
+Poll each task with `GET /v1/tasks/{task_id}` until its `status` is `completed` or `failed`.
+The response counts `total_files`, `processed_files`, `successful_files` and `failed_files`.
+
+The SDKs' `connectors.wait()` polls every task and returns their final statuses.
+
+## Connect a plugin connector {#connections}
+
+Connector types with `capabilities.connection_api: true` can be connected without the UI.
+OAuth connectors, such as Google Drive or SharePoint Online, need a browser sign-in, so connect them once in the UI and then sync them through the API.
+
+Send the type's `config_fields` in `config`, secrets included.
+OpenRAG signs in to the source before it saves the connection, stores secrets encrypted, and never returns them.
+Saving a connection requires `OPENRAG_ENCRYPTION_KEY`; without it, these routes return `503`.
+
+<Tabs groupId="client">
+<TabItem value="curl" label="curl" default>
+
+```bash
+# Check the config without saving it
+curl -X POST "$OPENRAG_URL/api/v1/connectors/sharepoint_onprem/connections/test" \
+  -H "X-API-Key: $OPENRAG_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"config": {"root_url": "https://intranet.example", "username": "svc", "password": "...", "domain": "DOMAIN", "site_paths": "sites/finance"}}'
+
+# Create the connection
+curl -X POST "$OPENRAG_URL/api/v1/connectors/sharepoint_onprem/connections" \
+  -H "X-API-Key: $OPENRAG_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Intranet", "config": {"root_url": "https://intranet.example", "username": "svc", "password": "...", "domain": "DOMAIN", "site_paths": "sites/finance"}}'
+```
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+config = {
+    "root_url": "https://intranet.example",
+    "username": "svc",
+    "password": "...",
+    "domain": "DOMAIN",
+    "site_paths": "sites/finance",
+}
+await client.connectors.test_connection("sharepoint_onprem", config=config)
+conn = await client.connectors.create_connection(
+    "sharepoint_onprem", config=config, name="Intranet"
+)
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```typescript
+const config = {
+  root_url: "https://intranet.example",
+  username: "svc",
+  password: "...",
+  domain: "DOMAIN",
+  site_paths: "sites/finance",
+};
+await client.connectors.testConnection("sharepoint_onprem", { config });
+const conn = await client.connectors.createConnection("sharepoint_onprem", {
+  config,
+  name: "Intranet",
+});
+```
+
+</TabItem>
+</Tabs>
+
+* Creating returns `201` with the `connection_id`.
+* You can have one connection per plugin connector type. If you already have one, creating returns `409` with its `connection_id`; update it instead.
+* `PATCH .../connections/{connection_id}` takes the same body. Fields that you leave out, and secret fields sent empty, keep their stored value. Fields that sign in together, such as a username and password, must be changed together.
+* `POST .../connections/test` with a `connection_id` fills the fields you leave out from that connection, so you can re-check a stored connection without resending its secrets.
+
+## Keep an on-prem source in sync {#schedule}
+
+Sources that OpenRAG can't receive change notifications from, such as SharePoint on-prem, aren't synced automatically.
+To keep them current, run a sync on a schedule, for example from cron:
+
+```bash
+# Every night at 02:00, re-sync what is already indexed from SharePoint on-prem
+0 2 * * * curl -fsS -X POST "$OPENRAG_URL/api/v1/connectors/sharepoint_onprem/sync" -H "X-API-Key: $OPENRAG_API_KEY"
+```
+
+A re-sync of the `indexed` scope also removes documents that were deleted from the source, unless you set `max_files`.
+
+## Errors
+
+Errors return JSON with an `error` message.
+
+| Status | Cause |
+|---|---|
+| `400` | More than one scope, a scope the type doesn't support, an unknown field, an invalid `filter_ids` value, or a failed sign-in when testing or saving a connection. Validation errors list `details` per field. |
+| `401` | Missing or invalid API key. |
+| `403` | You don't have the permission, the connector type is blocked for your workspace, or you can't edit a knowledge filter in `filter_ids`. |
+| `404` | Unknown connector type, no working connection to sync, a knowledge filter in `filter_ids` that doesn't exist, a connection that isn't yours, or connection routes on a type without `connection_api`. |
+| `409` | You already have a connection for this plugin connector type. |
+| `422` | A connection config with a missing required field, an unknown field, or half of a credential pair. |
+| `503` | `OPENRAG_ENCRYPTION_KEY` isn't set, so a connection can't be saved. |
+
+Unknown fields are rejected rather than ignored.
+Options that are planned but not available yet, such as `mode` or `page_size`, return `400` until they are supported.
+When an option becomes available for a connector type, `capabilities` reports it.
+
+## See also
+
+* [Configure connectors](/knowledge-connectors)
+* [Knowledge filters](/knowledge-filters)
+* [SDK and MCP API references](/reference/api-sdk-overview)

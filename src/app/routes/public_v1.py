@@ -6,6 +6,9 @@ from api.v1 import (
     chat as v1_chat,
 )
 from api.v1 import (
+    connectors as v1_connectors,
+)
+from api.v1 import (
     documents as v1_documents,
 )
 from api.v1 import (
@@ -82,6 +85,38 @@ def register_public_v1_routes(app: FastAPI):
         "/v1/documents",
         v1_documents.delete_document_endpoint,
         methods=["DELETE"],
+        tags=["public"],
+    )
+
+    # Connector endpoints
+    app.add_api_route(
+        "/v1/connectors",
+        v1_connectors.list_connectors_endpoint,
+        methods=["GET"],
+        tags=["public"],
+    )
+    app.add_api_route(
+        "/v1/connectors/{connector_type}/sync",
+        v1_connectors.sync_connector_endpoint,
+        methods=["POST"],
+        tags=["public"],
+    )
+    app.add_api_route(
+        "/v1/connectors/{connector_type}/connections",
+        v1_connectors.create_connection_endpoint,
+        methods=["POST"],
+        tags=["public"],
+    )
+    app.add_api_route(
+        "/v1/connectors/{connector_type}/connections/test",
+        v1_connectors.check_connection_endpoint,
+        methods=["POST"],
+        tags=["public"],
+    )
+    app.add_api_route(
+        "/v1/connectors/{connector_type}/connections/{connection_id}",
+        v1_connectors.update_connection_endpoint,
+        methods=["PATCH"],
         tags=["public"],
     )
 

@@ -99,6 +99,43 @@ def normalize_filter_ids(raw: Iterable[Any] | None) -> list[str]:
     return list(seen)
 
 
+async def reject_ingest_filter_ids(
+    filter_ids: list[str],
+    *,
+    request,
+    user,
+    rbac,
+    knowledge_filter_service,
+) -> JSONResponse | None:
+    """Gate ``filter_ids`` on an ingest or sync request before any task exists.
+
+    Rejects them all with 400 while ``OPENRAG_FILTER_COLLECTIONS_ENABLED`` is
+    off, then applies ``validate_ingest_filter_ids``.
+    """
+    if not filter_ids:
+        return None
+
+    from config.settings import is_filter_collections_flag_enabled
+
+    if not is_filter_collections_flag_enabled():
+        return JSONResponse(
+            {
+                "error": (
+                    "Adding documents to knowledge filters on ingest is disabled. "
+                    "Set OPENRAG_FILTER_COLLECTIONS_ENABLED=true to enable filter_ids."
+                )
+            },
+            status_code=400,
+        )
+    return await validate_ingest_filter_ids(
+        filter_ids,
+        request=request,
+        user=user,
+        rbac=rbac,
+        knowledge_filter_service=knowledge_filter_service,
+    )
+
+
 async def validate_ingest_filter_ids(
     filter_ids: list[str],
     *,
@@ -203,17 +240,12 @@ def filter_scope(filter_doc: dict, own_label: str | None = None) -> list[str]:
 def build_own_document_chunks_query(document_id: str, user_id: str | None) -> dict:
     """Chunks of ``document_id`` that belong to ``user_id``.
 
-    For the anonymous (no-auth) user, chunks indexed without an owner count as
-    theirs too.
+    Matches the id whether it was stored as ``document_id`` or as
+    ``connector_file_id``. Connector sync records one or the other depending
+    on the ingest path. For the anonymous (no-auth) user, chunks indexed
+    without an owner count as theirs too.
     """
-    return {
-        "bool": {
-            "filter": [
-                {"term": {"document_id": document_id}},
-                _owner_clause(user_id),
-            ]
-        }
-    }
+    return _ids_query([document_id], user_id)
 
 
 def _owner_clause(user_id: str | None) -> dict:
@@ -712,6 +744,406 @@ class CollectionConditionError(RuntimeError):
         super().__init__(f"Failed to add the collection condition to filter {filter_id}")
         self.filter_id = filter_id
         self.result = result
+
+
+def _label_target(name: str | None, file_id: str | None) -> dict[str, str] | None:
+    """One document. ``name`` and ``id`` are alternatives for that document, not a batch."""
+    cleaned_name = name.strip() if isinstance(name, str) else ""
+    cleaned_id = file_id.strip() if isinstance(file_id, str) else ""
+    if not cleaned_name and not cleaned_id:
+        return None
+    target = {}
+    if cleaned_name:
+        target["name"] = cleaned_name
+    if cleaned_id:
+        target["id"] = cleaned_id
+    return target
+
+
+def _label_targets(
+    filenames: list[str] | None,
+    connector_file_ids: list[str] | None,
+    documents: list[dict] | None,
+) -> list[dict[str, str]]:
+    """Documents to label. Each entry is one document, keyed by id or name.
+
+    ``documents`` pairs a file's name with its connector id. The two lists are
+    separate documents: a sync passes ids, or names, but not both for one file.
+    """
+    targets: list[dict[str, str]] = []
+    if documents is not None:
+        for document in documents:
+            if not isinstance(document, dict):
+                continue
+            target = _label_target(document.get("name"), document.get("id"))
+            if target is not None:
+                targets.append(target)
+        return targets
+    for name in filenames or []:
+        target = _label_target(name, None)
+        if target is not None:
+            targets.append(target)
+    for file_id in connector_file_ids or []:
+        target = _label_target(None, file_id)
+        if target is not None:
+            targets.append(target)
+    return targets
+
+
+_LABEL_ID_BATCH = 500
+_ID_FIELDS = ("connector_file_id", "connector_file_id.keyword", "document_id")
+
+
+def _ids_query(ids: list[str], user_id: str | None) -> dict:
+    """The caller's chunks whose connector file id or document id is in ``ids``."""
+    return {
+        "bool": {
+            "filter": [
+                {
+                    "bool": {
+                        "should": [{"terms": {field: ids}} for field in _ID_FIELDS],
+                        "minimum_should_match": 1,
+                    }
+                },
+                _owner_clause(user_id),
+            ]
+        }
+    }
+
+
+def _is_text_field_agg_error(error: Exception) -> bool:
+    message = str(error)
+    return "Text fields are not optimised" in message or "fielddata" in message
+
+
+def _require_complete_search(response) -> dict:
+    """A lookup that missed a shard is a failure, not proof the document is absent."""
+    shards = (response or {}).get("_shards") or {}
+    if shards.get("failed"):
+        raise RuntimeError("OpenSearch shard failures during knowledge filter lookup")
+    return response or {}
+
+
+async def _owned_ids(os_client, index_name: str, ids: list[str], user_id: str | None) -> set[str]:
+    """Which of ``ids`` have a chunk matching :func:`_ids_query`.
+
+    The aggregations are limited to the requested values with ``include``, so
+    other ids on the same chunks can't crowd them out of the buckets.
+    """
+
+    def body(connector_field: str) -> dict:
+        return {
+            "size": 0,
+            "query": _ids_query(ids, user_id),
+            "aggs": {
+                "connector_ids": {
+                    "terms": {"field": connector_field, "size": len(ids), "include": ids}
+                },
+                "document_ids": {
+                    "terms": {"field": "document_id", "size": len(ids), "include": ids}
+                },
+            },
+        }
+
+    try:
+        response = await os_client.search(index=index_name, body=body("connector_file_id"))
+    except Exception as error:
+        # Indices that predate the keyword mapping hold connector_file_id as text.
+        if not _is_text_field_agg_error(error):
+            raise
+        response = await os_client.search(index=index_name, body=body("connector_file_id.keyword"))
+    response = _require_complete_search(response)
+    found: set[str] = set()
+    aggregations = response.get("aggregations") or {}
+    for name in ("connector_ids", "document_ids"):
+        for bucket in (aggregations.get(name) or {}).get("buckets") or []:
+            if bucket.get("key") in ids:
+                found.add(bucket["key"])
+    return found
+
+
+async def _label_present(
+    os_client,
+    index_name: str,
+    query: dict,
+    keys: list[str],
+    filter_ids: list[str],
+    result: dict[str, list[str]],
+    joined: set[str],
+) -> bool:
+    """Label every document in ``keys`` with one write per filter.
+
+    Returns whether chunks may have changed. A miss or a write error marks
+    every key failed: the lookup already found them, so a miss is a gap.
+    """
+    changed_any = False
+    for filter_id in filter_ids:
+        try:
+            matched, changed = await _update_chunk_labels(
+                os_client,
+                index_name,
+                query,
+                _ADD_LABELS_SCRIPT,
+                [collection_label(filter_id)],
+            )
+        except ChunkLabelError as error:
+            result["failed"].extend(keys)
+            if error.changed:
+                joined.add(filter_id)
+            return True
+        if not matched:
+            # Found a moment ago; deleted since. Not proof the label landed.
+            result["failed"].extend(keys)
+            return changed_any
+        changed_any = changed_any or bool(changed)
+        joined.add(filter_id)
+    result["updated" if changed_any else "unchanged"].extend(keys)
+    return changed_any
+
+
+async def _label_id_batch(
+    os_client,
+    index_name: str,
+    batch: list[str],
+    user_id: str | None,
+    filter_ids: list[str],
+    result: dict[str, list[str]],
+    joined: set[str],
+) -> bool:
+    """Label one batch of id-only targets. Returns whether chunks may have changed."""
+    try:
+        owned = await _owned_ids(os_client, index_name, batch, user_id)
+    except Exception as error:
+        logger.error(
+            "Failed to look up indexed documents for knowledge filters",
+            error_type=type(error).__name__,
+        )
+        result["failed"].extend(batch)
+        return False
+    result["not_found"].extend(file_id for file_id in batch if file_id not in owned)
+    present = [file_id for file_id in batch if file_id in owned]
+    if not present:
+        return False
+    return await _label_present(
+        os_client,
+        index_name,
+        _ids_query(present, user_id),
+        present,
+        filter_ids,
+        result,
+        joined,
+    )
+
+
+def _target_key(target: dict[str, str]) -> str:
+    return target.get("id") or target["name"]
+
+
+def _filename_aliases(name: str) -> list[str]:
+    from utils.file_utils import get_filename_aliases
+
+    return list(dict.fromkeys(get_filename_aliases(name) or [name]))
+
+
+def _documents_query(ids: list[str], filenames: list[str], user_id: str | None) -> dict:
+    """The caller's chunks matching any of these connector ids or filenames."""
+    should: list[dict] = []
+    if filenames:
+        should.append({"terms": {"filename": filenames}})
+    if ids:
+        should.extend({"terms": {field: ids}} for field in _ID_FIELDS)
+    return {
+        "bool": {
+            "filter": [
+                {"bool": {"should": should, "minimum_should_match": 1}},
+                _owner_clause(user_id),
+            ]
+        }
+    }
+
+
+async def _owned_filenames(
+    os_client, index_name: str, names: list[str], user_id: str | None
+) -> set[str]:
+    """Which of ``names`` have a chunk the caller owns."""
+    response = _require_complete_search(
+        await os_client.search(
+            index=index_name,
+            body={
+                "size": 0,
+                "query": {
+                    "bool": {"filter": [{"terms": {"filename": names}}, _owner_clause(user_id)]}
+                },
+                "aggs": {
+                    "filenames": {
+                        "terms": {"field": "filename", "size": len(names), "include": names}
+                    }
+                },
+            },
+        )
+    )
+    found: set[str] = set()
+    buckets = (response.get("aggregations") or {}).get("filenames", {}).get("buckets") or []
+    for bucket in buckets:
+        if bucket.get("key") in names:
+            found.add(bucket["key"])
+    return found
+
+
+async def _label_named_batch(
+    os_client,
+    index_name: str,
+    batch: list[dict[str, str]],
+    user_id: str | None,
+    filter_ids: list[str],
+    result: dict[str, list[str]],
+    joined: set[str],
+) -> bool:
+    """Label targets that carry a filename. A name and an id are alternatives.
+
+    One lookup of the ids, one of the filenames, then one write per filter.
+    A target is present when either alternative is owned.
+    """
+    unique: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for target in batch:
+        key = _target_key(target)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(target)
+    aliases = {_target_key(target): _filename_aliases(target["name"]) for target in unique}
+    ids = [target["id"] for target in unique if "id" in target]
+    names = list(dict.fromkeys(name for group in aliases.values() for name in group))
+    try:
+        owned_ids = await _owned_ids(os_client, index_name, ids, user_id) if ids else set()
+        owned_names = (
+            await _owned_filenames(os_client, index_name, names, user_id) if names else set()
+        )
+    except Exception as error:
+        logger.error(
+            "Failed to look up indexed documents for knowledge filters",
+            error_type=type(error).__name__,
+        )
+        result["failed"].extend(_target_key(target) for target in unique)
+        return False
+    present: list[str] = []
+    present_ids: list[str] = []
+    present_names: list[str] = []
+    for target in unique:
+        key = _target_key(target)
+        id_hit = "id" in target and target["id"] in owned_ids
+        owned_aliases = [alias for alias in aliases[key] if alias in owned_names]
+        if id_hit:
+            # The id is this document. Adding its filename aliases would also
+            # label other documents the caller owns under those names.
+            present.append(key)
+            present_ids.append(target["id"])
+        elif owned_aliases:
+            present.append(key)
+            present_names.extend(owned_aliases)
+        else:
+            result["not_found"].append(key)
+    if not present:
+        return False
+    return await _label_present(
+        os_client,
+        index_name,
+        _documents_query(
+            list(dict.fromkeys(present_ids)), list(dict.fromkeys(present_names)), user_id
+        ),
+        present,
+        filter_ids,
+        result,
+        joined,
+    )
+
+
+async def label_indexed_documents(
+    filter_ids: list[str],
+    user_id: str | None,
+    *,
+    filenames: list[str] | None = None,
+    connector_file_ids: list[str] | None = None,
+    documents: list[dict] | None = None,
+) -> dict[str, list[str]]:
+    """Add already-indexed documents to ``filter_ids`` without starting an ingest.
+
+    Each filename, connector file id, or ``documents`` entry is one document.
+    A document entry's name and id are alternatives for that same file, so a
+    sync can match the indexed filename or the connector id without treating
+    every name and every id as one pool.
+
+    Returns the same lists as :func:`update_filter_documents`: ``updated``,
+    ``unchanged``, ``not_found`` and ``failed``. A document is ``not_found``
+    when none of the caller's chunks match it, even if another document in the
+    batch did. Raises ``CollectionConditionError`` when a filter's ``labels``
+    condition cannot be written after a document joined. Safe to retry.
+
+    Every target is looked up and written in batches of a few hundred, whether
+    it is named by connector id, by filename, or by both. ``updated`` vs
+    ``unchanged`` is decided per batch. A name and an id on the same target
+    are alternatives: the target is present when either one is owned.
+    """
+    targets = _label_targets(filenames, connector_file_ids, documents)
+    result: dict[str, list[str]] = {
+        "updated": [],
+        "unchanged": [],
+        "not_found": [],
+        "failed": [],
+    }
+    if not filter_ids or not targets:
+        return result
+
+    from config.settings import clients, get_index_name
+
+    os_client = clients.opensearch
+    if os_client is None:
+        raise RuntimeError("OpenSearch client unavailable")
+    index_name = get_index_name()
+    joined: set[str] = set()
+    wrote = False
+    id_only = list(dict.fromkeys(t["id"] for t in targets if set(t) == {"id"}))
+    named = [t for t in targets if "name" in t]
+    try:
+        for start in range(0, len(id_only), _LABEL_ID_BATCH):
+            batch = id_only[start : start + _LABEL_ID_BATCH]
+            wrote = (
+                await _label_id_batch(
+                    os_client, index_name, batch, user_id, filter_ids, result, joined
+                )
+                or wrote
+            )
+        for start in range(0, len(named), _LABEL_ID_BATCH):
+            wrote = (
+                await _label_named_batch(
+                    os_client,
+                    index_name,
+                    named[start : start + _LABEL_ID_BATCH],
+                    user_id,
+                    filter_ids,
+                    result,
+                    joined,
+                )
+                or wrote
+            )
+
+        for filter_id in filter_ids:
+            if filter_id not in joined:
+                continue
+            condition = await _ensure_filter_condition(os_client, filter_id)
+            wrote = wrote or condition == "written"
+            if condition in ("missing", "scoped"):
+                raise CollectionConditionError(filter_id, result)
+    finally:
+        if wrote:
+            try:
+                from services.search_cache import invalidate_corpus_caches
+
+                invalidate_corpus_caches()
+            except Exception:
+                pass
+    return result
 
 
 async def update_filter_documents(

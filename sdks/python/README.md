@@ -196,6 +196,14 @@ print(f"Successful files: {final_status.successful_files}")
 with open("./report.pdf", "rb") as f:
     result = await client.documents.ingest(file=f, filename="report.pdf")
 
+# Add the document to saved knowledge filters once ingestion completes.
+# Search and chat with that filter_id then return only the filter's members.
+# Requires OPENRAG_FILTER_COLLECTIONS_ENABLED=true on the server.
+result = await client.documents.ingest(
+    file_path="./report.pdf",
+    filter_ids=["<filter-id>"],
+)
+
 # Delete a document
 result = await client.documents.delete("report.pdf")
 print(f"Success: {result.success}")
@@ -321,6 +329,53 @@ response = await client.chat.create(
 results = await client.search.query("API endpoints", filter_id=filter_id)
 ```
 
+## Connectors
+
+Sync any connector type from a script or scheduler. `list()` shows what each type can sync
+(`capabilities.sync_scopes`) and your connections; their config and secrets are never returned.
+
+```python
+connectors = await client.connectors.list()
+
+# Re-sync what is already indexed from this connector
+result = await client.connectors.sync("sharepoint_onprem")
+
+# Or sync chosen files from one connection, labelled with knowledge filters
+result = await client.connectors.sync(
+    "sharepoint_onprem",
+    connection_id=connection_id,
+    selected_files=["file-id-1", "file-id-2"],
+    filter_ids=[filter_id],
+)
+
+# A sync can start several tasks; wait() waits for all of them
+statuses = await client.connectors.wait(result)  # [] when status == "no_files"
+```
+
+Plugin connectors such as SharePoint on-prem (`capabilities.connection_api`) can also be connected
+without the UI. The fields are in `config_fields`; the config is signed in before it is saved.
+
+```python
+config = {
+    "root_url": "https://intranet.example",
+    "username": "svc",
+    "password": "...",
+    "domain": "DOMAIN",
+    "site_paths": "sites/finance",
+}
+await client.connectors.test_connection("sharepoint_onprem", config=config)
+conn = await client.connectors.create_connection(
+    "sharepoint_onprem", config=config, name="Intranet"
+)
+
+# Rotate the password; fields left out keep their stored value
+await client.connectors.update_connection(
+    "sharepoint_onprem",
+    conn.connection_id,
+    config={"username": "svc", "password": "new"},
+)
+```
+
 ## Method Reference
 
 Every method is `async` except `chat.stream()`, which returns a `ChatStream` that you use with `async with` (do not `await` it). Parameters after `*` are keyword-only.
@@ -331,7 +386,7 @@ Every method is `async` except `chat.stream()`, which returns a `ChatStream` tha
 | Chat | `client.chat.stream(message, *, chat_id=, filters=, limit=, score_threshold=, filter_id=)` → `ChatStream` (`text_stream`, `final_text()`, `chat_id`, `sources`) | `POST /v1/chat` |
 | Chat | `client.chat.list()`, `client.chat.get(chat_id)`, `client.chat.delete(chat_id)` | `GET /v1/chat`, `GET`/`DELETE /v1/chat/{chat_id}` |
 | Search | `client.search.query(query, *, filters=None, limit=10, score_threshold=0, filter_id=None, search_mode="hybrid")` → `SearchResponse` (`results[].filename`, `.text`, `.score`, `.page`) | `POST /v1/search` |
-| Documents | `client.documents.ingest(file_path, *, wait=True, poll_interval=1.0, timeout=300)` or `ingest(file=<binary file>, filename=...)` → `IngestTaskStatus` (or `IngestResponse` with `task_id` when `wait=False`). A file with the same name as an indexed one replaces it; the SDK has no option to keep the old copy | `POST /v1/documents/ingest` |
+| Documents | `client.documents.ingest(file_path, *, filter_ids=None, wait=True, poll_interval=1.0, timeout=300)` or `ingest(file=<binary file>, filename=...)` → `IngestTaskStatus` (or `IngestResponse` with `task_id` when `wait=False`). A file with the same name as an indexed one replaces it; the SDK has no option to keep the old copy. `filter_ids` adds the document to those knowledge filters when the task completes (needs `OPENRAG_FILTER_COLLECTIONS_ENABLED=true`); an unknown filter raises `NotFoundError`, and a filter with other conditions raises `ValidationError` | `POST /v1/documents/ingest` |
 | Documents | `client.documents.get_task_status(task_id)`, `client.documents.wait_for_task(task_id, poll_interval=1.0, timeout=300)` | `GET /v1/tasks/{task_id}` |
 | Documents | `client.documents.delete(filename)` or `delete(filter_id=...)` (exactly one) → `DeleteDocumentResponse` | `DELETE /v1/documents` |
 | Documents | `client.documents.get_all_files()` → `GetAllFilesResponse` (up to 500 files) | `GET /v1/files/get_all` |
@@ -341,6 +396,9 @@ Every method is `async` except `chat.stream()`, which returns a `ChatStream` tha
 | Knowledge filters | `client.knowledge_filters.get(filter_id)`, `.update(filter_id, options)`, `.delete(filter_id)` | `GET`/`PUT`/`DELETE /v1/knowledge-filters/{filter_id}` |
 | Settings | `client.settings.get()`; `client.settings.update({...})` with `llm_model`, `llm_provider`, `system_prompt`, `embedding_model`, `embedding_provider`, `chunk_size`, `chunk_overlap`, `table_structure`, `ocr`, `picture_descriptions` | `GET`/`POST /v1/settings` |
 | Models | `client.models.list(provider)` | `GET /v1/models/{provider}` |
+| Connectors | `client.connectors.list()` → `ConnectorListResponse` (`connectors[].capabilities`, `.connections`) | `GET /v1/connectors` |
+| Connectors | `client.connectors.sync(connector_type, *, connection_id=None, selected_files=None, bucket_filter=None, sync_all=False, max_files=None, replace_duplicates=False, filter_ids=None)` → `ConnectorSyncResponse` (`status`, `task_ids`, `filters_applied`, `filter_ids`, `filters_skipped`); `client.connectors.wait(result, *, poll_interval=1.0, timeout=600)` → list of `IngestTaskStatus` | `POST /v1/connectors/{type}/sync` |
+| Connectors | `client.connectors.create_connection(connector_type, *, config, name=None)`, `.update_connection(connector_type, connection_id, *, config=None, name=None)`, `.test_connection(connector_type, *, config=None, connection_id=None)` | `POST`/`PATCH /v1/connectors/{type}/connections[/{id}]`, `POST .../connections/test` |
 
 Detailed task status (`/v1/tasks/.../enhanced`), the model catalog and model providers are available through
 the REST API and MCP, but not through the Python SDK yet.
@@ -355,10 +413,10 @@ HTTP error responses raise typed exceptions, all extending `OpenRAGError`:
 |---|---|
 | `AuthenticationError` | 401, 403 |
 | `NotFoundError` | 404 |
-| `ValidationError` | 400 |
+| `ValidationError` | 400, 422 |
 | `RateLimitError` | 429 |
 | `ServerError` | 5xx |
-| `OpenRAGError` (base class) | Any other 4xx, for example 408, 409, 413 or 422 |
+| `OpenRAGError` (base class) | Any other 4xx, for example 408, 409 or 413 |
 
 Some methods do not raise:
 

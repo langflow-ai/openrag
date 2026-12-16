@@ -358,6 +358,12 @@ async def manage_documents():
         # Ingest from file object
         with open("./report.pdf", "rb") as f:
             result = await client.documents.ingest(file=f, filename="report.pdf")
+
+        # Add the document to knowledge filters when ingestion completes
+        # (server needs OPENRAG_FILTER_COLLECTIONS_ENABLED=true)
+        result = await client.documents.ingest(
+            file_path="./report.pdf", filter_ids=["<filter-id>"]
+        )
         
         # Poll for completion manually
         final_status = await client.documents.wait_for_task(result.task_id)
@@ -381,6 +387,13 @@ async function manageDocuments() {
     filePath: "./report.pdf"
   });
   console.log(`Status: ${result.status}`);
+
+  // Add the document to knowledge filters when ingestion completes
+  // (server needs OPENRAG_FILTER_COLLECTIONS_ENABLED=true)
+  await client.documents.ingest({
+    filePath: "./report.pdf",
+    filterIds: ["<filter-id>"],
+  });
   
   // Poll for completion
   const finalStatus = await client.documents.waitForTask(result.task_id);
@@ -517,6 +530,24 @@ async function useKnowledgeFilters() {
     filterId: filterId
   });
 }
+```
+
+### 8. Connector Sync
+
+Use this when the user wants to sync a connector (SharePoint, Google Drive, S3, ...) from a script or scheduler instead of the UI. Check `capabilities.sync_scopes` from `list()` before choosing a scope; send at most one of `selected_files`, `bucket_filter` or `sync_all` (none re-syncs what is already indexed). Only plugin connectors (`capabilities.connection_api`, e.g. SharePoint on-prem) can be connected through the SDK; OAuth connectors are connected once in the UI.
+
+**Python:**
+```python
+async def sync_connector():
+    async with OpenRAGClient() as client:
+        result = await client.connectors.sync("sharepoint_onprem", filter_ids=[filter_id])
+        statuses = await client.connectors.wait(result)  # one status per task
+```
+
+**TypeScript:**
+```typescript
+const result = await client.connectors.sync("sharepoint_onprem", { filterIds: [filterId] });
+const statuses = await client.connectors.wait(result);
 ```
 
 ## Error handling

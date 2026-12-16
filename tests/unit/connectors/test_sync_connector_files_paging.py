@@ -216,3 +216,16 @@ async def test_filename_filter_matches_beyond_the_first_page():
     )
 
     assert sorted(_processed_ids(service)) == ["b1::k0.pdf", "b1::k130.pdf"]
+
+
+@pytest.mark.asyncio
+async def test_filter_ids_reach_the_task():
+    """A whole-source sync passes its knowledge filters on to the task."""
+    connector, _ = _internally_paginating_connector(total=2)
+    service = _service(connector)
+
+    await service.sync_connector_files(
+        "conn-1", "alice", allow_anonymous_delete=True, filter_ids=["f1"]
+    )
+
+    assert service.task_service.create_custom_task.await_args.kwargs["filter_ids"] == ["f1"]

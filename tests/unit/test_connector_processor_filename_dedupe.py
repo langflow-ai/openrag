@@ -6,6 +6,7 @@ SharePoint UI when a same-named document already exists triggers the
 ``replace_duplicates`` is not set).
 """
 
+import io
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,6 +16,7 @@ from connectors.base import ConnectorDocument, DocumentACL
 from models.processors import ConnectorFileProcessor
 from models.tasks import FileTask, TaskStatus, UploadTask
 from utils.file_utils import get_filename_aliases
+from utils.hash_utils import hash_id
 
 
 @pytest.fixture(autouse=True)
@@ -337,6 +339,7 @@ async def test_connector_processor_indexes_cleaned_filename(monkeypatch):
         await processor.process_item(upload_task, "file-id-1", file_task)
 
     assert file_task.filename == "My Report.pdf"
+    assert file_task.document_id == hash_id(io.BytesIO(document.content))
     assert mock_process.await_args.kwargs["original_filename"] == "My Report.pdf"
     metadata_call = processor.connector_service._update_connector_metadata.await_args
     assert metadata_call.kwargs["indexed_filename"] == "My Report.pdf"
@@ -480,6 +483,7 @@ async def test_langflow_connector_processor_uses_cleaned_filename(monkeypatch):
 
     upload_call = processor.connector_service.langflow_service.upload_and_ingest_file.await_args
     assert upload_call.kwargs["file_tuple"][0] == "My Report.pdf"
+    assert file_task.document_id == hash_id(io.BytesIO(document.id.encode("utf-8")))
 
 
 @pytest.mark.asyncio
@@ -568,6 +572,7 @@ async def test_langflow_connector_processor_hash_unchanged_path_preserved(monkey
     await processor.process_item(upload_task, "file-id-1", file_task)
 
     assert file_task.status == TaskStatus.COMPLETED
+    assert file_task.document_id == hash_id(io.BytesIO(document.content))
     assert (file_task.result or {}).get("status") == "unchanged"
     processor.connector_service.langflow_service.upload_and_ingest_file.assert_not_called()
 

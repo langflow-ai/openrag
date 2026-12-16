@@ -22,6 +22,12 @@ export interface IngestOptions {
   file?: File | Blob;
   /** Filename when providing file/blob. */
   filename?: string;
+  /**
+   * IDs of saved knowledge filters to add the document to once ingestion
+   * completes. Requires the server to run with
+   * OPENRAG_FILTER_COLLECTIONS_ENABLED=true.
+   */
+  filterIds?: string[];
   /** If true, poll until ingestion completes. Default: true. */
   wait?: boolean;
   /** Seconds between status checks when waiting. Default: 1. */
@@ -68,6 +74,10 @@ export class DocumentsClient {
       throw new Error("Either filePath or file must be provided");
     }
 
+    for (const filterId of options.filterIds ?? []) {
+      formData.append("filter_ids", filterId);
+    }
+
     const response = await this.client._request(
       "POST",
       "/api/v1/documents/ingest",
@@ -82,6 +92,7 @@ export class DocumentsClient {
       task_id: data.task_id,
       status: data.status ?? null,
       filename: data.filename ?? null,
+      filter_ids: data.filter_ids ?? [],
     };
 
     if (!wait) {

@@ -15,12 +15,19 @@ from dependencies import (
     get_connector_service,
     get_current_user,
     get_db_session,
+    get_knowledge_filter_service,
     get_rbac_service,
     get_session_manager,
     has_effective_permission,
     require_permission,
 )
 from services import failed_ingestion_service
+from services.collection_membership import (
+    CollectionConditionError,
+    label_indexed_documents,
+    normalize_filter_ids,
+    reject_ingest_filter_ids,
+)
 from services.connector_access_service import (
     CONNECTOR_TYPES,
     filter_connectors_for_user,
@@ -1001,6 +1008,7 @@ async def _sync_existing_connector_files(
     allow_anonymous_delete: bool = False,
     reconcile: bool = True,
     max_files: int | None = None,
+    filter_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Re-sync the files already indexed for a connector type — the shared
     no-selection Sync flow used by both ``connector_sync`` and
@@ -1024,7 +1032,13 @@ async def _sync_existing_connector_files(
         nothing left to sync.
       * ``{"outcome": "up_to_date"}`` — timestamp change detection found no
         remote changes.
+      * ``{"outcome": "filter_error", "response": ...}`` — unchanged files
+        could not be added to ``filter_ids``; no task was started.
+
+    With ``filter_ids``, ``synced`` and ``up_to_date`` may also carry
+    ``filters_skipped`` (and ``up_to_date`` ``filters_applied``).
     """
+    filters_skipped = 0
     if existing_file_ids:
         logger.info(
             "Syncing specific files by connector file ID",
@@ -1067,10 +1081,29 @@ async def _sync_existing_connector_files(
                 jwt_token,
                 ids_to_sync,
             )
+            # Unchanged files are not re-ingested, so no task adds them to
+            # filter_ids. Label them here, whether or not others still sync.
+            labeled = _FilterLabelOutcome()
+            if filter_ids:
+                changed = set(changed_ids)
+                unchanged_ids = [fid for fid in ids_to_sync if fid not in changed]
+                if unchanged_ids:
+                    labeled = await _label_indexed_filters(
+                        filter_ids, user_id, connector_file_ids=unchanged_ids
+                    )
+                    if labeled.error is not None:
+                        return {"outcome": "filter_error", "response": labeled.error}
             if not changed_ids:
-                return {"outcome": "up_to_date"}
+                outcome: dict[str, Any] = {"outcome": "up_to_date"}
+                if labeled.applied:
+                    outcome["filters_applied"] = True
+                if labeled.skipped:
+                    outcome["filters_skipped"] = labeled.skipped
+                return outcome
             if max_files is not None:
                 changed_ids = changed_ids[:max_files]
+            if labeled.skipped:
+                filters_skipped = labeled.skipped
             task_id = await connector_service.sync_specific_files(
                 working_connection.connection_id,
                 user_id,
@@ -1080,6 +1113,7 @@ async def _sync_existing_connector_files(
                 replace_duplicates=True,
                 shared=shared,
                 allow_anonymous_delete=allow_anonymous_delete,
+                filter_ids=filter_ids,
             )
         else:
             if max_files is not None:
@@ -1093,6 +1127,7 @@ async def _sync_existing_connector_files(
                 replace_duplicates=_connector_sync_should_replace(connector_type),
                 shared=shared,
                 allow_anonymous_delete=allow_anonymous_delete,
+                filter_ids=filter_ids,
             )
     else:
         # Fallback: use filename filtering (for Langflow-ingested files without document_id)
@@ -1111,8 +1146,12 @@ async def _sync_existing_connector_files(
             replace_duplicates=_connector_sync_should_replace(connector_type),
             shared=shared,
             allow_anonymous_delete=allow_anonymous_delete,
+            filter_ids=filter_ids,
         )
-    return {"outcome": "synced", "task_id": task_id}
+    synced: dict[str, Any] = {"outcome": "synced", "task_id": task_id}
+    if filters_skipped:
+        synced["filters_skipped"] = filters_skipped
+    return synced
 
 
 class ConnectorSyncBody(BaseModel):
@@ -1147,6 +1186,9 @@ class ConnectorSyncBody(BaseModel):
     # and files already in the index keep the sharing state they have. The
     # connector UI already sends the flag only when the toggle is on screen.
     shared: bool | None = None
+    # Saved knowledge filters every synced file joins when its task completes.
+    # Checked like filter_ids on upload before any task is started.
+    filter_ids: list[str] | None = None
 
 
 class ConnectorCheckDuplicatesBody(BaseModel):
@@ -1862,6 +1904,187 @@ async def delete_connector_oauth_config(
     return JSONResponse({"credentials": await get_oauth_config_status(session)})
 
 
+def _duplicate_documents_to_label(duplicate_check: dict, connector=None) -> list[dict]:
+    """One target per duplicate file. Its name and id are alternatives, not a batch.
+
+    ``duplicate_names`` is deduplicated and is not lined up with
+    ``duplicate_files``. Labeling the two lists separately would report a miss
+    for a picker name that does not match the indexed filename even when that
+    file's connector id matched. The name is the one ingestion indexes under
+    (``filename_for_index``), which is what the duplicate check matched.
+    """
+    documents: list[dict] = []
+    for file in duplicate_check.get("duplicate_files") or []:
+        if not isinstance(file, dict):
+            continue
+        name = file.get("name") if isinstance(file.get("name"), str) else None
+        file_id = file.get("id") if isinstance(file.get("id"), str) else None
+        if not ((name and name.strip()) or (file_id and file_id.strip())):
+            continue
+        if connector is not None and name and file_id:
+            indexed = connector.filename_for_index(file_id, name)
+            if isinstance(indexed, str) and indexed.strip():
+                name = indexed
+        documents.append({"name": name, "id": file_id})
+    if documents:
+        return documents
+    return [
+        {"name": name, "id": None}
+        for name in (duplicate_check.get("duplicate_names") or [])
+        if isinstance(name, str) and name.strip()
+    ]
+
+
+class _FilterLabelOutcome(NamedTuple):
+    """What adding already-indexed documents to ``filter_ids`` did.
+
+    ``error`` is a response to return instead of a successful sync. ``applied``
+    means at least one document joined and none failed. ``skipped`` counts
+    documents the caller does not own (shared or another user's copy).
+    """
+
+    error: JSONResponse | None = None
+    applied: bool = False
+    skipped: int = 0
+
+
+async def _label_indexed_filters(
+    filter_ids: list[str] | None,
+    user_id: str,
+    *,
+    filenames: list[str] | None = None,
+    connector_file_ids: list[str] | None = None,
+    documents: list[dict] | None = None,
+) -> _FilterLabelOutcome:
+    """Add documents a sync will not re-ingest to ``filter_ids``.
+
+    Every target comes from the index: the caller's sync listing or its
+    duplicate check. Labels are written only on chunks the caller owns, the
+    same boundary as adding documents to a filter directly. A target with no
+    chunk the caller owns is therefore a shared document or another user's
+    copy; it is skipped and counted, not reported as an error. A write that
+    fails is an error: membership was requested and did not finish, so the
+    caller must not report a successful sync. Retrying is safe.
+    """
+    if not filter_ids:
+        return _FilterLabelOutcome()
+    try:
+        result = await label_indexed_documents(
+            filter_ids,
+            user_id,
+            filenames=filenames,
+            connector_file_ids=connector_file_ids,
+            documents=documents,
+        )
+    except CollectionConditionError:
+        logger.error(
+            "Indexed documents were labeled but the filter condition was not written",
+            filter_ids=filter_ids,
+        )
+        return _FilterLabelOutcome(
+            error=JSONResponse(
+                {
+                    "error": (
+                        "The documents were added to the knowledge filters, but a filter "
+                        "could not be scoped to its members. Retry the request."
+                    ),
+                    "filter_ids": filter_ids,
+                },
+                status_code=500,
+            )
+        )
+    except Exception as exc:
+        logger.error(
+            "Failed to add indexed documents to knowledge filters",
+            filter_ids=filter_ids,
+            error_type=type(exc).__name__,
+        )
+        return _FilterLabelOutcome(
+            error=JSONResponse(
+                {
+                    "error": "Failed to add the indexed documents to the knowledge filters",
+                    "filter_ids": filter_ids,
+                },
+                status_code=500,
+            )
+        )
+    skipped = len(result["not_found"])
+    if result["failed"]:
+        logger.error(
+            "Indexed documents were not all added to knowledge filters",
+            filter_ids=filter_ids,
+            failed=len(result["failed"]),
+        )
+        return _FilterLabelOutcome(
+            error=JSONResponse(
+                {
+                    "error": "Failed to add the indexed documents to the knowledge filters",
+                    "filter_ids": filter_ids,
+                    "failed": result["failed"],
+                },
+                status_code=500,
+            )
+        )
+    if skipped:
+        logger.info(
+            "Skipped documents the caller does not own when adding to knowledge filters",
+            filter_ids=filter_ids,
+            skipped=skipped,
+        )
+    joined = bool(result["updated"] or result["unchanged"])
+    return _FilterLabelOutcome(applied=joined, skipped=skipped)
+
+
+def _with_applied_filters(
+    body: dict[str, Any],
+    filter_ids: list[str] | None,
+    applied: bool,
+    skipped: int = 0,
+) -> dict:
+    if applied and filter_ids:
+        body["filter_ids"] = list(filter_ids)
+        body["filters_applied"] = True
+    if skipped and filter_ids:
+        body["filters_skipped"] = skipped
+    return body
+
+
+def _selected_files_error(raw: list | None) -> str | None:
+    """Why ``selected_files`` cannot be synced, or None when it can.
+
+    An empty list is handled separately (it means "no files" next to a bucket
+    sync). A non-empty list must be file ids, as strings or as ``{"id": ...}``.
+    """
+    if not raw:
+        return None
+    for item in raw:
+        if isinstance(item, str):
+            if not item.strip():
+                return "selected_files entries must be non-empty file ids"
+        elif isinstance(item, dict):
+            file_id = item.get("id")
+            if not isinstance(file_id, str) or not file_id.strip():
+                return "selected_files entries must include a file id"
+        else:
+            return "selected_files entries must be file ids"
+    return None
+
+
+def _split_selected_files(raw: list | None) -> tuple[list[str] | None, list[dict] | None]:
+    """Ids to sync, and the dict entries that carry picker metadata."""
+    if not raw:
+        return None, None
+    ids: list[str] = []
+    infos: list[dict] = []
+    for item in raw:
+        if isinstance(item, str):
+            ids.append(item)
+        else:
+            ids.append(item["id"])
+            infos.append(item)
+    return ids, infos or None
+
+
 async def connector_sync(
     connector_type: str,
     body: ConnectorSyncBody,
@@ -1871,10 +2094,40 @@ async def connector_sync(
     user: User = Depends(require_permission("connectors:use")),
     session: AsyncSession = Depends(get_db_session),
     rbac=Depends(get_rbac_service),
+    knowledge_filter_service=Depends(get_knowledge_filter_service),
 ):
-    """Sync files from all active connections of a connector type"""
+    """Sync files from the first active connection of this type that signs in."""
     if denied := await _connector_access_denied(request, session, connector_type):
         return denied
+    filter_ids = normalize_filter_ids(body.filter_ids) or None
+    # The upload UI sends selected_files: [] together with bucket_filter to mean
+    # "sync these buckets". An empty list on its own is not an indexed re-sync.
+    if (
+        body.selected_files is not None
+        and not body.selected_files
+        and not body.bucket_filter
+        and not body.sync_all
+    ):
+        return JSONResponse(
+            {"error": "selected_files must list at least one file"}, status_code=400
+        )
+    if (
+        body.bucket_filter is not None
+        and not body.bucket_filter
+        and not body.selected_files
+        and not body.sync_all
+    ):
+        return JSONResponse(
+            {"error": "bucket_filter must list at least one bucket"}, status_code=400
+        )
+    if rejection := await reject_ingest_filter_ids(
+        filter_ids,
+        request=request,
+        user=user,
+        rbac=rbac,
+        knowledge_filter_service=knowledge_filter_service,
+    ):
+        return rejection
     if is_plugin_connector_type(connector_type) and (
         body.sync_all
         or body.bucket_filter
@@ -1884,17 +2137,17 @@ async def connector_sync(
         return JSONResponse({"error": "Select files from a specific connection"}, status_code=400)
 
     max_files = body.max_files
-    selected_files_raw = body.selected_files
-    selected_files = None
-    file_infos = None
-    if selected_files_raw:
-        if isinstance(selected_files_raw[0], str):
-            # Legacy format: just IDs
-            selected_files = selected_files_raw
-        else:
-            # New format: file objects with metadata
-            selected_files = [f.get("id") for f in selected_files_raw if f.get("id")]
-            file_infos = selected_files_raw
+    selected_error = _selected_files_error(body.selected_files)
+    if selected_error:
+        return JSONResponse({"error": selected_error}, status_code=400)
+    if body.bucket_filter and any(
+        not isinstance(name, str) or not name.strip() for name in body.bucket_filter
+    ):
+        return JSONResponse(
+            {"error": "bucket_filter entries must be non-empty bucket names"},
+            status_code=400,
+        )
+    selected_files, file_infos = _split_selected_files(body.selected_files)
 
     # Preview mode is opt-in from the connector upload UI (OSS only for now;
     # SaaS deferred pending product approval). It applies to user-initiated
@@ -1947,7 +2200,7 @@ async def connector_sync(
         # The selected connection is authoritative. Never ingest another
         # connection's content when an explicit id is missing or expired.
         candidate_connections = active_connections
-        if body.connection_id:
+        if body.connection_id is not None:
             candidate_connections = [
                 c for c in active_connections if c.connection_id == body.connection_id
             ]
@@ -1998,16 +2251,19 @@ async def connector_sync(
         # Branches set either ``task_id`` (single batch) or ``task_ids`` (the
         # bucket_filter path may emit two batches: new files + changed files).
         task_ids: list[str] = []
+        # Already-indexed documents the caller doesn't own, left out of filter_ids.
+        filters_skipped = 0
 
         if selected_files:
             # Explicit files selected (e.g., from file picker) - sync those specific files
             from .documents import _ensure_index_exists
 
             if not body.replace_duplicates and file_infos:
+                duplicate_connector = await connector_service.get_connector(
+                    working_connection.connection_id
+                )
                 duplicate_check = await _classify_connector_duplicates(
-                    connector=await connector_service.get_connector(
-                        working_connection.connection_id
-                    ),
+                    connector=duplicate_connector,
                     connector_type=connector_type,
                     selected_files_raw=file_infos,
                     session_manager=session_manager,
@@ -2015,20 +2271,52 @@ async def connector_sync(
                     jwt_token=jwt_token,
                 )
                 if duplicate_check["duplicate_count"] > 0:
-                    file_infos = duplicate_check["non_duplicate_files"]
-                    selected_files = [f["id"] for f in file_infos if f.get("id")]
+                    file_infos = duplicate_check["non_duplicate_files"] or None
+                    # Duplicate classification only sees file objects. Plain
+                    # string ids in the same list are still files to sync.
+                    string_ids = [
+                        item
+                        for item in (body.selected_files or [])
+                        if isinstance(item, str) and item.strip()
+                    ]
+                    kept_ids = [
+                        item["id"]
+                        for item in (file_infos or [])
+                        if isinstance(item.get("id"), str) and item["id"].strip()
+                    ]
+                    selected_files = list(dict.fromkeys([*string_ids, *kept_ids]))
+                    # Duplicates are dropped from the task below, so the task
+                    # cannot add them to filter_ids. Add them here, whether or
+                    # not other selected files still start a task.
+                    labeled = _FilterLabelOutcome()
+                    if filter_ids:
+                        labeled = await _label_indexed_filters(
+                            filter_ids,
+                            user.user_id,
+                            documents=_duplicate_documents_to_label(
+                                duplicate_check, duplicate_connector
+                            ),
+                        )
+                        if labeled.error is not None:
+                            return labeled.error
+                        filters_skipped = labeled.skipped
                     if not selected_files:
                         return JSONResponse(
-                            {
-                                "status": "no_files",
-                                "message": (
-                                    f"All {duplicate_check['duplicate_count']} selected file(s) "
-                                    "already exist. Nothing was synced."
-                                ),
-                                "duplicate_names": duplicate_check["duplicate_names"],
-                                "duplicate_count": duplicate_check["duplicate_count"],
-                                "total_files": duplicate_check["total_files"],
-                            },
+                            _with_applied_filters(
+                                {
+                                    "status": "no_files",
+                                    "message": (
+                                        f"All {duplicate_check['duplicate_count']} selected "
+                                        "file(s) already exist. Nothing was synced."
+                                    ),
+                                    "duplicate_names": duplicate_check["duplicate_names"],
+                                    "duplicate_count": duplicate_check["duplicate_count"],
+                                    "total_files": duplicate_check["total_files"],
+                                },
+                                filter_ids,
+                                labeled.applied,
+                                labeled.skipped,
+                            ),
                             status_code=200,
                         )
 
@@ -2044,6 +2332,7 @@ async def connector_sync(
                 preview_mode=preview_mode,
                 shared=body.shared,
                 allow_anonymous_delete=allow_anonymous_delete,
+                filter_ids=filter_ids,
             )
         elif body.sync_all or body.bucket_filter:
             # Full ingest: discover and ingest all files (or files from specific buckets).
@@ -2199,6 +2488,21 @@ async def connector_sync(
                     skipped_failed=len(blocked),
                 )
 
+                ingesting = set(new_ids) | set(replace_ids)
+                unchanged_ids = [
+                    file["id"]
+                    for file in all_files
+                    if file.get("id") and file["id"] not in blocked and file["id"] not in ingesting
+                ]
+                labeled = _FilterLabelOutcome()
+                if filter_ids and unchanged_ids:
+                    labeled = await _label_indexed_filters(
+                        filter_ids, user.user_id, connector_file_ids=unchanged_ids
+                    )
+                    if labeled.error is not None:
+                        return labeled.error
+                    filters_skipped = labeled.skipped
+
                 if not new_ids and not replace_ids:
                     message = "All files in the selected buckets are already up to date."
                     if blocked:
@@ -2207,11 +2511,16 @@ async def connector_sync(
                             "failed were skipped; review them under failed documents."
                         )
                     return JSONResponse(
-                        {
-                            "status": "no_files",
-                            "message": message,
-                            "skipped_failed": len(blocked),
-                        },
+                        _with_applied_filters(
+                            {
+                                "status": "no_files",
+                                "message": message,
+                                "skipped_failed": len(blocked),
+                            },
+                            filter_ids,
+                            labeled.applied,
+                            labeled.skipped,
+                        ),
                         status_code=200,
                     )
 
@@ -2231,6 +2540,7 @@ async def connector_sync(
                             preview_mode=preview_mode,
                             shared=body.shared,
                             allow_anonymous_delete=allow_anonymous_delete,
+                            filter_ids=filter_ids,
                         )
                     )
                 if replace_ids:
@@ -2246,6 +2556,7 @@ async def connector_sync(
                             preview_mode=preview_mode,
                             shared=body.shared,
                             allow_anonymous_delete=allow_anonymous_delete,
+                            filter_ids=filter_ids,
                         )
                     )
             else:
@@ -2256,8 +2567,10 @@ async def connector_sync(
                     max_files=max_files,
                     jwt_token=jwt_token,
                     ingest_settings=body.settings,
+                    replace_duplicates=body.replace_duplicates,
                     shared=body.shared,
                     allow_anonymous_delete=allow_anonymous_delete,
+                    filter_ids=filter_ids,
                 )
         else:
             # No files specified - sync only files already in OpenSearch for this connector
@@ -2299,6 +2612,7 @@ async def connector_sync(
                 # see a partial remote listing and delete legitimate files.
                 reconcile=body.max_files is None,
                 max_files=body.max_files,
+                filter_ids=filter_ids,
             )
             if sync_result["outcome"] == "deleted_only":
                 return JSONResponse(
@@ -2308,18 +2622,26 @@ async def connector_sync(
                     },
                     status_code=200,
                 )
+            if sync_result["outcome"] == "filter_error":
+                return sync_result["response"]
             if sync_result["outcome"] == "up_to_date":
                 return JSONResponse(
-                    {
-                        "status": "no_files",
-                        # Scoped to indexed files. Unlike the bucket_filter branch
-                        # above, this path never enumerates new remote files, so
-                        # it cannot claim the whole connector is up to date.
-                        "message": (f"All indexed {connector_type} files are up to date."),
-                    },
+                    _with_applied_filters(
+                        {
+                            "status": "no_files",
+                            # Scoped to indexed files. Unlike the bucket_filter branch
+                            # above, this path never enumerates new remote files, so
+                            # it cannot claim the whole connector is up to date.
+                            "message": (f"All indexed {connector_type} files are up to date."),
+                        },
+                        filter_ids,
+                        bool(sync_result.get("filters_applied")),
+                        sync_result.get("filters_skipped", 0),
+                    ),
                     status_code=200,
                 )
             task_id = sync_result["task_id"]
+            filters_skipped = sync_result.get("filters_skipped", 0)
         # The bucket_filter path may have already populated task_ids (new + changed
         # batches); every other branch sets a single task_id.
         if not task_ids:
@@ -2327,15 +2649,15 @@ async def connector_sync(
         await TelemetryClient.send_event(
             Category.CONNECTOR_OPERATIONS, MessageId.ORB_CONN_SYNC_COMPLETE
         )
-        return JSONResponse(
-            {
-                "task_ids": task_ids,
-                "status": "sync_started",
-                "message": f"Started syncing files from 1 {connector_type} connection",
-                "connections_synced": len(task_ids),
-            },
-            status_code=201,
-        )
+        started: dict[str, Any] = {
+            "task_ids": task_ids,
+            "status": "sync_started",
+            "message": f"Started syncing files from 1 {connector_type} connection",
+            "connections_synced": len(task_ids),
+        }
+        if filter_ids and filters_skipped:
+            started["filters_skipped"] = filters_skipped
+        return JSONResponse(started, status_code=201)
 
     except Exception as e:
         logger.error(

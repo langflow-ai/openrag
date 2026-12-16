@@ -264,6 +264,7 @@ class ConnectorService:
         shared: bool | None = False,
         *,
         allow_anonymous_delete: bool,
+        filter_ids: list[str] | None = None,
     ) -> str:
         """
         Sync files from a connector connection using existing task tracking system.
@@ -281,6 +282,8 @@ class ConnectorService:
             allow_anonymous_delete: The syncing user's resolved
                 ``knowledge:delete:anonymous``. No default; see
                 ``TaskProcessor.delete_document_by_filename``.
+            filter_ids: Saved knowledge filters each synced file joins when the
+                task completes. The caller has already validated them.
         """
         jwt_token = await self._get_effective_sync_jwt(user_id, jwt_token)
 
@@ -416,6 +419,7 @@ class ConnectorService:
             file_ids,
             processor,
             original_filenames=original_filenames,
+            filter_ids=filter_ids,
         )
 
         return task_id
@@ -433,6 +437,7 @@ class ConnectorService:
         shared: bool | None = False,
         *,
         allow_anonymous_delete: bool,
+        filter_ids: list[str] | None = None,
     ) -> str:
         """
         Sync specific files by their IDs (used for webhook-triggered syncs or manual selection).
@@ -450,6 +455,8 @@ class ConnectorService:
             allow_anonymous_delete: The syncing user's resolved
                 ``knowledge:delete:anonymous``. No default; see
                 ``TaskProcessor.delete_document_by_filename``.
+            filter_ids: Saved knowledge filters each synced file joins when the
+                task completes. The caller has already validated them.
         """
         jwt_token = await self._get_effective_sync_jwt(user_id, jwt_token)
 
@@ -607,6 +614,7 @@ class ConnectorService:
             processor,
             original_filenames=original_filenames,
             preview_mode=preview_mode,
+            filter_ids=filter_ids,
         )
 
         return task_id

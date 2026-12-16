@@ -1580,6 +1580,8 @@ class ConnectorFileProcessor(TaskProcessor):
 
                 if not renamed and await self.check_document_exists(file_hash, opensearch_client):
                     await self._reconcile_shared_owner(file_task.filename, shared)
+                    # Same id the chunks were indexed under, so filter labels can find them.
+                    file_task.document_id = file_hash
                     file_task.status = TaskStatus.COMPLETED
                     file_task.result = {"status": "unchanged", "id": file_hash}
                     file_task.updated_at = time.time()
@@ -1681,7 +1683,12 @@ class ConnectorFileProcessor(TaskProcessor):
                             self.user_id, self.owner_name, self.owner_email, shared
                         )
                     )
-                    file_task.document_id = document.id
+                    from services.langflow_file_service import LangflowFileService
+
+                    # Indexed document_id is a hash of the connector id, not the raw id.
+                    file_task.document_id = LangflowFileService._resolve_document_id(
+                        None, None, None, connector_file_id=document.id
+                    )
                     result = await self.connector_service.langflow_service.upload_and_ingest_file(
                         file_tuple=file_tuple,
                         session_id=None,
@@ -1761,6 +1768,8 @@ class ConnectorFileProcessor(TaskProcessor):
                     standard_kwargs["ocr"] = config.knowledge.ocr
                     standard_kwargs["picture_descriptions"] = config.knowledge.picture_descriptions
 
+                    # Chunks are indexed with document_id=file_hash.
+                    file_task.document_id = file_hash
                     result = await self.process_document_standard(
                         file_path=tmp_path,
                         file_hash=file_hash,
