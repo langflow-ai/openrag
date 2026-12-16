@@ -134,6 +134,54 @@ async def test_find_existing_filenames_rejects_incomplete_response(envelope):
         await find_existing_filenames(["report.pdf"], client, "docs")
 
 
+_COMPLETE_SHARDS = {"timed_out": False, "_shards": {"total": 1, "successful": 1, "failed": 0}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        _COMPLETE_SHARDS,
+        {**_COMPLETE_SHARDS, "aggregations": {}},
+        {**_COMPLETE_SHARDS, "aggregations": None},
+        {**_COMPLETE_SHARDS, "aggregations": {"filenames": {}}},
+        {**_COMPLETE_SHARDS, "aggregations": {"filenames": {"buckets": None}}},
+        {**_COMPLETE_SHARDS, "aggregations": {"filenames": "unexpected"}},
+    ],
+    ids=[
+        "no_aggregations",
+        "empty_aggregations",
+        "null_aggregations",
+        "no_buckets",
+        "null_buckets",
+        "malformed_aggregation",
+    ],
+)
+async def test_find_existing_filenames_rejects_response_without_the_aggregation(response):
+    """gh-123552 review (r4936174454): a response that reports every shard but
+    carries no ``filenames`` buckets says nothing about the filename. Read as
+    an empty answer, it would let the re-check after a zero-delete replace
+    ingest a same-named duplicate, so it fails like a partial result."""
+    client = AsyncMock()
+    client.search.return_value = response
+
+    with pytest.raises(IncompleteFilenameLookupError, match="missing_aggregation=True"):
+        await find_existing_filenames(["report.pdf"], client, "docs")
+
+
+@pytest.mark.asyncio
+async def test_incomplete_lookup_error_keeps_matches_when_a_later_batch_lacks_the_aggregation():
+    """Earlier complete batches' matches still travel on the error."""
+    candidates = [f"file-{i:05d}.pdf" for i in range(FILENAME_LOOKUP_BATCH_SIZE + 1)]
+    client = AsyncMock()
+    client.search.side_effect = [_agg_response("file-00000.pdf"), _COMPLETE_SHARDS]
+
+    with pytest.raises(IncompleteFilenameLookupError) as excinfo:
+        await find_existing_filenames(candidates, client, "docs")
+
+    assert excinfo.value.found == frozenset({"file-00000.pdf"})
+
+
 @pytest.mark.asyncio
 async def test_find_existing_filenames_accepts_complete_empty_response():
     client = AsyncMock()

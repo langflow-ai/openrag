@@ -27,10 +27,12 @@ FILENAME_LOOKUP_BATCH_SIZE = 1024
 
 
 class IncompleteFilenameLookupError(RuntimeError):
-    """A filename lookup came back without every shard's answer.
+    """A filename lookup came back without a complete answer.
 
-    Its buckets cover only the shards that replied, so "not found" in it is not
-    evidence that a filename is absent: treat it like any other failed lookup.
+    Either not every shard answered (a timeout or failed shards), or the
+    response carries no ``filenames`` aggregation to read. Its buckets cover at
+    most the shards that replied, so "not found" in it is not evidence that a
+    filename is absent: treat it like any other failed lookup.
 
     "Found" in it *is* evidence, though: a shard that replied holds chunks under
     that name. ``found`` carries those names (plus any from earlier, complete
@@ -44,13 +46,25 @@ class IncompleteFilenameLookupError(RuntimeError):
         self.found: frozenset[str] = frozenset(found)
 
 
-def _raise_if_incomplete(response: dict, found: set[str]) -> None:
+def _filename_buckets(response: dict) -> list | None:
+    """The ``filenames`` aggregation's buckets, or None when the response has
+    none to read. An absent aggregation is not an empty one: a search that
+    reports every shard can still come back without it (a proxy, a client shim
+    or a changed query), and reading that as "no buckets" would answer
+    "absent" without having asked."""
+    aggregations = response.get("aggregations")
+    aggregation = aggregations.get("filenames") if isinstance(aggregations, dict) else None
+    buckets = aggregation.get("buckets") if isinstance(aggregation, dict) else None
+    return buckets if isinstance(buckets, list) else None
+
+
+def _raise_if_incomplete(response: dict, found: set[str], *, missing_aggregation: bool) -> None:
     shards = response.get("_shards") or {}
-    if response.get("timed_out") or shards.get("failed", 0) > 0:
+    if response.get("timed_out") or shards.get("failed", 0) > 0 or missing_aggregation:
         raise IncompleteFilenameLookupError(
             f"Filename lookup was incomplete (timed_out={bool(response.get('timed_out'))}, "
             f"failed_shards={shards.get('failed', 0)}, total_shards={shards.get('total')}, "
-            f"confirmed_matches={len(found)})",
+            f"missing_aggregation={missing_aggregation}, confirmed_matches={len(found)})",
             found=found,
         )
 
@@ -71,7 +85,8 @@ async def find_existing_filenames(
     filename asked about, and callers act on "absent" (the re-check after a
     replace that deleted nothing would ingest a same-named duplicate). The
     request disallows partial results, and the response is checked as well in
-    case a cluster setting or a timeout still lets one through. The names the
+    case a cluster setting or a timeout still lets one through. A response
+    without the ``filenames`` aggregation raises the same way. The names the
     responding shards did confirm travel on the error's ``found``.
     """
     unique = sorted({c for c in candidates if c})
@@ -87,9 +102,14 @@ async def find_existing_filenames(
         )
         # Read the buckets before the completeness check: a partial response's
         # positives are still real, and the error hands them on.
-        buckets = response.get("aggregations", {}).get("filenames", {}).get("buckets", [])
-        found.update(bucket["key"] for bucket in buckets if bucket.get("key"))
-        _raise_if_incomplete(response, found)
+        buckets = _filename_buckets(response)
+        if buckets is not None:
+            found.update(
+                bucket["key"]
+                for bucket in buckets
+                if isinstance(bucket, dict) and bucket.get("key")
+            )
+        _raise_if_incomplete(response, found, missing_aggregation=buckets is None)
     return found
 
 

@@ -254,6 +254,10 @@ async def test_connector_check_duplicates_bucket_filter_is_existence_based():
                 },
                 "unique_document_ids": {"buckets": []},
                 "unique_filenames": {"buckets": []},
+                # The cross-source filename lookup shares this fake: no name is
+                # indexed from another source. Without the aggregation the
+                # lookup fails closed instead of reading "absent".
+                "filenames": {"buckets": []},
             }
         }
     )
