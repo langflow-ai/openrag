@@ -615,14 +615,14 @@ describe("TaskProvider — skipped files (duplicate detection)", () => {
           result: {
             reason: "duplicate_not_replaceable",
             warning:
-              "A document with this name already exists, and you don't have permission to replace it.",
+              "A document with this name already exists and could not be replaced. You may not have permission to replace it.",
           },
         },
       },
       successful_files: 1,
       title: "Existing document not replaced",
       description:
-        "1 file not replaced — you don't have permission to replace the existing document",
+        "1 file not replaced — you may not have permission to replace the existing document",
     },
     {
       name: "some files uploaded, some refused, some duplicate content",
@@ -648,7 +648,7 @@ describe("TaskProvider — skipped files (duplicate detection)", () => {
       successful_files: 4,
       title: "Existing documents not replaced",
       description:
-        "1 file uploaded successfully, 1 file skipped (duplicate content), 2 files not replaced — you don't have permission to replace the existing documents",
+        "1 file uploaded successfully, 1 file skipped (duplicate content), 2 files not replaced — you may not have permission to replace the existing documents",
     },
   ];
 

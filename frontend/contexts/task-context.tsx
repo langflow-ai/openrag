@@ -651,7 +651,7 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
             parts.push(
               `${notReplaceableFiles} file${
                 notReplaceableFiles !== 1 ? "s" : ""
-              } not replaced — you don't have permission to replace the existing document${
+              } not replaced — you may not have permission to replace the existing document${
                 notReplaceableFiles !== 1 ? "s" : ""
               }`,
             );

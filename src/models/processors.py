@@ -78,7 +78,8 @@ DuplicateAction = Literal["proceed", "replaced", DuplicateSkipAction]
 # Derived from the type, so the runtime check and the type cannot drift apart.
 DUPLICATE_SKIP_ACTIONS: tuple[DuplicateSkipAction, ...] = get_args(DuplicateSkipAction)
 DUPLICATE_NOT_REPLACEABLE_WARNING = (
-    "A document with this name already exists, and you don't have permission to replace it."
+    "A document with this name already exists and could not be replaced. "
+    "You may not have permission to replace it."
 )
 DUPLICATE_CONTENT_WARNING = (
     "Identical content already exists in the knowledge base under a different filename."
@@ -410,11 +411,14 @@ class TaskProcessor:
                     filename=filename,
                 )
                 return "proceed"
+            # "Still indexed" can also mean the re-check was inconclusive and fell
+            # back to assume_exists, so the log does not claim a permission denial.
             logger.warning(
-                "Failed to replace the existing document. Error: it is outside the "
-                "user's replace scope (owned by another user, shared without "
-                "knowledge:delete:anonymous, or no owner id to scope by); "
-                "skipping the file.",
+                "Failed to replace the existing document. Error: it is still indexed "
+                "and the delete matched none of its chunks (outside the user's replace "
+                "scope: owned by another user, shared without "
+                "knowledge:delete:anonymous, or no owner id to scope by; or the "
+                "existence re-check was inconclusive); skipping the file.",
                 filename=filename,
                 owner_user_id=owner_user_id,
                 shared=shared,
