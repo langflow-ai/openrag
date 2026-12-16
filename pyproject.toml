@@ -124,6 +124,10 @@ markers = [
 
 [tool.uv]
 package = true
+constraint-dependencies = [
+    # Bound memory used by the HTTPX2 line decoder (CVE-2026-142020).
+    "httpx2>=2.18.0",
+]
 # LiteLLM's current stable releases retain a stale ``filelock<4`` upper bound.
 # Override it until LiteLLM publishes a compatible bound; 4.2.1 is required by
 # the container CVE remediation baseline.
