@@ -245,8 +245,9 @@ class TaskProcessor:
 
         ``on_error`` picks the answer when OpenSearch stays unreachable after
         retries, or keeps answering from only some shards (a partial result
-        raises ``IncompleteFilenameLookupError`` and is retried like any other
-        failure), as on ``check_document_exists``:
+        with no match raises ``IncompleteFilenameLookupError`` and is retried
+        like any other failure; one whose responding shards confirmed a match
+        answers True, see ``filename_exists``), as on ``check_document_exists``:
           * ``"assume_missing"`` (duplicate gate): safer to reprocess than skip.
           * ``"assume_exists"`` (the re-check after a replace deleted nothing):
             "missing" would ingest the file next to a document the user may
@@ -259,22 +260,21 @@ class TaskProcessor:
         (default ~1s), and the user-scoped client cannot force an
         ``indices:admin/refresh`` (it lacks the privilege).
         """
-        from utils.opensearch_filenames import find_existing_filenames
+        from utils.opensearch_filenames import filename_exists
 
         max_retries = 3
         retry_delay = 1.0
 
-        candidate_filenames = get_filename_aliases(filename)
-        if not candidate_filenames:
+        if not get_filename_aliases(filename):
             return False
 
         for attempt in range(max_retries):
             try:
                 # One bulk existence check covering every alias — the shared
-                # query semantic used by all duplicate-detection altitudes.
-                if await find_existing_filenames(
-                    candidate_filenames, opensearch_client, get_index_name()
-                ):
+                # query semantic used by all duplicate-detection altitudes, and
+                # the same single-filename rule as the UI pre-check (a partial
+                # lookup that confirmed a match counts as existing).
+                if await filename_exists(filename, opensearch_client, get_index_name()):
                     return True
                 # No alias exists. For post-ingest verification, the document
                 # may not be visible yet within the near-real-time refresh

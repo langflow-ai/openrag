@@ -252,6 +252,40 @@ async def test_resolve_duplicate_keeps_skip_when_recheck_is_partial(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_resolve_duplicate_skips_on_timed_out_lookup_with_a_match(monkeypatch):
+    """r4938157165: the duplicate gate's lookup times out, but a responding
+    shard already confirmed the name. That match must keep the duplicate path.
+    Dropping it fell back to assume_missing and ingested the file beside the
+    existing document."""
+    from models.processors import TaskProcessor
+
+    monkeypatch.setattr("models.processors.get_index_name", lambda: "documents")
+    sleep = AsyncMock()
+    monkeypatch.setattr("models.processors.asyncio.sleep", sleep)
+
+    timed_out_hit = {
+        "timed_out": True,
+        "_shards": {"total": 2, "successful": 2, "failed": 0},
+        "aggregations": {"filenames": {"buckets": [{"key": "report.pdf", "doc_count": 3}]}},
+    }
+    opensearch_client = AsyncMock()
+    opensearch_client.search = AsyncMock(return_value=timed_out_hit)
+
+    result = await TaskProcessor().resolve_duplicate_filename(
+        "report.pdf",
+        opensearch_client,
+        replace=False,
+        owner_user_id="alice",
+        allow_anonymous_delete=False,
+    )
+
+    assert result == "skip"
+    # Settled by the confirmed match: no retry, no inconclusive fallback.
+    assert opensearch_client.search.await_count == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("on_error", "expected"), [("assume_missing", False), ("assume_exists", True)]
 )
