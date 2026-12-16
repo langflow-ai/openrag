@@ -43,6 +43,9 @@ describe("runtime connector catalog", () => {
         http.get("/api/connectors/sharepoint_onprem/status", () =>
           HttpResponse.json({ connections: [] }),
         ),
+        http.get("/api/connectors/sharepoint_onprem/directory", () =>
+          HttpResponse.json({ profile: null, enabled: false }),
+        ),
         http.get("/api/connectors/sharepoint_onprem/plugin-defaults", () =>
           HttpResponse.json({
             connection_id: null,

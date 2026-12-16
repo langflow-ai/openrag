@@ -281,7 +281,7 @@ async def get_api_key_user_async(
     return await resolve_api_key_user(request, api_key_service, session_manager)
 
 
-def require_permission(perm: str):
+def require_permission(perm: str, *, always_enforce: bool = False):
     """FastAPI dependency factory enforcing a permission on the current user."""
 
     async def _dep(
@@ -289,7 +289,7 @@ def require_permission(perm: str):
         user: User = Depends(get_current_user),
         rbac=Depends(get_rbac_service),
     ) -> User:
-        return await enforce_permission(request, user, rbac, perm)
+        return await enforce_permission(request, user, rbac, perm, always_enforce=always_enforce)
 
     return _dep
 

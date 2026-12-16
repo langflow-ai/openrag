@@ -29,6 +29,8 @@ from utils.run_mode_utils import is_run_mode_saas
 
 logger = get_logger(__name__)
 
+_require_directory_admin = require_permission("connectors:manage:access", always_enforce=True)
+
 # Real entity tags (S3, SharePoint "{GUID},N") are well under 100 characters.
 _MAX_ETAG_LENGTH = 256
 
@@ -108,6 +110,47 @@ async def _allowed_plugin(connector_type: str, request: Request, session: AsyncS
     if await _connector_access_denied(request, session, connector_type):
         raise HTTPException(403, "Connector not available")
     return cls
+
+
+def _directory_plugin(connector_type: str):
+    plugin = _plugin(connector_type)
+    if not getattr(plugin, "WORKSPACE_DIRECTORY_SETTINGS", False):
+        raise HTTPException(404, "Directory integration not available")
+    return plugin
+
+
+async def directory_settings(
+    connector_type: str,
+    _user: User = Depends(_require_directory_admin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    return await _directory_plugin(connector_type).get_directory_settings(session)
+
+
+async def save_directory_settings(
+    connector_type: str,
+    request: Request,
+    user: User = Depends(_require_directory_admin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    plugin = _directory_plugin(connector_type)
+    try:
+        data = await request.json()
+        if not isinstance(data, dict) or data.keys() != {"profile"}:
+            raise ValueError
+        return await plugin.save_directory_settings(session, data["profile"], user.db_user_id)
+    except ValueError:
+        raise HTTPException(422, "Select the deployment-approved directory profile") from None
+
+
+async def test_directory_connection(
+    connector_type: str,
+    _user: User = Depends(_require_directory_admin),
+):
+    plugin = _directory_plugin(connector_type)
+    if not await asyncio.to_thread(plugin.test_directory_connection):
+        raise HTTPException(503, "Directory connection could not be verified")
+    return {"verified": True}
 
 
 async def _owned_connection(manager, connector_type: str, connection_id: str, user_id: str):
