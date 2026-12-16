@@ -389,15 +389,15 @@ wheels = [
 
 [[package]]
 name = "authlib"
-version = "1.10.0b3"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
     { name = "joserfc" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1c/32/bc96b5d4d40d3d255019926ab86f375dc5766de9ce53e20cc15d448577c5/authlib-1.10.0b3.tar.gz", hash = "sha256:44ec6bb2c9e9bad342b9d02343d5ac2d335cff79e04fa03781cca4b264b0d095", size = 247557, upload-time = "2026-12-11T08:49:00.979Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/04/96/6e7ed72bb49762a9b65d51c4cb235d793f0485cd8d6f7e9404ce955a4808/authlib-1.9.5.tar.gz", hash = "sha256:3f031d5e9b6486089e91e8f7f1b68f36275f3151c66460d650fc90d420545fd7", size = 183564, upload-time = "2026-11-05T16:13:18.409Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cb/0d/4c843faeb3b72184f51a56f4bc8ae1a21770adc6f64a6705db4a93a0fdca/authlib-1.10.0b3-py3-none-any.whl", hash = "sha256:27d117ac83d983c3e4472b07358fd2636fac75eb8a0f18fb570ab720d6f63bc3", size = 344195, upload-time = "2026-12-11T08:48:59.442Z" },
+    { url = "https://files.pythonhosted.org/packages/58/d7/d384e7a639dd1d018767ba0fe39601b61cded066bb7af38db31ec998252d/authlib-1.9.5-py2.py3-none-any.whl", hash = "sha256:e32a63e3d869196b61816b2602231862179a2ffc29358c009d1f022c8b86a8b2", size = 267074, upload-time = "2026-11-05T16:13:16.766Z" },
 ]
 
 [[package]]
@@ -2925,7 +2925,7 @@ requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20.0" },
     { name = "alembic", specifier = ">=1.13.0" },
     { name = "asyncpg", specifier = ">=0.30.0" },
-    { name = "authlib", specifier = ">=1.10.0b3,<2.0.0" },
+    { name = "authlib", specifier = ">=1.9.1,<2.0.0" },
     { name = "azure-storage-blob", specifier = ">=12.20.0" },
     { name = "boto3", specifier = ">=1.35.0" },
     { name = "cachetools", specifier = ">=5.5.0" },
