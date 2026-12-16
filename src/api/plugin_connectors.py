@@ -19,7 +19,9 @@ from connectors.registry import get_plugin_connector_class, plugin_config_fields
 from dependencies import (
     get_connector_service,
     get_db_session,
+    get_rbac_service,
     get_session_manager,
+    has_effective_permission,
     require_permission,
 )
 from session_manager import User
@@ -401,6 +403,7 @@ async def plugin_picker_children(
     session_manager=Depends(get_session_manager),
     user: User = Depends(require_permission("connectors:use")),
     session: AsyncSession = Depends(get_db_session),
+    rbac=Depends(get_rbac_service),
 ):
     cls = await _allowed_plugin(connector_type, request, session)
     if cls.BROWSE_CAPABILITY not in ("hierarchical", "flat"):
@@ -490,9 +493,24 @@ async def plugin_picker_children(
     from api.connectors import enrich_plugin_picker_nodes
 
     try:
-        nodes = await enrich_plugin_picker_nodes(
-            connector_type, nodes, session_manager, user.user_id, user.jwt_token
+        # "Update available" is limited to what this user's re-ingest could
+        # replace, the same scope the sync itself uses.
+        allow_anonymous_delete = await has_effective_permission(
+            request, user, rbac, "knowledge:delete:anonymous"
         )
-    except Exception:
+        nodes = await enrich_plugin_picker_nodes(
+            connector_type,
+            nodes,
+            session_manager,
+            user.user_id,
+            user.jwt_token,
+            allow_anonymous_delete=allow_anonymous_delete,
+        )
+    except Exception as error:
+        logger.error(
+            "Failed to add index status to plugin picker nodes",
+            connector_type=connector_type,
+            error=str(error),
+        )
         raise HTTPException(503, "Picker status unavailable") from None
     return {"nodes": nodes, "next_cursor": next_cursor}

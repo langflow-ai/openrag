@@ -32,7 +32,7 @@ def _setup_search(monkeypatch, filters, existing_filenames):
 
     admin_client = SimpleNamespace(search_calls=[])
 
-    async def admin_search(*, index, body):
+    async def admin_search(*, index, body, **_params):
         admin_client.search_calls.append(body)
         return {
             "aggregations": {

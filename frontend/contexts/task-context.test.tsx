@@ -595,6 +595,158 @@ describe("TaskProvider — skipped files (duplicate detection)", () => {
     );
   });
 
+  const refusedOverwriteCases: Array<{
+    name: string;
+    files: NonNullable<Task["files"]>;
+    successful_files: number;
+    failed_files?: number;
+    title: string;
+    description: string;
+  }> = [
+    {
+      name: "every file was refused",
+      files: {
+        "theirs.pdf": {
+          status: "skipped",
+          error: "",
+          result: {
+            reason: "duplicate_not_replaceable",
+            warning:
+              "A document with this name already exists and could not be replaced. You may not have permission to replace it.",
+          },
+        },
+      },
+      successful_files: 1,
+      title: "Existing document not replaced",
+      description:
+        "1 file not replaced — you may not have permission to replace the existing document",
+    },
+    {
+      name: "some files uploaded, some refused, some duplicate content",
+      files: {
+        "new.pdf": { status: "completed", error: "" },
+        "same.pdf": {
+          status: "skipped",
+          error: "",
+          result: { reason: "duplicate_content", warning: "Duplicate" },
+        },
+        "a.pdf": {
+          status: "skipped",
+          error: "",
+          result: { reason: "duplicate_not_replaceable" },
+        },
+        "b.pdf": {
+          status: "skipped",
+          error: "",
+          result: { reason: "duplicate_not_replaceable" },
+        },
+      },
+      // Backend counts every skip in successful_files: 1 real + 3 skipped.
+      successful_files: 4,
+      title: "Existing documents not replaced",
+      description:
+        "1 file uploaded successfully, 1 file skipped (duplicate content), 2 files not replaced — you may not have permission to replace the existing documents",
+    },
+    {
+      // r4938157142: the failure branch used to drop the refusal and fall
+      // through to "Task completed".
+      name: "one file uploaded, one refused, one failed",
+      files: {
+        "new.pdf": { status: "completed", error: "" },
+        "theirs.pdf": {
+          status: "skipped",
+          error: "",
+          result: { reason: "duplicate_not_replaceable" },
+        },
+        "broken.pdf": { status: "failed", error: "Docling conversion failed" },
+      },
+      // 1 real + 1 skipped.
+      successful_files: 2,
+      failed_files: 1,
+      title: "Existing document not replaced",
+      description:
+        "1 file uploaded successfully, 1 file failed, 1 file not replaced — you may not have permission to replace the existing document",
+    },
+    {
+      // The refusal outranks the "cancelled" info toast.
+      name: "one file refused, one cancelled",
+      files: {
+        "theirs.pdf": {
+          status: "skipped",
+          error: "",
+          result: { reason: "duplicate_not_replaceable" },
+        },
+        "stopped.pdf": {
+          status: "failed",
+          error: "File cancelled by user",
+          failure_phase: "cancelled",
+        },
+      },
+      successful_files: 1,
+      failed_files: 1,
+      title: "Existing document not replaced",
+      description:
+        "1 file cancelled, 1 file not replaced — you may not have permission to replace the existing document",
+    },
+  ];
+
+  it.each(
+    refusedOverwriteCases,
+  )("emits a warning toast, not 'Task completed', when $name", async ({
+    files,
+    successful_files,
+    failed_files = 0,
+    title,
+    description,
+  }) => {
+    // gh-123552: an overwrite the user explicitly asked for was refused, so
+    // the existing document is unchanged. A green "Task completed — 0 files
+    // uploaded successfully" hid that.
+    const qc = createTestQueryClient();
+
+    let callCount = 0;
+    const runningTask: Task = makeTask({
+      task_id: "task-nr",
+      status: "running",
+      files: Object.fromEntries(
+        Object.keys(files).map((name) => [
+          name,
+          { status: "running", error: "" },
+        ]),
+      ),
+    });
+    const completedTask: Task = {
+      ...runningTask,
+      status: "completed",
+      successful_files,
+      failed_files,
+      files,
+    };
+
+    server.use(
+      http.get("/api/tasks/enhanced", () => {
+        callCount++;
+        return HttpResponse.json({
+          tasks: [callCount === 1 ? runningTask : completedTask],
+        });
+      }),
+    );
+
+    renderHook(() => useTask(), { wrapper: wrapper(qc) });
+
+    await waitFor(
+      () =>
+        expect(toast.warning).toHaveBeenCalledWith(
+          title,
+          expect.objectContaining({ description }),
+        ),
+      { timeout: 5000 },
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
   it("keeps skipped file overlays in the table after task completion", async () => {
     const qc = createTestQueryClient();
 

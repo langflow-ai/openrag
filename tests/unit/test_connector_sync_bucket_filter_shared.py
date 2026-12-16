@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from api.connectors import ConnectorSyncBody, connector_sync
+from api.connectors import ConnectorSyncBody, SyncedFileState, connector_sync
 
 
 def _make_connection():
@@ -64,7 +64,7 @@ async def test_bucket_filter_sync_forwards_shared_to_new_and_changed_batches():
         ),
         patch(
             "api.connectors.get_synced_file_state_map",
-            new=AsyncMock(return_value={"changed-file-1": 0.0}),
+            new=AsyncMock(return_value={"changed-file-1": SyncedFileState(modified_time_ms=0.0)}),
         ),
         patch(
             "api.connectors.classify_remote_file_change",

@@ -53,7 +53,7 @@ def _session_manager_finding(*indexed_filenames: str, synced_ids: tuple[str, ...
     synced = set(synced_ids)
     client = AsyncMock()
 
-    async def search(*, index, body):
+    async def search(*, index, body, **_params):
         terms = body["query"].get("terms")
         if terms is not None:
             asked = terms["filename"]
