@@ -80,6 +80,31 @@ def build_connector_file_chunks_query(
     return query
 
 
+def build_same_source_replace_query(
+    filename: str,
+    file_id: str,
+    *,
+    connector_type: str | None,
+    include_ownerless: bool,
+) -> dict[str, Any]:
+    """Chunks of one connector source file indexed under ``filename``, whoever
+    owns them — the scope a ``knowledge:delete:any`` sync replaces.
+
+    Pinned by the stable connector id (and type), so a different document that
+    merely shares the name is out of scope. Run with the caller's user-scoped
+    client, so DLS still limits it to copies the caller can see. Ownerless
+    chunks stay behind ``knowledge:delete:anonymous`` (``include_ownerless``).
+    """
+    from utils.file_utils import get_filename_aliases
+
+    query = build_connector_file_chunks_query([file_id], connector_type=connector_type)
+    filters = query["bool"]["filter"]
+    filters.append({"terms": {"filename": get_filename_aliases(filename) or [filename]}})
+    if not include_ownerless:
+        filters.append({"exists": {"field": "owner"}})
+    return query
+
+
 async def delete_connector_file_chunks(
     file_ids: Iterable[str],
     opensearch_client,

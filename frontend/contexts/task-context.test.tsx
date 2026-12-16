@@ -543,6 +543,63 @@ describe("TaskProvider — skipped files (duplicate detection)", () => {
     );
   });
 
+  it("reports a filename-duplicate skip instead of '0 files uploaded successfully'", async () => {
+    const qc = createTestQueryClient();
+
+    let callCount = 0;
+    const runningTask: Task = makeTask({
+      task_id: "task-4b",
+      status: "running",
+      files: { "netflix.pptx": { status: "running", error: "" } },
+    });
+    const completedTask: Task = {
+      ...runningTask,
+      status: "completed",
+      // Backend counts the skipped file in successful_files.
+      successful_files: 1,
+      failed_files: 0,
+      files: {
+        "netflix.pptx": {
+          status: "skipped",
+          error: "",
+          result: {
+            reason: "duplicate_filename",
+            warning:
+              "A file with this name already exists and you do not have permission to replace it.",
+          },
+        },
+      },
+    };
+
+    server.use(
+      http.get("/api/tasks/enhanced", () => {
+        callCount++;
+        return HttpResponse.json({
+          tasks: [callCount === 1 ? runningTask : completedTask],
+        });
+      }),
+    );
+
+    renderHook(() => useTask(), { wrapper: wrapper(qc) });
+
+    await waitFor(() => expect(callCount).toBeGreaterThanOrEqual(2), {
+      timeout: 5000,
+    });
+
+    await waitFor(
+      () =>
+        expect(toast.warning).toHaveBeenCalledWith(
+          "Duplicate file skipped",
+          expect.objectContaining({
+            description:
+              "1 file skipped — a file with this name already exists",
+          }),
+        ),
+      { timeout: 5000 },
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
   it("emits a success toast with skip count when some files succeed and some are skipped", async () => {
     const qc = createTestQueryClient();
 
