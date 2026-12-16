@@ -769,7 +769,7 @@ async def test_connector_service_mints_plain_jwt_when_session_user_is_missing(
     from connectors.service import ConnectorService
 
     service = ConnectorService(
-        patched_async_client=None,
+        app_clients=None,
         embed_model="test",
         index_name="test-index",
         session_manager=session_manager,

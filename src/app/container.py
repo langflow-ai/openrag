@@ -35,7 +35,7 @@ from services.langflow_llm_token_service import LangflowLlmTokenService
 from services.langflow_mcp_service import LangflowMCPService
 from services.models_service import ModelsService
 from services.monitor_service import MonitorService
-from services.search_service import SearchService, register_search_service
+from services.search_service import SearchService
 from services.task_service import TaskService
 from session_manager import SessionManager
 from utils.jwt_keygen import generate_jwt_keys
@@ -95,7 +95,6 @@ async def initialize_services():
         document_index_writer=document_index_writer,
     )
     search_service = SearchService(session_manager, models_service)
-    register_search_service(search_service)
 
     # Backend-side Docling polling coordinator. Constructed once as a
     # singleton (it is stateless) and gated by ENABLE_BACKEND_DOCLING_POLLING
@@ -129,7 +128,7 @@ async def initialize_services():
     langflow_mcp_service = LangflowMCPService()
 
     connector_service = ConnectorService(
-        patched_async_client=clients,
+        app_clients=clients,
         embed_model=get_embedding_model(),
         index_name=get_index_name(),
         task_service=task_service,
@@ -225,6 +224,7 @@ async def initialize_services():
         session_ownership_service,
         document_service=document_service,
         models_service=models_service,
+        search_service=search_service,
     )
     chat_service = ChatService(
         flows_service=flows_service,
