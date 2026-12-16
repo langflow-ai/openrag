@@ -15,7 +15,12 @@ import pytest
 
 from models.tasks import DoclingPhaseStatus, FileTask, IngestionPhase, TaskStatus, UploadTask
 from services.docling_service import PASSWORD_PROTECTED_PDF_DETAIL
-from services.task_service import TaskService, _opensearch_failure_metadata
+from services.task_service import (
+    TaskService,
+    _embedding_dimension_failure_metadata,
+    _opensearch_failure_metadata,
+)
+from utils.embedding_fields import EmbeddingDimensionMismatchError
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -440,6 +445,43 @@ class TestInferFailureMetadata:
         assert meta["component"] == "openrag"
         assert meta["failure_phase"] == "file_validation"
         assert meta["actionable_by"] == "USER_ACTIONABLE"
+
+    def test_embedding_dimension_mismatch_is_not_a_duplicate_file(self, task_service):
+        """A model whose dimension changed must not be reported as a duplicate upload."""
+        error = EmbeddingDimensionMismatchError("chunk_embedding_nomic_embed_text", 768, 1024)
+        ft = _make_file_task(
+            phase=IngestionPhase.LANGFLOW,
+            docling_status=DoclingPhaseStatus.SUCCESS,
+            error=f"Failed to index document: {error}",
+        )
+        meta = task_service._infer_failure_metadata(ft)
+        assert meta == {
+            "component": "opensearch",
+            "failure_phase": "indexing",
+            "user_facing_message": str(error),
+            "actionable_by": "USER_ACTIONABLE",
+        }
+        assert meta["user_facing_message"] != "A file with this name already exists."
+
+    def test_inconsistent_embedding_batch_is_not_a_stored_dimension_conflict(self, task_service):
+        """A provider returning mixed vector lengths is not an index-field conflict.
+
+        DocumentIndexWriter raises "Embedding dimension mismatch in batch: ..." for
+        that case. It must keep its own classification rather than being reported
+        as a user-actionable OpenSearch error that exposes an internal chunk id.
+        """
+        error = (
+            "Failed to index document: Embedding dimension mismatch in batch: "
+            "expected 768, got 1024 for chunk-internal-42"
+        )
+        ft = _make_file_task(
+            phase=IngestionPhase.LANGFLOW,
+            docling_status=DoclingPhaseStatus.SUCCESS,
+            error=error,
+        )
+        assert _embedding_dimension_failure_metadata(error) is None
+        meta = task_service._infer_failure_metadata(ft)
+        assert not (meta and meta.get("component") == "opensearch")
 
     def test_unknown_failure_returns_none(self, task_service):
         ft = _make_file_task(
