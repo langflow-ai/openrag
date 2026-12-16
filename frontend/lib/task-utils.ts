@@ -62,6 +62,29 @@ export function isTaskFileWarning(fileInfo: TaskFileEntry): boolean {
   return fileInfo.status === "skipped" && !isDeletedAtSourceFile(fileInfo);
 }
 
+/**
+ * The reason a skipped ("Warning") file was not ingested, from the backend's
+ * `result.warning`: an existing document that could not be replaced, a
+ * same-named or same-content duplicate, and so on. Reason-agnostic on
+ * purpose: a new skip reason shows its own text without a frontend change.
+ * Undefined for any other row, or when the backend sent no usable text.
+ */
+export function getTaskFileWarningMessage(
+  fileInfo: TaskFileEntry,
+): string | undefined {
+  if (!isTaskFileWarning(fileInfo)) {
+    return undefined;
+  }
+  const result = fileInfo.result;
+  if (!result || typeof result !== "object") {
+    return undefined;
+  }
+  const warning = (result as { warning?: unknown }).warning;
+  return typeof warning === "string" && warning.trim()
+    ? warning.trim()
+    : undefined;
+}
+
 export function getTaskFileDialogStatusLabel(
   fileInfo: TaskFileEntry,
   taskError?: string,

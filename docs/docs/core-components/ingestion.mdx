@@ -96,7 +96,10 @@ In [OAuth mode](/knowledge#auth), you can also see documents that other users ad
 Your sync doesn't update these documents, even if the source file has changed.
 Only the user who added a document can update it, by running their own sync.
 In the cloud storage file picker, these files show as **Ingested** rather than **Update available**.
-If you re-ingest one of them and choose to overwrite it, the file is skipped with the message `A document with this name already exists, and you don't have permission to replace it.`
+If you re-ingest one of them and choose to overwrite it, the file is skipped and the existing document is left unchanged.
+OpenRAG shows an **Existing document not replaced** notification when the ingestion finishes.
+In the task details, which you can open by selecting **View** in the notification, the file is marked **Warning**. Expand it to see the reason: `A document with this name already exists and could not be replaced. You may not have permission to replace it.`
+The **Knowledge** page continues to list the existing document, not your copy.
 
 ## Ingest knowledge from URLs {#url-flow}
 

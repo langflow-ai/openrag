@@ -7,6 +7,7 @@ import {
   getDuplicateContentFileCount,
   getNotReplaceableFileCount,
   getTaskFileDialogStatusLabel,
+  getTaskFileWarningMessage,
   getTaskIssueFileEntries,
   isDeletedAtSourceFile,
   isTaskFileWarning,
@@ -305,5 +306,69 @@ describe("getNotReplaceableFileCount — refused overwrites", () => {
 
   it("returns 0 for a task without files", () => {
     expect(getNotReplaceableFileCount({ ...task, files: undefined })).toBe(0);
+  });
+});
+
+describe("getTaskFileWarningMessage — the reason a file was skipped", () => {
+  const notReplaced =
+    "A document with this name already exists and could not be replaced. " +
+    "You may not have permission to replace it.";
+
+  it("returns the backend's warning for a skipped file, trimmed", () => {
+    expect(
+      getTaskFileWarningMessage(
+        entry({
+          status: "skipped",
+          result: {
+            reason: "duplicate_not_replaceable",
+            warning: `  ${notReplaced}\n`,
+          },
+        }),
+      ),
+    ).toBe(notReplaced);
+  });
+
+  it("is reason-agnostic: any skip reason's warning is shown", () => {
+    expect(
+      getTaskFileWarningMessage(
+        entry({
+          status: "skipped",
+          result: { reason: "duplicate_filename", warning: "Already exists." },
+        }),
+      ),
+    ).toBe("Already exists.");
+  });
+
+  it.each([
+    ["no result", entry({ status: "skipped" })],
+    ["a non-object result", entry({ status: "skipped", result: "skipped" })],
+    ["no warning", entry({ status: "skipped", result: { reason: "x" } })],
+    [
+      "a blank warning",
+      entry({ status: "skipped", result: { warning: "   " } }),
+    ],
+    [
+      "a non-string warning",
+      entry({ status: "skipped", result: { warning: 42 } }),
+    ],
+  ])("is undefined for a skipped file with %s", (_label, fileInfo) => {
+    expect(getTaskFileWarningMessage(fileInfo)).toBeUndefined();
+  });
+
+  it.each([
+    [
+      "a completed file",
+      entry({ status: "completed", result: { warning: "x" } }),
+    ],
+    ["a failed file", entry({ status: "failed", result: { warning: "x" } })],
+    [
+      "a source-deleted file",
+      entry({
+        status: "skipped",
+        result: { reason: "deleted_at_source", warning: "x" },
+      }),
+    ],
+  ])("is undefined for %s, which is not a warning row", (_label, fileInfo) => {
+    expect(getTaskFileWarningMessage(fileInfo)).toBeUndefined();
   });
 });
