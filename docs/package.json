@@ -71,7 +71,7 @@
     "@docsearch/react": "^4.6.3",
     "launch-editor": "2.14.2",
     "shell-quote": "1.11.0",
-    "http-proxy-middleware": "^2.0.10",
+    "http-proxy-middleware": "^2.0.12",
     "websocket-driver": "^0.8.3",
     "js-yaml": "5.4.2",
     "joi": "17.13.9",
