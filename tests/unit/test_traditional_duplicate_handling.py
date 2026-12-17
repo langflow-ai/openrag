@@ -13,6 +13,8 @@ import pytest
 
 from models.processors import (
     DUPLICATE_FILENAME_WARNING,
+    DUPLICATE_NOT_REPLACEABLE_WARNING,
+    DUPLICATE_SKIP_ACTIONS,
     DocumentFileProcessor,
     LangflowFileProcessor,
     S3FileProcessor,
@@ -153,8 +155,9 @@ async def test_langflow_processor_duplicate_exists_no_replace():
 @pytest.mark.asyncio
 async def test_resolve_duplicate_skips_when_delete_removes_nothing():
     """If replace is requested but deletion removes 0 chunks (e.g. owner_user_id
-    missing on a private sync), resolve_duplicate_filename must return 'skip'
-    instead of falsely reporting 'replaced'."""
+    missing on a private sync), resolve_duplicate_filename must return a skip
+    instead of falsely reporting 'replaced'. It is the not-replaceable skip, so
+    the user is told the replace was not allowed rather than "already exists"."""
     from models.processors import TaskProcessor
 
     processor = TaskProcessor()
@@ -171,8 +174,140 @@ async def test_resolve_duplicate_skips_when_delete_removes_nothing():
         allow_anonymous_delete=True,
     )
 
-    assert result == "skip"
+    assert result == "skip_not_replaceable"
+    assert result in DUPLICATE_SKIP_ACTIONS
     processor.delete_document_by_filename.assert_awaited_once()
+    # The document is re-checked before blaming permissions, and an
+    # inconclusive re-check must keep the skip.
+    assert processor.check_filename_exists.await_count == 2
+    assert processor.check_filename_exists.await_args.kwargs["on_error"] == "assume_exists"
+
+
+@pytest.mark.asyncio
+async def test_resolve_duplicate_proceeds_when_document_vanished_before_delete():
+    """A document deleted between the existence check and the replace-delete
+    (e.g. a concurrent DELETE /documents) leaves nothing to replace. That is
+    not a permission problem: ingest the file as new."""
+    from models.processors import TaskProcessor
+
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(side_effect=[True, False])
+    processor.delete_document_by_filename = AsyncMock(return_value=0)
+
+    result = await processor.resolve_duplicate_filename(
+        "report.pdf",
+        AsyncMock(),
+        replace=True,
+        owner_user_id="user-123",
+        allow_anonymous_delete=False,
+    )
+
+    assert result == "proceed"
+    assert result not in DUPLICATE_SKIP_ACTIONS
+    processor.delete_document_by_filename.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_resolve_duplicate_keeps_skip_when_recheck_is_partial(monkeypatch):
+    """gh-123552 review: after a replace deleted nothing, a re-check answered
+    by only some shards must not read as "the document vanished". The failed
+    shard can hold the other user's document, so proceeding would ingest a
+    same-named duplicate beside it. The partial answer is retried and then
+    treated as inconclusive, which keeps the skip."""
+    from models.processors import TaskProcessor
+
+    monkeypatch.setattr("models.processors.get_index_name", lambda: "documents")
+    monkeypatch.setattr("models.processors.asyncio.sleep", AsyncMock())
+
+    complete_hit = {
+        "_shards": {"total": 2, "successful": 2, "failed": 0},
+        "aggregations": {"filenames": {"buckets": [{"key": "report.pdf", "doc_count": 3}]}},
+    }
+    partial_miss = {
+        "_shards": {"total": 2, "successful": 1, "failed": 1},
+        "aggregations": {"filenames": {"buckets": []}},
+    }
+    opensearch_client = AsyncMock()
+    # First call: the duplicate gate sees the document. Every later call (the
+    # re-check and its retries) only hears from the shard that lacks it.
+    opensearch_client.search = AsyncMock(side_effect=[complete_hit] + [partial_miss] * 3)
+
+    processor = TaskProcessor()
+    processor.delete_document_by_filename = AsyncMock(return_value=0)
+
+    result = await processor.resolve_duplicate_filename(
+        "report.pdf",
+        opensearch_client,
+        replace=True,
+        owner_user_id="alice",
+        allow_anonymous_delete=False,
+    )
+
+    assert result == "skip_not_replaceable"
+    assert opensearch_client.search.await_count == 4
+    assert all(
+        call.kwargs["allow_partial_search_results"] is False
+        for call in opensearch_client.search.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_duplicate_skips_on_timed_out_lookup_with_a_match(monkeypatch):
+    """r4938157165: the duplicate gate's lookup times out, but a responding
+    shard already confirmed the name. That match must keep the duplicate path.
+    Dropping it fell back to assume_missing and ingested the file beside the
+    existing document."""
+    from models.processors import TaskProcessor
+
+    monkeypatch.setattr("models.processors.get_index_name", lambda: "documents")
+    sleep = AsyncMock()
+    monkeypatch.setattr("models.processors.asyncio.sleep", sleep)
+
+    timed_out_hit = {
+        "timed_out": True,
+        "_shards": {"total": 2, "successful": 2, "failed": 0},
+        "aggregations": {"filenames": {"buckets": [{"key": "report.pdf", "doc_count": 3}]}},
+    }
+    opensearch_client = AsyncMock()
+    opensearch_client.search = AsyncMock(return_value=timed_out_hit)
+
+    result = await TaskProcessor().resolve_duplicate_filename(
+        "report.pdf",
+        opensearch_client,
+        replace=False,
+        owner_user_id="alice",
+        allow_anonymous_delete=False,
+    )
+
+    assert result == "skip"
+    # Settled by the confirmed match: no retry, no inconclusive fallback.
+    assert opensearch_client.search.await_count == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("on_error", "expected"), [("assume_missing", False), ("assume_exists", True)]
+)
+async def test_check_filename_exists_on_error_picks_the_inconclusive_answer(
+    monkeypatch, on_error, expected
+):
+    """When OpenSearch stays unreachable, the duplicate gate assumes missing
+    (reprocess rather than skip), while the post-zero-delete re-check assumes
+    the document is still there so it never ingests beside someone else's."""
+    from models.processors import TaskProcessor
+
+    monkeypatch.setattr(
+        "utils.opensearch_filenames.find_existing_filenames",
+        AsyncMock(side_effect=TimeoutError("opensearch down")),
+    )
+    monkeypatch.setattr("models.processors.asyncio.sleep", AsyncMock())
+
+    result = await TaskProcessor().check_filename_exists(
+        "report.pdf", AsyncMock(), on_error=on_error
+    )
+
+    assert result is expected
 
 
 @pytest.mark.asyncio
@@ -440,3 +575,52 @@ async def test_resolve_duplicate_filename_forwards_the_permission(monkeypatch):
     assert (
         processor.delete_document_by_filename.await_args.kwargs["allow_anonymous_delete"] is False
     )
+
+
+def test_mark_duplicate_skipped_reports_a_replace_that_was_not_allowed():
+    """A confirmed overwrite of a document the user may not replace (another
+    user's, visible only through the source ACL) must not read as a plain
+    "already exists": the reason and warning say the replace was not allowed."""
+    from models.processors import TaskProcessor
+
+    upload_task = UploadTask(task_id="t", total_files=1)
+    file_task = FileTask(file_path="report.pdf", filename="report.pdf")
+
+    TaskProcessor().mark_duplicate_skipped(upload_task, file_task, "skip_not_replaceable")
+
+    assert file_task.status == TaskStatus.SKIPPED
+    assert file_task.result == {
+        "status": "skipped",
+        "reason": "duplicate_not_replaceable",
+        "warning": DUPLICATE_NOT_REPLACEABLE_WARNING,
+    }
+    # Still a chosen outcome, not a failure.
+    assert upload_task.successful_files == 1
+    assert upload_task.failed_files == 0
+
+
+@pytest.mark.parametrize("action", ["skip", "skip_in_flight"])
+def test_mark_duplicate_skipped_keeps_the_duplicate_filename_reason(action):
+    """The in-flight correction in TaskService keys on reason
+    "duplicate_filename", so every other skip must keep it."""
+    from models.processors import TaskProcessor
+
+    upload_task = UploadTask(task_id="t", total_files=1)
+    file_task = FileTask(file_path="report.pdf", filename="report.pdf")
+
+    TaskProcessor().mark_duplicate_skipped(upload_task, file_task, action)
+
+    assert file_task.result["reason"] == "duplicate_filename"
+    assert file_task.result["warning"] == DUPLICATE_FILENAME_WARNING
+
+
+def test_duplicate_skip_actions_match_the_skip_action_type():
+    """DUPLICATE_SKIP_ACTIONS is derived from DuplicateSkipAction, so a new skip
+    action added to the type is also one every processor finishes as a skip."""
+    from typing import get_args
+
+    from models.processors import DuplicateAction, DuplicateSkipAction
+
+    assert DUPLICATE_SKIP_ACTIONS == ("skip", "skip_in_flight", "skip_not_replaceable")
+    assert set(DUPLICATE_SKIP_ACTIONS) == set(get_args(DuplicateSkipAction))
+    assert set(get_args(DuplicateAction)) == {"proceed", "replaced", *DUPLICATE_SKIP_ACTIONS}

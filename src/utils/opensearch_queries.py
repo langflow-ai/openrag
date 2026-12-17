@@ -52,13 +52,18 @@ def build_existing_filenames_agg_body(filenames: list[str]) -> dict:
     }
 
 
+def build_owned_filter(owner: str) -> dict:
+    """Build the owner-scope clause covering only a user's own chunks."""
+    return {"term": {"owner": owner}}
+
+
 def build_owned_filename_query(filename: str, owner: str) -> dict:
     """Build a query for chunks with a filename owned by a specific user."""
     return {
         "bool": {
             "filter": [
                 build_filename_query(filename),
-                {"term": {"owner": owner}},
+                build_owned_filter(owner),
             ]
         }
     }
@@ -118,6 +123,27 @@ def build_replace_filename_query(filename: str, owner: str) -> dict:
             ]
         }
     }
+
+
+def build_replaceable_scope_filter(owner: str, *, allow_anonymous_delete: bool) -> dict:
+    """Build the clause for the chunks this user is allowed to replace.
+
+    That is the user's own chunks, plus ownerless (shared) chunks only when the
+    user holds ``knowledge:delete:anonymous``. This is the same boundary that
+    ``TaskProcessor.delete_document_by_filename`` uses for a replace
+    (``build_replace_filename_query`` with the permission,
+    ``build_owned_filename_query`` without it).
+
+    Anything that *chooses* files to re-sync, or flags them as "update
+    available", must use this clause rather than the user's DLS visibility.
+    DLS also shows another user's document when the user is on its source ACL
+    (``allowed_users`` / ``allowed_principals``). A sync that picked such a
+    document would then find the replace-delete matching nothing, and the file
+    would be skipped as a duplicate while its stale chunks stayed in the index.
+    """
+    if allow_anonymous_delete:
+        return build_owner_or_shared_filter(owner)
+    return build_owned_filter(owner)
 
 
 _PARTIAL_TIMESTAMP_RE = re.compile(

@@ -208,11 +208,35 @@ async def test_resync_without_the_permission_leaves_a_shared_file_alone(
     backend_write_client.delete.assert_not_awaited()
     mock_process.assert_not_awaited()
     assert file_task.status == TaskStatus.SKIPPED
-    assert file_task.result["reason"] == "duplicate_filename"
-    # ...and it is still shared afterwards: the owner fields reconciled on the
-    # way out are the shared ones, not this user's.
-    script = backend_write_client.update_by_query.await_args.kwargs["body"]["script"]
-    assert script["params"]["shared"] is True
+    assert file_task.result["reason"] == "duplicate_not_replaceable"
+    # ...and it is still shared afterwards: a replace that was not allowed
+    # writes nothing at all, so the owner fields are not reconciled either.
+    backend_write_client.update_by_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_anonymous_delete", [False, True])
+async def test_resync_of_another_users_document_is_skipped_as_not_replaceable(
+    monkeypatch, backend_write_client, allow_anonymous_delete
+):
+    """gh-123552: a document another user ingested is visible here through its
+    source ACL, but this user may not replace it, with or without
+    knowledge:delete:anonymous (that permission covers ownerless documents, not
+    other users'). If a sync still reaches it (an explicit overwrite from the
+    picker), it is skipped with a reason that says why, and nothing is written."""
+    monkeypatch.setattr("config.settings.DISABLE_INGEST_WITH_LANGFLOW", True)
+    processor = _build_processor(shared=None, allow_anonymous_delete=allow_anonymous_delete)
+    _wire(processor, _make_document(), indexed_owner="user-2")
+
+    file_task, upload_task, mock_process = await _run(processor)
+
+    backend_write_client.delete.assert_not_awaited()
+    backend_write_client.update_by_query.assert_not_awaited()
+    mock_process.assert_not_awaited()
+    assert file_task.status == TaskStatus.SKIPPED
+    assert file_task.result["reason"] == "duplicate_not_replaceable"
+    assert upload_task.successful_files == 1
+    assert upload_task.failed_files == 0
 
 
 @pytest.mark.asyncio

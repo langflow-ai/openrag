@@ -62,6 +62,29 @@ export function isTaskFileWarning(fileInfo: TaskFileEntry): boolean {
   return fileInfo.status === "skipped" && !isDeletedAtSourceFile(fileInfo);
 }
 
+/**
+ * The reason a skipped ("Warning") file was not ingested, from the backend's
+ * `result.warning`: an existing document that could not be replaced, a
+ * same-named or same-content duplicate, and so on. Reason-agnostic on
+ * purpose: a new skip reason shows its own text without a frontend change.
+ * Undefined for any other row, or when the backend sent no usable text.
+ */
+export function getTaskFileWarningMessage(
+  fileInfo: TaskFileEntry,
+): string | undefined {
+  if (!isTaskFileWarning(fileInfo)) {
+    return undefined;
+  }
+  const result = fileInfo.result;
+  if (!result || typeof result !== "object") {
+    return undefined;
+  }
+  const warning = (result as { warning?: unknown }).warning;
+  return typeof warning === "string" && warning.trim()
+    ? warning.trim()
+    : undefined;
+}
+
 export function getTaskFileDialogStatusLabel(
   fileInfo: TaskFileEntry,
   taskError?: string,
@@ -334,6 +357,22 @@ export function getDuplicateContentFileCount(task: Task): number {
     const reason = (fileInfo.result as Record<string, unknown> | undefined)
       ?.reason;
     return reason === "duplicate_content";
+  }).length;
+}
+
+/**
+ * Count files whose requested overwrite was refused (reason =
+ * "duplicate_not_replaceable"): a document with the same name is indexed, but
+ * it belongs to another user, or is shared and the user lacks
+ * knowledge:delete:anonymous. Nothing was replaced, so these must not be
+ * reported as uploaded.
+ */
+export function getNotReplaceableFileCount(task: Task): number {
+  return Object.values(task.files || {}).filter((fileInfo) => {
+    if (fileInfo?.status !== "skipped") return false;
+    const reason = (fileInfo.result as Record<string, unknown> | undefined)
+      ?.reason;
+    return reason === "duplicate_not_replaceable";
   }).length;
 }
 

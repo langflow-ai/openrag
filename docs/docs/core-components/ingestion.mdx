@@ -87,6 +87,20 @@ For more information, see [Troubleshoot document ingestion or similarity search 
 
 On the <Icon name="Library" aria-hidden="true"/> **Knowledge** or <Icon name="Settings2" aria-hidden="true"/> **Settings** page, click <Icon name="Settings2" aria-hidden="true"/> **Sync** to synchronize your cloud storage and your OpenRAG knowledge base.
 
+Sync updates only the documents that you're allowed to replace:
+
+* Documents that you added from cloud storage.
+* Documents shared with all users, if your role has the `knowledge:delete:anonymous` permission.
+
+In [OAuth mode](/knowledge#auth), you can also see documents that other users added, when the cloud storage provider gives you access to the source files.
+Your sync doesn't update these documents, even if the source file has changed.
+Only the user who added a document can update it, by running their own sync.
+In the cloud storage file picker, these files show as **Ingested** rather than **Update available**.
+If you re-ingest one of them and choose to overwrite it, the file is skipped and the existing document is left unchanged.
+OpenRAG shows an **Existing document not replaced** notification when the ingestion finishes.
+In the task details, which you can open by selecting **View** in the notification, the file is marked **Warning**. Expand it to see the reason: `A document with this name already exists and could not be replaced. You may not have permission to replace it.`
+The **Knowledge** page continues to list the existing document, not your copy.
+
 ## Ingest knowledge from URLs {#url-flow}
 
 When using the OpenRAG chat, you can enter URLs into the chat to be ingested in real-time during your conversation.
