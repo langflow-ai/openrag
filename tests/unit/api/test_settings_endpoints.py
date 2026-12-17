@@ -1179,10 +1179,6 @@ async def _onboard_embedding_model_only(config, embedding_model: str):
             return_value=True,
         ) as save_config,
         patch(
-            "api.settings.endpoints.clients.refresh_patched_client",
-            new_callable=AsyncMock,
-        ),
-        patch(
             "api.settings.endpoints.clients.create_index_admin_opensearch_client",
             return_value=MagicMock(),
         ),
