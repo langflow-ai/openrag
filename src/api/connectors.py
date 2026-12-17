@@ -642,8 +642,10 @@ async def bucket_changed_file_ids(
     session_manager,
     jwt_token: str | None,
     existing_file_ids: list[str],
-) -> list[str]:
-    """Return the already-ingested bucket file ids whose remote copy has changed.
+) -> tuple[list[str], list[str]]:
+    """Return ``(changed, unchanged)`` ids among files the source still lists.
+
+    ``changed`` are already-ingested ids whose remote copy has changed.
 
     Updates-only change detection for the Sync path: list the connector's blobs
     once and keep the ids that are (a) already ingested and (b) differ at source
@@ -655,7 +657,7 @@ async def bucket_changed_file_ids(
     """
     existing_set = set(existing_file_ids)
     if not existing_set:
-        return []
+        return [], []
 
     state_map = await get_synced_file_state_map(
         connector_type=connector_type,
@@ -665,6 +667,7 @@ async def bucket_changed_file_ids(
     )
 
     changed_ids: list[str] = []
+    unchanged_ids: list[str] = []
     undetectable: list[str] = []
     page_token = None
     while True:
@@ -680,10 +683,14 @@ async def bucket_changed_file_ids(
                 == "changed"
             ):
                 changed_ids.append(fid)
-            elif not has_comparable_change_signal(
-                fid, remote_modified_time, state_map, remote_etag
-            ):
-                undetectable.append(fid)
+            else:
+                # Listed and not newer. An indexed id the listing did not
+                # return is absent from the source, not unchanged.
+                unchanged_ids.append(fid)
+                if not has_comparable_change_signal(
+                    fid, remote_modified_time, state_map, remote_etag
+                ):
+                    undetectable.append(fid)
         page_token = result.get("next_page_token")
         if not page_token:
             break
@@ -700,7 +707,7 @@ async def bucket_changed_file_ids(
             sample=undetectable[:5],
         )
 
-    return changed_ids
+    return changed_ids, unchanged_ids
 
 
 async def list_remote_files_for_connector_type(
@@ -1073,7 +1080,7 @@ async def _sync_existing_connector_files(
             # this actually propagates content changes; unlike replacing every
             # id it skips unchanged files instead of re-fetching the source.
             connector = await connector_service.get_connector(working_connection.connection_id)
-            changed_ids = await bucket_changed_file_ids(
+            changed_ids, listed_unchanged = await bucket_changed_file_ids(
                 connector,
                 connector_type,
                 user_id,
@@ -1083,13 +1090,23 @@ async def _sync_existing_connector_files(
             )
             # Unchanged files are not re-ingested, so no task adds them to
             # filter_ids. Label them here, whether or not others still sync.
+            # A full reconcile has already dropped ids the source no longer
+            # lists. A capped sync skips that pass, so only ids the listing
+            # itself classified as unchanged may be labeled.
             labeled = _FilterLabelOutcome()
             if filter_ids:
-                changed = set(changed_ids)
-                unchanged_ids = [fid for fid in ids_to_sync if fid not in changed]
+                if reconcile:
+                    changed = set(changed_ids)
+                    unchanged_ids = [fid for fid in ids_to_sync if fid not in changed]
+                else:
+                    listed = set(listed_unchanged)
+                    unchanged_ids = [fid for fid in ids_to_sync if fid in listed]
                 if unchanged_ids:
                     labeled = await _label_indexed_filters(
-                        filter_ids, user_id, connector_file_ids=unchanged_ids
+                        filter_ids,
+                        user_id,
+                        connector_file_ids=unchanged_ids,
+                        connector_type=connector_type,
                     )
                     if labeled.error is not None:
                         return {"outcome": "filter_error", "response": labeled.error}
@@ -1955,6 +1972,7 @@ async def _label_indexed_filters(
     filenames: list[str] | None = None,
     connector_file_ids: list[str] | None = None,
     documents: list[dict] | None = None,
+    connector_type: str | None = None,
 ) -> _FilterLabelOutcome:
     """Add documents a sync will not re-ingest to ``filter_ids``.
 
@@ -1975,6 +1993,7 @@ async def _label_indexed_filters(
             filenames=filenames,
             connector_file_ids=connector_file_ids,
             documents=documents,
+            connector_type=connector_type,
         )
     except CollectionConditionError:
         logger.error(
@@ -2068,6 +2087,18 @@ def _selected_files_error(raw: list | None) -> str | None:
         else:
             return "selected_files entries must be file ids"
     return None
+
+
+def _take_file_budget(ids: list[str], budget: int | None) -> tuple[list[str], int | None]:
+    """The ids that still fit in ``budget``, and what remains of the budget.
+
+    ``None`` means no cap. A later batch receives the remainder so one
+    ``max_files`` covers every batch in the request.
+    """
+    if budget is None:
+        return ids, None
+    taken = ids[: max(budget, 0)]
+    return taken, budget - len(taken)
 
 
 def _split_selected_files(raw: list | None) -> tuple[list[str] | None, list[dict] | None]:
@@ -2296,6 +2327,7 @@ async def connector_sync(
                             documents=_duplicate_documents_to_label(
                                 duplicate_check, duplicate_connector
                             ),
+                            connector_type=connector_type,
                         )
                         if labeled.error is not None:
                             return labeled.error
@@ -2321,12 +2353,23 @@ async def connector_sync(
                         )
 
             await _ensure_index_exists(jwt_token)
+            if body.max_files is not None:
+                selected_files = selected_files[: body.max_files]
+                file_infos = [
+                    info for info in (file_infos or []) if info.get("id") in set(selected_files)
+                ] or None
+            if not selected_files:
+                return JSONResponse(
+                    {"status": "no_files", "message": "No files to sync."},
+                    status_code=200,
+                )
             task_id = await connector_service.sync_specific_files(
                 working_connection.connection_id,
                 user.user_id,
                 selected_files,
                 jwt_token=jwt_token,
                 file_infos=file_infos,
+                max_files=body.max_files,
                 ingest_settings=body.settings,
                 replace_duplicates=body.replace_duplicates,
                 preview_mode=preview_mode,
@@ -2497,12 +2540,17 @@ async def connector_sync(
                 labeled = _FilterLabelOutcome()
                 if filter_ids and unchanged_ids:
                     labeled = await _label_indexed_filters(
-                        filter_ids, user.user_id, connector_file_ids=unchanged_ids
+                        filter_ids,
+                        user.user_id,
+                        connector_file_ids=unchanged_ids,
+                        connector_type=connector_type,
                     )
                     if labeled.error is not None:
                         return labeled.error
                     filters_skipped = labeled.skipped
 
+                new_ids, file_budget = _take_file_budget(new_ids, body.max_files)
+                replace_ids, _file_budget = _take_file_budget(replace_ids, file_budget)
                 if not new_ids and not replace_ids:
                     message = "All files in the selected buckets are already up to date."
                     if blocked:
@@ -2541,6 +2589,7 @@ async def connector_sync(
                             shared=body.shared,
                             allow_anonymous_delete=allow_anonymous_delete,
                             filter_ids=filter_ids,
+                            max_files=len(new_ids),
                         )
                     )
                 if replace_ids:
@@ -2557,6 +2606,7 @@ async def connector_sync(
                             shared=body.shared,
                             allow_anonymous_delete=allow_anonymous_delete,
                             filter_ids=filter_ids,
+                            max_files=len(replace_ids),
                         )
                     )
             else:

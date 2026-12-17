@@ -11,6 +11,8 @@ from api.v1._filter_resolution import _strip_wildcards
 from models.tasks import FileTask, TaskStatus, UploadTask
 from services import collection_membership
 from services.collection_membership import (
+    _documents_query,
+    _ids_query,
     apply_collection_labels,
     build_own_document_chunks_query,
     collection_label,
@@ -689,6 +691,16 @@ async def test_files_without_filter_ids_cost_nothing(monkeypatch):
     await apply_collection_labels(_task(_file("a", TaskStatus.COMPLETED, filter_ids=())), "user-1")
 
     assert fake.update_by_query_calls == []
+
+
+def test_id_lookup_can_be_limited_to_one_connector_type():
+    query = _ids_query(["docs::report.pdf"], "user-1", connector_type="aws_s3")
+    assert {"term": {"connector_type": "aws_s3"}} in query["bool"]["filter"]
+    filenames = _documents_query(["docs::report.pdf"], ["report.pdf"], "user-1", "aws_s3")
+    should = filenames["bool"]["filter"][0]["bool"]["should"]
+    assert {"terms": {"filename": ["report.pdf"]}} in should
+    id_clause = next(clause for clause in should if "terms" not in clause)
+    assert {"term": {"connector_type": "aws_s3"}} in id_clause["bool"]["filter"]
 
 
 def test_anonymous_user_also_owns_ownerless_chunks():

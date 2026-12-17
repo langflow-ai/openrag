@@ -95,7 +95,7 @@ async def test_timestamp_connector_up_to_date_when_no_changes(monkeypatch):
     monkeypatch.setattr(
         connectors_api, "reconcile_orphans_for_connector_type", AsyncMock(return_value=[])
     )
-    monkeypatch.setattr(connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=[]))
+    monkeypatch.setattr(connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=([], [])))
     connector_service, working_connection = _make_services()
 
     result = await _run(
@@ -122,7 +122,7 @@ def _up_to_date(monkeypatch, label_result=None, label_error=None):
     monkeypatch.setattr(
         connectors_api, "reconcile_orphans_for_connector_type", AsyncMock(return_value=[])
     )
-    monkeypatch.setattr(connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=[]))
+    monkeypatch.setattr(connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=([], [])))
     label = AsyncMock(return_value=label_result, side_effect=label_error)
     monkeypatch.setattr(connectors_api, "label_indexed_documents", label)
     return label
@@ -219,7 +219,9 @@ async def test_timestamp_connector_syncs_only_changed_ids_with_replace(monkeypat
     monkeypatch.setattr(
         connectors_api, "reconcile_orphans_for_connector_type", AsyncMock(return_value=[])
     )
-    monkeypatch.setattr(connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=["k2"]))
+    monkeypatch.setattr(
+        connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=(["k2"], []))
+    )
     connector_service, working_connection = _make_services()
 
     result = await _run(
@@ -238,7 +240,9 @@ async def test_timestamp_connector_syncs_only_changed_ids_with_replace(monkeypat
 @pytest.mark.asyncio
 async def test_partial_change_labels_the_unchanged_files_and_syncs_the_rest(monkeypatch):
     label = _up_to_date(monkeypatch, _label_result(updated=["k1"], not_found=["shared"]))
-    monkeypatch.setattr(connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=["k2"]))
+    monkeypatch.setattr(
+        connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=(["k2"], []))
+    )
     connector_service, working_connection = _make_services()
 
     result = await _run(
@@ -257,9 +261,32 @@ async def test_partial_change_labels_the_unchanged_files_and_syncs_the_rest(monk
 
 
 @pytest.mark.asyncio
+async def test_capped_sync_does_not_label_files_absent_from_the_source(monkeypatch):
+    label = _up_to_date(monkeypatch, _label_result(updated=["k1"]))
+    monkeypatch.setattr(
+        connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=([], ["k1"]))
+    )
+    connector_service, working_connection = _make_services()
+
+    result = await _run(
+        connector_service,
+        working_connection,
+        connector_type="aws_s3",
+        existing_file_ids=["k1", "gone"],
+        filter_ids=["f1"],
+        reconcile=False,
+    )
+
+    assert result["outcome"] == "up_to_date"
+    assert label.await_args.kwargs["connector_file_ids"] == ["k1"]
+
+
+@pytest.mark.asyncio
 async def test_partial_change_label_failure_starts_no_task(monkeypatch):
     _up_to_date(monkeypatch, _label_result(failed=["k1"]))
-    monkeypatch.setattr(connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=["k2"]))
+    monkeypatch.setattr(
+        connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=(["k2"], []))
+    )
     connector_service, working_connection = _make_services()
 
     result = await _run(

@@ -794,21 +794,24 @@ _LABEL_ID_BATCH = 500
 _ID_FIELDS = ("connector_file_id", "connector_file_id.keyword", "document_id")
 
 
-def _ids_query(ids: list[str], user_id: str | None) -> dict:
-    """The caller's chunks whose connector file id or document id is in ``ids``."""
-    return {
-        "bool": {
-            "filter": [
-                {
-                    "bool": {
-                        "should": [{"terms": {field: ids}} for field in _ID_FIELDS],
-                        "minimum_should_match": 1,
-                    }
-                },
-                _owner_clause(user_id),
-            ]
-        }
-    }
+def _ids_query(ids: list[str], user_id: str | None, connector_type: str | None = None) -> dict:
+    """The caller's chunks whose connector file id or document id is in ``ids``.
+
+    ``connector_type`` keeps an id that two connectors share (``bucket::key``)
+    from matching the other connector's document.
+    """
+    filters: list[dict] = [
+        {
+            "bool": {
+                "should": [{"terms": {field: ids}} for field in _ID_FIELDS],
+                "minimum_should_match": 1,
+            }
+        },
+        _owner_clause(user_id),
+    ]
+    if connector_type:
+        filters.append({"term": {"connector_type": connector_type}})
+    return {"bool": {"filter": filters}}
 
 
 def _is_text_field_agg_error(error: Exception) -> bool:
@@ -824,7 +827,13 @@ def _require_complete_search(response) -> dict:
     return response or {}
 
 
-async def _owned_ids(os_client, index_name: str, ids: list[str], user_id: str | None) -> set[str]:
+async def _owned_ids(
+    os_client,
+    index_name: str,
+    ids: list[str],
+    user_id: str | None,
+    connector_type: str | None = None,
+) -> set[str]:
     """Which of ``ids`` have a chunk matching :func:`_ids_query`.
 
     The aggregations are limited to the requested values with ``include``, so
@@ -834,7 +843,7 @@ async def _owned_ids(os_client, index_name: str, ids: list[str], user_id: str | 
     def body(connector_field: str) -> dict:
         return {
             "size": 0,
-            "query": _ids_query(ids, user_id),
+            "query": _ids_query(ids, user_id, connector_type),
             "aggs": {
                 "connector_ids": {
                     "terms": {"field": connector_field, "size": len(ids), "include": ids}
@@ -909,10 +918,11 @@ async def _label_id_batch(
     filter_ids: list[str],
     result: dict[str, list[str]],
     joined: set[str],
+    connector_type: str | None = None,
 ) -> bool:
     """Label one batch of id-only targets. Returns whether chunks may have changed."""
     try:
-        owned = await _owned_ids(os_client, index_name, batch, user_id)
+        owned = await _owned_ids(os_client, index_name, batch, user_id, connector_type)
     except Exception as error:
         logger.error(
             "Failed to look up indexed documents for knowledge filters",
@@ -927,7 +937,7 @@ async def _label_id_batch(
     return await _label_present(
         os_client,
         index_name,
-        _ids_query(present, user_id),
+        _ids_query(present, user_id, connector_type),
         present,
         filter_ids,
         result,
@@ -945,13 +955,41 @@ def _filename_aliases(name: str) -> list[str]:
     return list(dict.fromkeys(get_filename_aliases(name) or [name]))
 
 
-def _documents_query(ids: list[str], filenames: list[str], user_id: str | None) -> dict:
-    """The caller's chunks matching any of these connector ids or filenames."""
+def _documents_query(
+    ids: list[str],
+    filenames: list[str],
+    user_id: str | None,
+    connector_type: str | None = None,
+) -> dict:
+    """The caller's chunks matching any of these connector ids or filenames.
+
+    Filename matches stay cross-source. An id match is limited to
+    ``connector_type`` when one is given, so a shared ``bucket::key`` id
+    cannot label another connector's document.
+    """
     should: list[dict] = []
     if filenames:
         should.append({"terms": {"filename": filenames}})
     if ids:
-        should.extend({"terms": {field: ids}} for field in _ID_FIELDS)
+        id_terms = [{"terms": {field: ids}} for field in _ID_FIELDS]
+        if connector_type:
+            should.append(
+                {
+                    "bool": {
+                        "filter": [
+                            {
+                                "bool": {
+                                    "should": id_terms,
+                                    "minimum_should_match": 1,
+                                }
+                            },
+                            {"term": {"connector_type": connector_type}},
+                        ]
+                    }
+                }
+            )
+        else:
+            should.extend(id_terms)
     return {
         "bool": {
             "filter": [
@@ -998,6 +1036,7 @@ async def _label_named_batch(
     filter_ids: list[str],
     result: dict[str, list[str]],
     joined: set[str],
+    connector_type: str | None = None,
 ) -> bool:
     """Label targets that carry a filename. A name and an id are alternatives.
 
@@ -1016,7 +1055,9 @@ async def _label_named_batch(
     ids = [target["id"] for target in unique if "id" in target]
     names = list(dict.fromkeys(name for group in aliases.values() for name in group))
     try:
-        owned_ids = await _owned_ids(os_client, index_name, ids, user_id) if ids else set()
+        owned_ids = (
+            await _owned_ids(os_client, index_name, ids, user_id, connector_type) if ids else set()
+        )
         owned_names = (
             await _owned_filenames(os_client, index_name, names, user_id) if names else set()
         )
@@ -1050,7 +1091,10 @@ async def _label_named_batch(
         os_client,
         index_name,
         _documents_query(
-            list(dict.fromkeys(present_ids)), list(dict.fromkeys(present_names)), user_id
+            list(dict.fromkeys(present_ids)),
+            list(dict.fromkeys(present_names)),
+            user_id,
+            connector_type,
         ),
         present,
         filter_ids,
@@ -1066,6 +1110,7 @@ async def label_indexed_documents(
     filenames: list[str] | None = None,
     connector_file_ids: list[str] | None = None,
     documents: list[dict] | None = None,
+    connector_type: str | None = None,
 ) -> dict[str, list[str]]:
     """Add already-indexed documents to ``filter_ids`` without starting an ingest.
 
@@ -1110,7 +1155,14 @@ async def label_indexed_documents(
             batch = id_only[start : start + _LABEL_ID_BATCH]
             wrote = (
                 await _label_id_batch(
-                    os_client, index_name, batch, user_id, filter_ids, result, joined
+                    os_client,
+                    index_name,
+                    batch,
+                    user_id,
+                    filter_ids,
+                    result,
+                    joined,
+                    connector_type,
                 )
                 or wrote
             )
@@ -1124,17 +1176,21 @@ async def label_indexed_documents(
                     filter_ids,
                     result,
                     joined,
+                    connector_type,
                 )
                 or wrote
             )
 
+        condition_failures: list[str] = []
         for filter_id in filter_ids:
             if filter_id not in joined:
                 continue
             condition = await _ensure_filter_condition(os_client, filter_id)
             wrote = wrote or condition == "written"
             if condition in ("missing", "scoped"):
-                raise CollectionConditionError(filter_id, result)
+                condition_failures.append(filter_id)
+        if condition_failures:
+            raise CollectionConditionError(condition_failures[0], result)
     finally:
         if wrote:
             try:

@@ -1042,15 +1042,16 @@ async def test_bucket_changed_file_ids_filters_to_changed_ingested(monkeypatch):
         }
     )
 
-    changed = await connectors_api.bucket_changed_file_ids(
+    changed, unchanged = await connectors_api.bucket_changed_file_ids(
         connector,
         "azure_blob",
         "alice",
         MagicMock(),
         "token",
-        ["c::a", "c::b"],
+        ["c::a", "c::b", "c::gone"],
     )
     assert changed == ["c::b"]
+    assert unchanged == ["c::a"]
 
 
 @pytest.mark.asyncio
@@ -1085,10 +1086,11 @@ async def test_bucket_changed_file_ids_detects_overwrite_by_etag(monkeypatch):
         }
     )
 
-    changed = await connectors_api.bucket_changed_file_ids(
+    changed, unchanged = await connectors_api.bucket_changed_file_ids(
         connector, "ibm_cos", "alice", MagicMock(), "token", ["c::a", "c::b"]
     )
     assert changed == ["c::b"]
+    assert unchanged == ["c::a"]
 
 
 @pytest.mark.asyncio
@@ -1124,11 +1126,12 @@ async def test_bucket_changed_file_ids_warns_about_undetectable_files(monkeypatc
         lambda msg, **kw: warnings.append((msg, kw)),
     )
 
-    changed = await connectors_api.bucket_changed_file_ids(
+    changed, unchanged = await connectors_api.bucket_changed_file_ids(
         connector, "ibm_cos", "alice", MagicMock(), "token", ["c::a", "c::b"]
     )
 
     assert changed == []
+    assert set(unchanged) == {"c::a", "c::b"}
     assert len(warnings) == 1
     msg, fields = warnings[0]
     assert "no stored change-detection signal" in msg
@@ -1143,10 +1146,11 @@ async def test_bucket_changed_file_ids_empty_when_no_existing():
 
     connector = MagicMock()
     connector.list_files = AsyncMock()
-    changed = await connectors_api.bucket_changed_file_ids(
+    changed, unchanged = await connectors_api.bucket_changed_file_ids(
         connector, "azure_blob", "alice", MagicMock(), "token", []
     )
     assert changed == []
+    assert unchanged == []
     connector.list_files.assert_not_awaited()
 
 

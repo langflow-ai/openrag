@@ -87,6 +87,25 @@ class V1ConnectorSyncBody(BaseModel):
         return scopes or [SCOPE_INDEXED]
 
 
+# The upload UI may hand the internal route a download URL it just received
+# from the source. A public caller must not choose where the bytes come from.
+_PUBLIC_FILE_KEYS = frozenset(
+    {"id", "name", "mimeType", "mime_type", "mimetype", "size", "isFolder"}
+)
+
+
+def _public_selected_files(selected: list | None) -> list | None:
+    if selected is None:
+        return None
+    cleaned = []
+    for item in selected:
+        if isinstance(item, dict):
+            cleaned.append({key: value for key, value in item.items() if key in _PUBLIC_FILE_KEYS})
+        else:
+            cleaned.append(item)
+    return cleaned
+
+
 def connector_capabilities(connector_type: str, metadata: dict[str, Any]) -> dict[str, Any]:
     """What the ``/v1`` connector routes accept for this connector type.
 
@@ -251,7 +270,7 @@ async def sync_connector_endpoint(
         connector_type,
         ConnectorSyncBody(
             connection_id=body.connection_id,
-            selected_files=body.selected_files,
+            selected_files=_public_selected_files(body.selected_files),
             bucket_filter=body.bucket_filter,
             sync_all=body.sync_all,
             max_files=body.max_files,
@@ -270,10 +289,13 @@ async def sync_connector_endpoint(
         return response
 
     started = json.loads(response.body)
-    body: dict[str, Any] = {"status": "sync_started", "task_ids": started.get("task_ids", [])}
+    response_body: dict[str, Any] = {
+        "status": "sync_started",
+        "task_ids": started.get("task_ids", []),
+    }
     if started.get("filters_skipped"):
-        body["filters_skipped"] = started["filters_skipped"]
-    return JSONResponse(body, status_code=202)
+        response_body["filters_skipped"] = started["filters_skipped"]
+    return JSONResponse(response_body, status_code=202)
 
 
 def _http_error(exc: HTTPException) -> JSONResponse:

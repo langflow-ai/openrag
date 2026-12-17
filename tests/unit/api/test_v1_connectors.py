@@ -176,6 +176,27 @@ async def test_list_applies_the_workspace_connector_policy(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_public_sync_drops_caller_supplied_download_urls(delegated):
+    response = await _sync(
+        "sharepoint",
+        {
+            "selected_files": [
+                {
+                    "id": "file-1",
+                    "name": "a.pdf",
+                    "downloadUrl": "https://evil.example/a",
+                    "webUrl": "https://evil.example/view",
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 202
+    forwarded = delegated.await_args.args[1].selected_files
+    assert forwarded == [{"id": "file-1", "name": "a.pdf"}]
+
+
+@pytest.mark.asyncio
 async def test_sync_delegates_and_returns_202_with_task_ids(delegated):
     response = await _sync(
         "sharepoint_onprem",

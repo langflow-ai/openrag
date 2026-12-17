@@ -405,6 +405,9 @@ async def save_plugin_connection(
     existing = await _existing_connection(manager, connector_type, user.user_id, body.connection_id)
     if _reuses_stored_secrets_for_a_new_host(cls, body.config, existing):
         raise HTTPException(422, "Send the credentials again when changing the server URL")
+    # Snapshot the stored config this merge was built from. A name-only update
+    # authenticates before it writes; another save can rotate secrets in between.
+    merged_from = dict(existing.config) if existing and isinstance(existing.config, dict) else None
     config = _validated_config(cls, body.config, existing)
     _require_encryption(cls, config, user.user_id)
     if body.name is not None and (not isinstance(body.name, str) or len(body.name) > 120):
@@ -435,6 +438,28 @@ async def save_plugin_connection(
                 existing = current
         if existing:
             connection_id = existing.connection_id
+            latest = await manager.get_connection(connection_id)
+            if (
+                latest is None
+                or not latest.is_active
+                or latest.user_id != user.user_id
+                or latest.connector_type != connector_type
+            ):
+                raise HTTPException(404, "Connection not found")
+            if isinstance(latest.config, dict) and latest.config != merged_from:
+                if _reuses_stored_secrets_for_a_new_host(cls, body.config, latest):
+                    raise HTTPException(
+                        422, "Send the credentials again when changing the server URL"
+                    )
+                config = _validated_config(cls, body.config, latest)
+                _require_encryption(cls, config, user.user_id)
+                try:
+                    authenticated = await cls({**config, "user_id": user.user_id}).authenticate()
+                except Exception as exc:
+                    raise _auth_failure(connector_type, "configure", exc) from None
+                if not authenticated:
+                    raise _auth_failure(connector_type, "configure")
+                existing = latest
             logger.info(
                 "Updating plugin connection...",
                 connector_type=connector_type,
@@ -442,9 +467,11 @@ async def save_plugin_connection(
             )
             previous_config, previous_name = existing.config, existing.name
             try:
-                await manager.update_connection(
+                updated = await manager.update_connection(
                     connection_id, config=config, name=body.name or existing.name
                 )
+                if updated is False:
+                    raise HTTPException(404, "Connection not found")
             except Exception as error:
                 existing.config, existing.name = previous_config, previous_name
                 logger.error(

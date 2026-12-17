@@ -438,6 +438,7 @@ class ConnectorService:
         *,
         allow_anonymous_delete: bool,
         filter_ids: list[str] | None = None,
+        max_files: int | None = None,
     ) -> str:
         """
         Sync specific files by their IDs (used for webhook-triggered syncs or manual selection).
@@ -560,6 +561,11 @@ class ConnectorService:
                 expanded_file_ids = non_folder_ids or file_ids
             else:
                 expanded_file_ids = file_ids
+
+        if max_files is not None:
+            expanded_file_ids = expanded_file_ids[: max(max_files, 0)]
+        if not expanded_file_ids:
+            raise ValueError("No files to sync")
 
         # Create custom processor for specific connector files
         from models.processors import ConnectorFileProcessor
