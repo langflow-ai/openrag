@@ -72,6 +72,7 @@
     "launch-editor": "2.14.2",
     "shell-quote": "1.11.0",
     "http-proxy-middleware": "^2.0.10",
+    "parse5": "^8.1.1",
     "js-yaml": "5.4.2",
     "joi": "17.13.9",
     "proxy-addr": "2.0.8",
