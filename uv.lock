@@ -2211,7 +2211,7 @@ wheels = [
 
 [[package]]
 name = "litellm"
-version = "1.108.1"
+version = "1.108.13"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -2235,15 +2235,15 @@ dependencies = [
     { name = "tokenizers" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/15/ca/116c69ba346b7a2dff9781c4c1b3b1d0f4d4af9e34d4769598ca2ca1e516/litellm-1.108.1.tar.gz", hash = "sha256:41ab58a9ecf985a7b0819010bf6cb4d438d7cc603ad3b9197c0b0d95f340eb33", size = 21434771, upload-time = "2026-11-05T23:37:28.017Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9c/76/78314eb0a6cceb219f3f23bcf3480dc6d8d8fec55de09cc8652bc1880d46/litellm-1.108.13.tar.gz", hash = "sha256:32fe34f81ffe57195fe22cc2499ff4ef75393d5ef721b97babb01084d91c71dc", size = 21546469, upload-time = "2026-11-20T04:00:21.486Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/22/f3/21103bf3106d0176dee794d492e7ed770837df5ee2d5134a85301bb411e5/litellm-1.108.1-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:cffb9e312baa9f229bdfb94df75c99a321a594e23ec1b26214bc10d5f8e5a23b", size = 35849549, upload-time = "2026-11-05T23:37:04.948Z" },
-    { url = "https://files.pythonhosted.org/packages/e1/e8/2ab0bd9ee77ccc4bda80bd90f1d52ebb9cda3b815997efecd7c936ff2a0f/litellm-1.108.1-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:8a8507ed39771c6414cc5a2f738ea9d86e761d75d2dc1522ab1dd0ba8b529c78", size = 34957626, upload-time = "2026-11-05T23:37:08.811Z" },
-    { url = "https://files.pythonhosted.org/packages/e6/80/e48c07dcba2de791fb4163994b02980cdc17b7d8497edbd26764120180a4/litellm-1.108.1-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:f1c0778238800a69f7823f80b0a3e5cbb20c8d666824b3602c4ac7ba3a1be405", size = 35461260, upload-time = "2026-11-05T23:37:12.052Z" },
-    { url = "https://files.pythonhosted.org/packages/48/c4/4d1b49542eaaef270a29687400c96fea3d77ca0e8a079dcd276f0d18c4ac/litellm-1.108.1-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:2ed820d6be139119823baab07aa6e13b798c485c291c7c1a1aa3d97a327011d0", size = 36328209, upload-time = "2026-11-05T23:37:15.346Z" },
-    { url = "https://files.pythonhosted.org/packages/00/b8/61b6bb058ec7f4f9c532fff252f27f8e13f1324b61d6329ceae988549a67/litellm-1.108.1-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:8c110e4d22893f9c88049ce5315a792ed33b086c00b42c656949874b704ca223", size = 35590283, upload-time = "2026-11-05T23:37:18.452Z" },
-    { url = "https://files.pythonhosted.org/packages/5d/5f/b3835a623f5053a31c610c6f19f7d74639bdbde0a8b8df2b07ab0cd9e397/litellm-1.108.1-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:a4a678a24efc0f2eb69ed2d646036ae69d5c13d101de8dff0c4800be55665509", size = 36392879, upload-time = "2026-11-05T23:37:21.486Z" },
-    { url = "https://files.pythonhosted.org/packages/41/1f/d77061209b7301b2b003625be358907c124b14e01859d72e06d1c157aeaf/litellm-1.108.1-cp310-abi3-win_amd64.whl", hash = "sha256:6da14fc3d051ab35fbbecfbb3b709205dc6621caecaa27579d69a407f30d3766", size = 36999675, upload-time = "2026-11-05T23:37:24.471Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/cc/8bacc3fd43d3810fe79325d45bd8d4df912c2948e7f29c8c641bcce2b49f/litellm-1.108.13-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:5db905d5a8bd1ac26ec1f7039f95d301c483bee34a42e525e82fd5f8120e06d3", size = 36611335, upload-time = "2026-11-20T03:59:55.652Z" },
+    { url = "https://files.pythonhosted.org/packages/85/8f/8043a1915ae96b3692a42d978cd03c9129716416857ef427953c4ce74028/litellm-1.108.13-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:0d58d7911343a2f57d9920bcfa57c68ef1e248352f3361aa0ee977ce80bb8d5d", size = 35913333, upload-time = "2026-11-20T03:59:59.428Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/38/8b11d61395e1695203998d7c5a08c1c38c47d9c6a24a0010184e4ac882cc/litellm-1.108.13-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:17421429a4c35c472b192321fd84888c9169cecab85737008e3f268af3df8c78", size = 36430423, upload-time = "2026-11-20T04:00:03.311Z" },
+    { url = "https://files.pythonhosted.org/packages/e9/cb/1bb9917fb70e5fcad52c14cef7e869accdaf7b0cc0a81dca9af665d2ee63/litellm-1.108.13-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:9fd4f132695f5ade56ce2d22d7b9828f87d05c84841a43e3a02ecd93b5f55c39", size = 37148381, upload-time = "2026-11-20T04:00:06.817Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/f4/e88b8bf20a29a531303b37394842d1e1236765ae8ebce3a6bab4dc801ad7/litellm-1.108.13-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:17c2d3511b6709fbf7c0d0910ed921ff4b61c7787efa0bea9a64db84908fbb09", size = 36607995, upload-time = "2026-11-20T04:00:10.42Z" },
+    { url = "https://files.pythonhosted.org/packages/45/c6/76e2f10e95093857e2f69c1c2aee78c96229fe8c77648ebd7c1fca222d2a/litellm-1.108.13-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:99bc38ef6e2d0313210a030f2ca9a9455f84747ad32cc158cef2c99d7ef80cc6", size = 37265472, upload-time = "2026-11-20T04:00:14.132Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/27/ab384f72f679fdca4b493438a5d6e1d42b21d5058befbbd9adf08a7bef20/litellm-1.108.13-cp310-abi3-win_amd64.whl", hash = "sha256:98a7b0f739890343387c0451c9d84c1756891876bb2900b2396839a916861a6b", size = 38048733, upload-time = "2026-11-20T04:00:17.894Z" },
 ]
 
 [[package]]
@@ -2870,7 +2870,7 @@ requires-dist = [
     { name = "instana", marker = "extra == 'apm'", specifier = ">=3.17.0,<4" },
     { name = "joserfc", specifier = ">=1.7.6,<2.0.0" },
     { name = "langfuse", marker = "extra == 'tracing'", specifier = ">=4.16,<5" },
-    { name = "litellm", specifier = ">=1.105.0,<2.0.0" },
+    { name = "litellm", specifier = ">=1.108.13,<2.0.0" },
     { name = "mako", specifier = ">=1.4.2" },
     { name = "mcp", specifier = ">=2.2.0,<3.0.0" },
     { name = "msal", specifier = ">=1.29.0" },
