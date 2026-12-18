@@ -125,33 +125,20 @@ async def upload_ingest_router(
     existing_task_id = _form_str(existing_task_id)
     rejections = _rejected_uploads(rejected_files)
 
-    from services.collection_membership import normalize_filter_ids, validate_ingest_filter_ids
+    from services.collection_membership import normalize_filter_ids, reject_ingest_filter_ids
 
     requested_filter_ids = normalize_filter_ids(
         filter_ids if isinstance(filter_ids, list | str) else None
     )
-    if requested_filter_ids:
-        from config.settings import is_filter_collections_flag_enabled
-
-        if not is_filter_collections_flag_enabled():
-            return JSONResponse(
-                {
-                    "error": (
-                        "Adding documents to knowledge filters on ingest is disabled. "
-                        "Set OPENRAG_FILTER_COLLECTIONS_ENABLED=true to enable filter_ids."
-                    )
-                },
-                status_code=400,
-            )
-        rejection = await validate_ingest_filter_ids(
-            requested_filter_ids,
-            request=request,
-            user=user,
-            rbac=rbac,
-            knowledge_filter_service=knowledge_filter_service,
-        )
-        if rejection is not None:
-            return rejection
+    rejection = await reject_ingest_filter_ids(
+        requested_filter_ids,
+        request=request,
+        user=user,
+        rbac=rbac,
+        knowledge_filter_service=knowledge_filter_service,
+    )
+    if rejection is not None:
+        return rejection
 
     if disable_ingest_with_langflow:
         logger.debug("Routing to traditional OpenRAG upload via task service")

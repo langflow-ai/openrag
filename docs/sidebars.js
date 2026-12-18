@@ -85,6 +85,11 @@ const sidebars = {
       id: "reference/api-sdk-overview",
       label: "SDK and MCP API references",
     },
+    {
+      type: "doc",
+      id: "reference/connectors-api",
+      label: "Sync connectors with the API",
+    },
     "support/contribute",
     "support/troubleshoot",
     "support/ibm-elite-support",

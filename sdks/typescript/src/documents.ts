@@ -3,16 +3,17 @@
  */
 
 import type { OpenRAGClient } from "./client";
-import type {
-  DeleteDocumentOptions,
-  DeleteDocumentResponse,
-  FileRecord,
-  GetAllFilesResponse,
-  IngestResponse,
-  IngestTaskStatus,
-  ListFilesOptions,
-  ListFilesResponse,
-  NotFoundError,
+import {
+  OpenRAGError,
+  type DeleteDocumentOptions,
+  type DeleteDocumentResponse,
+  type FileRecord,
+  type GetAllFilesResponse,
+  type IngestResponse,
+  type IngestTaskStatus,
+  type ListFilesOptions,
+  type ListFilesResponse,
+  type NotFoundError,
 } from "./types";
 
 export interface IngestOptions {
@@ -22,6 +23,12 @@ export interface IngestOptions {
   file?: File | Blob;
   /** Filename when providing file/blob. */
   filename?: string;
+  /**
+   * IDs of saved knowledge filters to add the document to once ingestion
+   * completes. Requires the server to run with
+   * OPENRAG_FILTER_COLLECTIONS_ENABLED=true.
+   */
+  filterIds?: string[];
   /** If true, poll until ingestion completes. Default: true. */
   wait?: boolean;
   /** Seconds between status checks when waiting. Default: 1. */
@@ -68,6 +75,10 @@ export class DocumentsClient {
       throw new Error("Either filePath or file must be provided");
     }
 
+    for (const filterId of options.filterIds ?? []) {
+      formData.append("filter_ids", filterId);
+    }
+
     const response = await this.client._request(
       "POST",
       "/api/v1/documents/ingest",
@@ -82,6 +93,7 @@ export class DocumentsClient {
       task_id: data.task_id,
       status: data.status ?? null,
       filename: data.filename ?? null,
+      filter_ids: data.filter_ids ?? [],
     };
 
     if (!wait) {
@@ -112,6 +124,7 @@ export class DocumentsClient {
       successful_files: data.successful_files ?? 0,
       failed_files: data.failed_files ?? 0,
       files: data.files ?? {},
+      filters_applied: data.filters_applied ?? null,
     };
   }
 
@@ -133,6 +146,11 @@ export class DocumentsClient {
 
     while (Date.now() - startTime < timeoutMs) {
       const status = await this.getTaskStatus(taskId);
+      if (status.status === "completed" && status.filters_applied === false) {
+        throw new OpenRAGError(
+          `Ingestion task ${taskId} finished but its knowledge filters were not applied`
+        );
+      }
       if (status.status === "completed" || status.status === "failed") {
         return status;
       }

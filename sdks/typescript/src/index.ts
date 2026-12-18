@@ -38,6 +38,7 @@ export { ChatClient, ChatStream } from "./chat";
 export { SearchClient } from "./search";
 export { DocumentsClient } from "./documents";
 export { KnowledgeFiltersClient } from "./knowledge-filters";
+export { ConnectorsClient } from "./connectors";
 
 export {
   // Error types
@@ -91,4 +92,17 @@ export {
   KnowledgeFilterSearchResponse,
   GetKnowledgeFilterResponse,
   DeleteKnowledgeFilterResponse,
+  // Connector types
+  Connector,
+  ConnectorCapabilities,
+  ConnectorConnection,
+  ConnectorListResponse,
+  ConnectorSyncOptions,
+  ConnectorSyncResponse,
+  ConnectorWaitOptions,
+  CreateConnectionOptions,
+  UpdateConnectionOptions,
+  TestConnectionOptions,
+  ConnectorConnectionResponse,
+  ConnectionTestResponse,
 } from "./types";

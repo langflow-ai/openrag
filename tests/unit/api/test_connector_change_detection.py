@@ -865,6 +865,109 @@ async def test_bucket_filter_all_unchanged_returns_no_files(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_bucket_filter_labels_owned_files_and_still_ingests_new_ones(monkeypatch):
+    from api import connectors as connectors_api
+
+    monkeypatch.setattr(connectors_api.TelemetryClient, "send_event", AsyncMock())
+    monkeypatch.setattr(connectors_api, "_connector_access_denied", AsyncMock(return_value=None))
+    monkeypatch.setattr(connectors_api, "reject_ingest_filter_ids", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        connectors_api,
+        "get_synced_file_ids_for_connector",
+        AsyncMock(return_value=(["c::owned", "c::shared"], [], "connector_file_id")),
+    )
+    monkeypatch.setattr(
+        connectors_api,
+        "get_synced_file_state_map",
+        AsyncMock(
+            return_value={
+                "c::owned": _stored(1704067200000.0),
+                "c::shared": _stored(1704067200000.0),
+            }
+        ),
+    )
+    label = AsyncMock(
+        return_value={
+            "updated": ["c::owned"],
+            "unchanged": [],
+            "not_found": ["c::shared"],
+            "failed": [],
+        }
+    )
+    monkeypatch.setattr(connectors_api, "label_indexed_documents", label)
+
+    remote_files = [
+        {"id": "c::new", "modified_time": "2024-01-01T00:00:00Z"},
+        {"id": "c::owned", "modified_time": "2024-01-01T00:00:00Z"},
+        {"id": "c::shared", "modified_time": "2024-01-01T00:00:00Z"},
+    ]
+    service = _bucket_sync_service(remote_files)
+
+    response = await connectors_api.connector_sync(
+        "azure_blob",
+        connectors_api.ConnectorSyncBody(
+            connection_id="conn-1", bucket_filter=["c"], filter_ids=["f1"]
+        ),
+        request=MagicMock(),
+        connector_service=service,
+        session_manager=MagicMock(),
+        user=SimpleNamespace(user_id="alice", jwt_token="token", db_user_id="alice"),
+        session=MagicMock(),
+        rbac=_rbac_allowing("knowledge:delete:anonymous"),
+    )
+
+    assert response.status_code == 201
+    assert _json(response)["filters_skipped"] == 1
+    assert service.sync_specific_files.await_args.args[2] == ["c::new"]
+    assert label.await_args.kwargs["connector_file_ids"] == ["c::owned", "c::shared"]
+
+
+@pytest.mark.asyncio
+async def test_bucket_filter_ownerless_files_do_not_block_an_empty_sync(monkeypatch):
+    from api import connectors as connectors_api
+
+    monkeypatch.setattr(connectors_api.TelemetryClient, "send_event", AsyncMock())
+    monkeypatch.setattr(connectors_api, "_connector_access_denied", AsyncMock(return_value=None))
+    monkeypatch.setattr(connectors_api, "reject_ingest_filter_ids", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        connectors_api,
+        "get_synced_file_ids_for_connector",
+        AsyncMock(return_value=(["c::shared"], [], "connector_file_id")),
+    )
+    monkeypatch.setattr(
+        connectors_api,
+        "get_synced_file_state_map",
+        AsyncMock(return_value={"c::shared": _stored(1704067200000.0)}),
+    )
+    label = AsyncMock(
+        return_value={"updated": [], "unchanged": [], "not_found": ["c::shared"], "failed": []}
+    )
+    monkeypatch.setattr(connectors_api, "label_indexed_documents", label)
+
+    service = _bucket_sync_service([{"id": "c::shared", "modified_time": "2024-01-01T00:00:00Z"}])
+
+    response = await connectors_api.connector_sync(
+        "azure_blob",
+        connectors_api.ConnectorSyncBody(
+            connection_id="conn-1", bucket_filter=["c"], filter_ids=["f1"]
+        ),
+        request=MagicMock(),
+        connector_service=service,
+        session_manager=MagicMock(),
+        user=SimpleNamespace(user_id="alice", jwt_token="token", db_user_id="alice"),
+        session=MagicMock(),
+        rbac=_rbac_allowing("knowledge:delete:anonymous"),
+    )
+
+    assert response.status_code == 200
+    body = _json(response)
+    assert body["status"] == "no_files"
+    assert "filters_applied" not in body
+    assert body["filters_skipped"] == 1
+    service.sync_specific_files.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_bucket_filter_only_new_files_single_batch(monkeypatch):
     from api import connectors as connectors_api
 
@@ -939,15 +1042,16 @@ async def test_bucket_changed_file_ids_filters_to_changed_ingested(monkeypatch):
         }
     )
 
-    changed = await connectors_api.bucket_changed_file_ids(
+    changed, unchanged = await connectors_api.bucket_changed_file_ids(
         connector,
         "azure_blob",
         "alice",
         MagicMock(),
         "token",
-        ["c::a", "c::b"],
+        ["c::a", "c::b", "c::gone"],
     )
     assert changed == ["c::b"]
+    assert unchanged == ["c::a"]
 
 
 @pytest.mark.asyncio
@@ -982,10 +1086,11 @@ async def test_bucket_changed_file_ids_detects_overwrite_by_etag(monkeypatch):
         }
     )
 
-    changed = await connectors_api.bucket_changed_file_ids(
+    changed, unchanged = await connectors_api.bucket_changed_file_ids(
         connector, "ibm_cos", "alice", MagicMock(), "token", ["c::a", "c::b"]
     )
     assert changed == ["c::b"]
+    assert unchanged == ["c::a"]
 
 
 @pytest.mark.asyncio
@@ -1021,11 +1126,12 @@ async def test_bucket_changed_file_ids_warns_about_undetectable_files(monkeypatc
         lambda msg, **kw: warnings.append((msg, kw)),
     )
 
-    changed = await connectors_api.bucket_changed_file_ids(
+    changed, unchanged = await connectors_api.bucket_changed_file_ids(
         connector, "ibm_cos", "alice", MagicMock(), "token", ["c::a", "c::b"]
     )
 
     assert changed == []
+    assert set(unchanged) == {"c::a", "c::b"}
     assert len(warnings) == 1
     msg, fields = warnings[0]
     assert "no stored change-detection signal" in msg
@@ -1040,10 +1146,11 @@ async def test_bucket_changed_file_ids_empty_when_no_existing():
 
     connector = MagicMock()
     connector.list_files = AsyncMock()
-    changed = await connectors_api.bucket_changed_file_ids(
+    changed, unchanged = await connectors_api.bucket_changed_file_ids(
         connector, "azure_blob", "alice", MagicMock(), "token", []
     )
     assert changed == []
+    assert unchanged == []
     connector.list_files.assert_not_awaited()
 
 

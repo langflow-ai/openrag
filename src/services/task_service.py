@@ -31,6 +31,14 @@ T = TypeVar("T")
 
 logger = get_logger(__name__)
 
+
+def _filters_applied(upload_task: UploadTask) -> bool | None:
+    """None when the task requested no filters. False when any request missed."""
+    from services.collection_membership import task_filters_applied
+
+    return task_filters_applied(upload_task)
+
+
 # Substrings that indicate a permanent file/content problem (not worth retrying).
 _NON_RETRYABLE_FILE_ERROR_MARKERS = (
     "corrupt",
@@ -1761,6 +1769,7 @@ class TaskService:
             "updated_at": upload_task.updated_at,
             "duration_seconds": upload_task.duration_seconds,
             "files": file_statuses,
+            "filters_applied": _filters_applied(upload_task),
         }
 
     def get_task_status2(self, user_id: str, task_id: str) -> dict | None:
@@ -1805,6 +1814,7 @@ class TaskService:
             "updated_at": upload_task.updated_at,
             "duration_seconds": upload_task.duration_seconds,
             "files": file_statuses,
+            "filters_applied": _filters_applied(upload_task),
         }
 
     def get_all_tasks2(self, user_id: str) -> list:

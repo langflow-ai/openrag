@@ -11,6 +11,8 @@ from api.v1._filter_resolution import _strip_wildcards
 from models.tasks import FileTask, TaskStatus, UploadTask
 from services import collection_membership
 from services.collection_membership import (
+    _documents_query,
+    _ids_query,
     apply_collection_labels,
     build_own_document_chunks_query,
     collection_label,
@@ -459,7 +461,11 @@ async def test_stamp_labels_only_successful_files_owned_by_the_caller(monkeypatc
     await apply_collection_labels(_task(ok, dup, failed, no_doc), "user-1")
 
     stamped = [
-        call["body"]["query"]["bool"]["filter"][0]["term"]["document_id"]
+        next(
+            clause["terms"]["document_id"][0]
+            for clause in call["body"]["query"]["bool"]["filter"][0]["bool"]["should"]
+            if "document_id" in clause["terms"]
+        )
         for call in fake.update_by_query_calls
     ]
     assert stamped == ["doc-a", "doc-b"]
@@ -565,7 +571,8 @@ async def test_filename_duplicate_joins_through_the_callers_existing_document(mo
 
     assert ft.document_id == "doc-old"
     stamped = fake.update_by_query_calls[0]["body"]["query"]["bool"]["filter"][0]
-    assert stamped == {"term": {"document_id": "doc-old"}}
+    assert {"terms": {"document_id": ["doc-old"]}} in stamped["bool"]["should"]
+    assert {"terms": {"connector_file_id": ["doc-old"]}} in stamped["bool"]["should"]
     assert ft.collection_labels_applied
 
 
@@ -686,8 +693,39 @@ async def test_files_without_filter_ids_cost_nothing(monkeypatch):
     assert fake.update_by_query_calls == []
 
 
+def test_id_lookup_can_be_limited_to_one_connector_type():
+    query = _ids_query(["docs::report.pdf"], "user-1", connector_type="aws_s3")
+    assert {"term": {"connector_type": "aws_s3"}} in query["bool"]["filter"]
+    filenames = _documents_query(["docs::report.pdf"], ["report.pdf"], "user-1", "aws_s3")
+    should = filenames["bool"]["filter"][0]["bool"]["should"]
+    assert {"terms": {"filename": ["report.pdf"]}} in should
+    id_clause = next(clause for clause in should if "terms" not in clause)
+    assert {"term": {"connector_type": "aws_s3"}} in id_clause["bool"]["filter"]
+
+
+def test_label_query_can_be_limited_to_the_indexed_generation():
+    query = build_own_document_chunks_query("doc-a", "user-1", ingest_run_id="doc-a-run")
+    assert {"term": {"ingest_run_id": "doc-a-run"}} in query["bool"]["filter"]
+
+
+@pytest.mark.asyncio
+async def test_completion_labels_only_the_generation_the_task_wrote(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    file_task = _file("a", TaskStatus.COMPLETED, document_id="doc-a")
+    file_task.ingest_run_id = "doc-a-run"
+
+    await apply_collection_labels(_task(file_task), "user-1")
+
+    query = fake.update_by_query_calls[0]["body"]["query"]
+    assert {"term": {"ingest_run_id": "doc-a-run"}} in query["bool"]["filter"]
+
+
 def test_anonymous_user_also_owns_ownerless_chunks():
     query = build_own_document_chunks_query("doc-a", "anonymous")
+    should = query["bool"]["filter"][0]["bool"]["should"]
+    assert {"terms": {"document_id": ["doc-a"]}} in should
+    assert {"terms": {"connector_file_id": ["doc-a"]}} in should
     owner_clause = query["bool"]["filter"][1]
     assert {"term": {"owner": "anonymous"}} in owner_clause["bool"]["should"]
     assert {"bool": {"must_not": {"exists": {"field": "owner"}}}} in owner_clause["bool"]["should"]
@@ -1242,3 +1280,326 @@ async def test_update_write_errors_keep_their_status_and_have_no_id():
 
     assert response.status_code == 500
     assert "id" not in json.loads(response.body)
+
+
+@pytest.mark.asyncio
+async def test_label_indexed_documents_stamps_existing_connector_files(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _owned_lookup(fake, {"file-1"})
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"],
+        "user-1",
+        documents=[{"name": "Report.pdf", "id": "file-1"}],
+    )
+
+    assert result["updated"] == ["file-1"]
+    assert result["not_found"] == []
+    query = fake.update_by_query_calls[0]["body"]
+    assert query["script"]["params"]["labels"] == ["collection:f1"]
+    should = query["query"]["bool"]["filter"][0]["bool"]["should"]
+    assert {"terms": {"connector_file_id": ["file-1"]}} in should
+    assert not any("filename" in clause.get("terms", {}) for clause in should)
+    saved = json.loads(fake.filters["f1"]["query_data"])
+    assert saved["filters"]["labels"] == ["collection:f1"]
+
+
+def _owned_lookup(fake, owned=(), owned_names=(), errors=()):
+    """Answer id and filename lookups with the values that were asked for.
+
+    ``errors`` is consumed one search at a time. ``None`` lets that search
+    succeed, so a later lookup can be the one that fails.
+    """
+    owned = set(owned)
+    owned_names = set(owned_names)
+    errors = list(errors)
+    fake.lookup_bodies = []
+
+    async def search(index, body):
+        fake.lookup_bodies.append(body)
+        if errors:
+            error = errors.pop(0)
+            if error is not None:
+                raise error
+        aggs = body.get("aggs") or {}
+        if "filenames" in aggs:
+            asked = aggs["filenames"]["terms"]["include"]
+            keys = [name for name in asked if name in owned_names]
+            return {"aggregations": {"filenames": {"buckets": [{"key": key} for key in keys]}}}
+        asked = aggs["connector_ids"]["terms"]["include"]
+        keys = [file_id for file_id in asked if file_id in owned]
+        return {
+            "aggregations": {
+                "connector_ids": {"buckets": [{"key": key} for key in keys]},
+                "document_ids": {"buckets": [{"key": "doc-hash"}]},
+            }
+        }
+
+    fake.search = search
+
+
+def _ubq_ids(call):
+    should = call["body"]["query"]["bool"]["filter"][0]["bool"]["should"]
+    return should[0]["terms"]["connector_file_id"]
+
+
+@pytest.mark.asyncio
+async def test_label_indexed_documents_reports_a_miss_without_hiding_a_hit(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _owned_lookup(fake, {"file-1"})
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"], "user-1", connector_file_ids=["file-1", "missing"]
+    )
+
+    assert result["updated"] == ["file-1"]
+    assert result["not_found"] == ["missing"]
+    assert result["failed"] == []
+    assert [_ubq_ids(call) for call in fake.update_by_query_calls] == [["file-1"]]
+    assert [filter_id for filter_id, _ in fake.filter_updates] == ["f1"]
+
+
+@pytest.mark.asyncio
+async def test_label_indexed_documents_keeps_a_name_and_an_id_as_separate_documents(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _owned_lookup(fake, set(), owned_names={"Report.pdf"})
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"], "user-1", filenames=["Report.pdf"], connector_file_ids=["missing"]
+    )
+
+    assert result["updated"] == ["Report.pdf"]
+    assert result["not_found"] == ["missing"]
+    assert len(fake.update_by_query_calls) == 1
+    should = fake.update_by_query_calls[0]["body"]["query"]["bool"]["filter"][0]["bool"]["should"]
+    assert not any("connector_file_id" in clause.get("terms", {}) for clause in should)
+
+
+@pytest.mark.asyncio
+async def test_label_indexed_documents_reports_nothing_matched(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _owned_lookup(fake, set())
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"], "user-1", connector_file_ids=["missing"]
+    )
+
+    assert result == {"updated": [], "unchanged": [], "not_found": ["missing"], "failed": []}
+    assert fake.update_by_query_calls == []
+    assert fake.filter_updates == []
+
+
+@pytest.mark.asyncio
+async def test_label_indexed_documents_fails_only_the_target_that_disappeared(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    owned = {"file-1", "file-2"}
+
+    async def search(index, body):
+        asked = body["aggs"]["connector_ids"]["terms"]["include"]
+        # The confirmation runs after the write. file-1 is gone by then.
+        live = owned if not fake.update_by_query_calls else {"file-2"}
+        keys = [file_id for file_id in asked if file_id in live]
+        return {
+            "aggregations": {
+                "connector_ids": {"buckets": [{"key": key} for key in keys]},
+                "document_ids": {"buckets": []},
+            }
+        }
+
+    fake.search = search
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"], "user-1", connector_file_ids=["file-1", "file-2"]
+    )
+
+    assert result["updated"] == ["file-2"]
+    assert result["failed"] == ["file-1"]
+    assert result["not_found"] == []
+
+
+@pytest.mark.asyncio
+async def test_connector_sync_does_not_label_a_filename_when_the_id_missed(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _owned_lookup(fake, set(), owned_names={"Report.pdf"})
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"],
+        "user-1",
+        documents=[{"name": "Report.pdf", "id": "file-1"}],
+        connector_type="aws_s3",
+    )
+
+    assert result["updated"] == []
+    assert result["not_found"] == ["file-1"]
+    assert fake.update_by_query_calls == []
+
+
+@pytest.mark.asyncio
+async def test_label_indexed_documents_calls_a_later_miss_a_failure(monkeypatch):
+    fake = _FakeOpenSearch(
+        {"f1": {"query_data": _query_data()}, "f2": {"query_data": _query_data()}}
+    )
+    fake.ubq_responses = [
+        {"total": 1, "updated": 1, "version_conflicts": 0, "failures": []},
+        {"total": 0, "updated": 0, "version_conflicts": 0, "failures": []},
+    ]
+    _owned_lookup(fake, {"file-1"})
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1", "f2"], "user-1", connector_file_ids=["file-1"]
+    )
+
+    assert result["updated"] == []
+    assert result["not_found"] == []
+    assert result["failed"] == ["file-1"]
+    assert [filter_id for filter_id, _ in fake.filter_updates] == ["f1"]
+
+
+@pytest.mark.asyncio
+async def test_label_indexed_documents_batches_connector_ids(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    ids = [f"id-{n}" for n in range(collection_membership._LABEL_ID_BATCH + 1)]
+    _owned_lookup(fake, set(ids))
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"], "user-1", connector_file_ids=ids
+    )
+
+    assert sorted(result["updated"]) == sorted(ids)
+    # One ownership lookup and one confirmation per batch.
+    assert len(fake.lookup_bodies) == 4
+    assert len(fake.update_by_query_calls) == 2
+    assert [filter_id for filter_id, _ in fake.filter_updates] == ["f1"]
+
+
+@pytest.mark.asyncio
+async def test_label_id_lookup_uses_the_same_owner_clause_as_the_write(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _owned_lookup(fake, {"file-1"})
+    _install(monkeypatch, fake)
+
+    await collection_membership.label_indexed_documents(
+        ["f1"], "anonymous", connector_file_ids=["file-1"]
+    )
+
+    lookup_owner = fake.lookup_bodies[0]["query"]["bool"]["filter"][1]
+    write_owner = fake.update_by_query_calls[0]["body"]["query"]["bool"]["filter"][1]
+    assert lookup_owner == write_owner == collection_membership._owner_clause("anonymous")
+    assert {"term": {"owner": "anonymous"}} in lookup_owner["bool"]["should"]
+
+
+@pytest.mark.asyncio
+async def test_label_id_lookup_retries_connector_ids_as_keyword(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _owned_lookup(
+        fake,
+        {"file-1"},
+        errors=[RuntimeError("Text fields are not optimised for operations")],
+    )
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"], "user-1", connector_file_ids=["file-1"]
+    )
+
+    assert result["updated"] == ["file-1"]
+    retry = fake.lookup_bodies[1]["aggs"]["connector_ids"]["terms"]["field"]
+    assert retry == "connector_file_id.keyword"
+
+
+@pytest.mark.asyncio
+async def test_label_named_documents_match_the_filename_when_the_id_is_absent(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _owned_lookup(fake, set(), owned_names={"Report.pdf"})
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"], "user-1", documents=[{"name": "Report.pdf", "id": "file-1"}]
+    )
+
+    assert result["updated"] == ["file-1"]
+    assert result["not_found"] == []
+    should = fake.update_by_query_calls[0]["body"]["query"]["bool"]["filter"][0]["bool"]["should"]
+    assert {"terms": {"filename": ["Report.pdf"]}} in should
+    assert not any(clause.get("terms", {}).get("connector_file_id") for clause in should)
+
+
+@pytest.mark.asyncio
+async def test_label_named_documents_are_written_in_batches(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    documents = [
+        {"name": f"file-{n}.pdf", "id": f"id-{n}"}
+        for n in range(collection_membership._LABEL_ID_BATCH + 1)
+    ]
+    _owned_lookup(fake, {document["id"] for document in documents})
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"], "user-1", documents=documents
+    )
+
+    assert sorted(result["updated"]) == sorted(document["id"] for document in documents)
+    assert len(fake.update_by_query_calls) == 2
+    assert [filter_id for filter_id, _ in fake.filter_updates] == ["f1"]
+
+
+@pytest.mark.asyncio
+async def test_label_filename_lookup_failure_marks_the_batch_failed(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _owned_lookup(fake, set(), errors=[RuntimeError("cluster unavailable")])
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"], "user-1", filenames=["Report.pdf", "Other.pdf"]
+    )
+
+    assert result["failed"] == ["Report.pdf", "Other.pdf"]
+    assert result["not_found"] == []
+    assert fake.update_by_query_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_label_lookup_shard_failure_is_not_reported_as_unowned(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+
+    async def search(index, body):
+        return {
+            "_shards": {"total": 2, "successful": 1, "failed": 1},
+            "aggregations": {"connector_ids": {"buckets": []}, "document_ids": {"buckets": []}},
+        }
+
+    fake.search = search
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"], "user-1", connector_file_ids=["file-1"]
+    )
+
+    assert result["failed"] == ["file-1"]
+    assert result["not_found"] == []
+    assert fake.update_by_query_calls == []
+
+
+@pytest.mark.asyncio
+async def test_label_id_lookup_failure_marks_the_batch_failed(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _owned_lookup(fake, set(), errors=[RuntimeError("cluster unavailable")])
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"], "user-1", connector_file_ids=["file-1", "file-2"]
+    )
+
+    assert result["failed"] == ["file-1", "file-2"]
+    assert result["not_found"] == []
+    assert fake.update_by_query_calls == []
+    assert fake.filter_updates == []

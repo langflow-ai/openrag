@@ -28,6 +28,7 @@ Usage:
 """
 
 from .client import OpenRAGClient
+from .connectors import ConnectorsClient
 from .exceptions import (
     AuthenticationError,
     NotFoundError,
@@ -40,6 +41,13 @@ from .knowledge_filters import KnowledgeFiltersClient
 from .models import (
     AgentSettings,
     ChatResponse,
+    ConnectionTestResponse,
+    Connector,
+    ConnectorCapabilities,
+    ConnectorConnection,
+    ConnectorConnectionResponse,
+    ConnectorListResponse,
+    ConnectorSyncResponse,
     ContentEvent,
     Conversation,
     ConversationDetail,
@@ -80,6 +88,7 @@ __all__ = [
     "OpenRAGClient",
     # Sub-clients
     "KnowledgeFiltersClient",
+    "ConnectorsClient",
     # Exceptions
     "OpenRAGError",
     "AuthenticationError",
@@ -123,4 +132,12 @@ __all__ = [
     "KnowledgeFilterSearchResponse",
     "GetKnowledgeFilterResponse",
     "DeleteKnowledgeFilterResponse",
+    # Connector models
+    "Connector",
+    "ConnectorCapabilities",
+    "ConnectorConnection",
+    "ConnectorListResponse",
+    "ConnectorSyncResponse",
+    "ConnectorConnectionResponse",
+    "ConnectionTestResponse",
 ]

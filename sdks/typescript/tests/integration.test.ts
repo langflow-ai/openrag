@@ -1083,4 +1083,42 @@ describe.skipIf(SKIP_TESTS)("OpenRAG TypeScript SDK Integration", () => {
       }
     }, 120_000);
   });
+
+  describe("Connectors", () => {
+    it("lists connector capabilities without connection config", async () => {
+      const result = await client.connectors.list();
+
+      expect(result.connectors.length).toBeGreaterThan(0);
+      for (const connector of result.connectors) {
+        for (const scope of connector.capabilities.sync_scopes) {
+          expect(["indexed", "files", "buckets", "all"]).toContain(scope);
+        }
+        expect(connector.config_fields !== undefined).toBe(
+          connector.capabilities.connection_api
+        );
+        for (const connection of connector.connections) {
+          expect(connection).not.toHaveProperty("config");
+        }
+      }
+    });
+
+    it("raises NotFoundError for an unknown connector type", async () => {
+      await expect(client.connectors.sync("no_such_connector_type")).rejects.toBeInstanceOf(
+        NotFoundError
+      );
+    });
+
+    it("rejects a scope the connector type does not support", async ({ skip }) => {
+      const { connectors } = await client.connectors.list();
+      const oauth = connectors.find((c) => c.kind === "oauth");
+      if (!oauth) skip();
+
+      await expect(
+        client.connectors.sync(oauth!.type, { bucketFilter: ["b"] })
+      ).rejects.toBeInstanceOf(ValidationError);
+      await expect(
+        client.connectors.createConnection(oauth!.type, { config: {} })
+      ).rejects.toBeInstanceOf(NotFoundError);
+    });
+  });
 });

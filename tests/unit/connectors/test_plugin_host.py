@@ -841,3 +841,351 @@ async def test_plugin_picker_compares_reported_etags_before_timestamps(
     assert nodes["edited"]["etag"] == '"v2"'
     assert nodes["edited"]["is_ingested"] and nodes["edited"]["is_stale"] is True
     assert nodes["touched"]["is_ingested"] and nodes["touched"]["is_stale"] is False
+
+
+def _v1_connections_app(manager, user):
+    """The /v1 connector list and connection routes, wired to test doubles."""
+    from api.v1 import connectors as v1_connectors
+
+    app = FastAPI()
+    app.add_api_route("/v1/connectors", v1_connectors.list_connectors_endpoint, methods=["GET"])
+    base = "/v1/connectors/{connector_type}/connections"
+    app.add_api_route(base, v1_connectors.create_connection_endpoint, methods=["POST"])
+    app.add_api_route(base + "/test", v1_connectors.check_connection_endpoint, methods=["POST"])
+    app.add_api_route(
+        base + "/{connection_id}", v1_connectors.update_connection_endpoint, methods=["PATCH"]
+    )
+    app.dependency_overrides[get_connector_service] = lambda: SimpleNamespace(
+        connection_manager=manager
+    )
+    app.dependency_overrides[get_db_session] = _no_db_session
+    for route in app.routes:
+        if hasattr(route, "dependant"):
+            for dependency in route.dependant.dependencies:
+                if dependency.name == "user":
+                    app.dependency_overrides[dependency.call] = lambda: user
+    return app
+
+
+def test_unset_optional_secret_does_not_block_a_host_change():
+    class Plugin:
+        CONNECTOR_TYPE = "optional_secret"
+        CONFIG_FIELDS = (
+            {"name": "endpoint", "label": "Endpoint", "type": "text", "required": True},
+            {"name": "password", "label": "Password", "type": "secret", "required": True},
+            {"name": "token", "label": "Token", "type": "secret", "required": False},
+        )
+        SECRET_CONFIG_KEYS = ("password", "token")
+
+    existing = SimpleNamespace(config={"endpoint": "https://old.example", "password": "valid"})
+
+    assert (
+        plugin_connectors._reuses_stored_secrets_for_a_new_host(
+            Plugin,
+            {"endpoint": "https://new.example", "password": "valid"},
+            existing,
+        )
+        is False
+    )
+    assert (
+        plugin_connectors._reuses_stored_secrets_for_a_new_host(
+            Plugin, {"endpoint": "https://new.example"}, existing
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_v1_connection_create_test_update_without_the_ui(
+    installed_wheel, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("OPENRAG_CONNECTOR_PLUGINS", "installed_demo")
+    monkeypatch.setenv("OPENRAG_RUN_MODE", "on_prem")
+    monkeypatch.setenv("OPENRAG_ENCRYPTION_KEY", "isolated-test-master-secret")
+    monkeypatch.setattr(encryption, "_cached_master_secret", None)
+    manager = ConnectionManager(str(tmp_path / "connections.json"))
+    user = User(user_id="alice", name="Alice", email="alice@example.com")
+    config = {
+        "endpoint": "https://intranet.example",
+        "username": "domain\\alice",
+        "password": "valid",
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_v1_connections_app(manager, user)),
+        base_url="http://test",
+    ) as client:
+        base = "/v1/connectors/installed_demo/connections"
+
+        not_plugin = await client.post(
+            "/v1/connectors/sharepoint/connections", json={"config": config}
+        )
+        assert not_plugin.status_code == 404
+        assert not_plugin.json() == {"error": "Connector not available"}
+
+        missing = await client.post(base, json={"config": {"endpoint": "https://x"}})
+        assert missing.status_code == 422
+        assert "Missing required field" in missing.json()["error"]
+
+        with_id = await client.post(base, json={"connection_id": "c1", "config": config})
+        assert with_id.status_code == 400
+
+        checked = await client.post(base + "/test", json={"config": config})
+        assert checked.json() == {"status": "ok"}
+        assert not manager.connections
+
+        rejected = await client.post(
+            base + "/test", json={"config": {**config, "password": "wrong"}}
+        )
+        assert rejected.status_code == 400
+        assert rejected.json()["error"].startswith("Connector authentication failed")
+        assert "wrong" not in rejected.text
+
+        created = await client.post(base, json={"name": "Intranet", "config": config})
+        assert created.status_code == 201
+        connection_id = created.json()["connection_id"]
+        assert created.json() == {"connection_id": connection_id, "status": "connected"}
+        assert manager.connections[connection_id].name == "Intranet"
+        stored = json.loads(manager.connections_file.read_text())["connections"][0]["config"]
+        assert stored["password"]["algorithm"] == "AES-256-GCM"
+
+        again = await client.post(base, json={"config": config})
+        assert again.status_code == 409
+        assert again.json()["connection_id"] == connection_id
+
+        listed = await client.get("/v1/connectors")
+        demo = next(c for c in listed.json()["connectors"] if c["type"] == "installed_demo")
+        assert demo["capabilities"]["connection_api"] is True
+        assert [f["name"] for f in demo["config_fields"]] == [
+            "endpoint",
+            "domain",
+            "username",
+            "password",
+        ]
+        assert [c["connection_id"] for c in demo["connections"]] == [connection_id]
+        assert "valid" not in listed.text and "domain\\\\alice" not in listed.text
+
+        renamed = await client.patch(f"{base}/{connection_id}", json={"name": "Renamed"})
+        assert renamed.status_code == 200
+        assert manager.connections[connection_id].name == "Renamed"
+        assert manager.connections[connection_id].config["password"] == "valid"
+
+        half_pair = await client.patch(
+            f"{base}/{connection_id}", json={"config": {"password": "valid"}}
+        )
+        assert half_pair.status_code == 422
+        bad_rotation = await client.patch(
+            f"{base}/{connection_id}",
+            json={"config": {"username": "other-user", "password": "wrong"}},
+        )
+        assert bad_rotation.status_code == 400
+        assert manager.connections[connection_id].config["password"] == "valid"
+
+        rechecked = await client.post(base + "/test", json={"connection_id": connection_id})
+        assert rechecked.status_code == 200
+        assert rechecked.json() == {"status": "ok"}
+
+        rotated = await client.patch(
+            f"{base}/{connection_id}",
+            json={"config": {"username": "other-user", "password": "valid"}},
+        )
+        assert rotated.json() == {"connection_id": connection_id, "status": "connected"}
+        assert manager.connections[connection_id].config["username"] == "other-user"
+
+        mismatched = await client.patch(
+            f"{base}/{connection_id}", json={"connection_id": "other", "name": "x"}
+        )
+        assert mismatched.status_code == 400
+
+        unknown = await client.patch(f"{base}/does-not-exist", json={"name": "x"})
+        assert unknown.status_code == 404
+
+        # A test that does not name the connection must not reuse its secrets,
+        # and a new server URL must not be signed in to with the stored password.
+        unwrapped = await client.patch(
+            f"{base}/{connection_id}",
+            json={"endpoint": "https://other.example", "password": "valid"},
+        )
+        assert unwrapped.status_code == 422
+        mistyped = await client.post(
+            base + "/test",
+            json={"connection_id": connection_id, "password": "wrong"},
+        )
+        assert mistyped.status_code == 422
+        assert manager.connections[connection_id].config["endpoint"] == "https://intranet.example"
+        assert manager.connections[connection_id].config["password"] == "valid"
+
+        stolen = await client.post(
+            base + "/test", json={"config": {"endpoint": "https://evil.example"}}
+        )
+        assert stolen.status_code == 422
+        moved = await client.patch(
+            f"{base}/{connection_id}",
+            json={"config": {"endpoint": "https://other.example"}},
+        )
+        assert moved.status_code == 422
+        assert "server URL" in moved.json()["error"]
+        assert manager.connections[connection_id].config["endpoint"] == "https://intranet.example"
+        assert manager.connections[connection_id].config["password"] == "valid"
+
+
+@pytest.mark.asyncio
+async def test_v1_connection_routes_are_owner_scoped(installed_wheel, monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENRAG_CONNECTOR_PLUGINS", "installed_demo")
+    monkeypatch.setenv("OPENRAG_RUN_MODE", "on_prem")
+    monkeypatch.setenv("OPENRAG_ENCRYPTION_KEY", "isolated-test-master-secret")
+    monkeypatch.setattr(encryption, "_cached_master_secret", None)
+    manager = ConnectionManager(str(tmp_path / "connections.json"))
+    manager.connections["alices"] = ConnectionConfig(
+        connection_id="alices",
+        connector_type="installed_demo",
+        name="Alice's",
+        config={"endpoint": "https://intranet.example", "username": "a", "password": "valid"},
+        user_id="alice",
+    )
+    bob = User(user_id="bob", name="Bob", email="bob@example.com")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_v1_connections_app(manager, bob)),
+        base_url="http://test",
+    ) as client:
+        base = "/v1/connectors/installed_demo/connections"
+        patched = await client.patch(base + "/alices", json={"name": "Mine now"})
+        reused = await client.post(base + "/test", json={"connection_id": "alices", "config": {}})
+        listed = await client.get("/v1/connectors")
+
+    assert patched.status_code == 404
+    assert reused.status_code == 404
+    assert manager.connections["alices"].name == "Alice's"
+    demo = next(c for c in listed.json()["connectors"] if c["type"] == "installed_demo")
+    assert demo["connections"] == []
+
+
+@pytest.mark.asyncio
+async def test_v1_create_does_not_overwrite_a_connection_saved_during_sign_in(
+    installed_wheel, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("OPENRAG_CONNECTOR_PLUGINS", "installed_demo")
+    monkeypatch.setenv("OPENRAG_RUN_MODE", "on_prem")
+    monkeypatch.setenv("OPENRAG_ENCRYPTION_KEY", "isolated-test-master-secret")
+    monkeypatch.setattr(encryption, "_cached_master_secret", None)
+    manager = ConnectionManager(str(tmp_path / "connections.json"))
+    user = User(user_id="alice", name="Alice", email="alice@example.com")
+    cls = registry.get_plugin_connector_class("installed_demo")
+
+    async def plant_existing(self):
+        manager.connections["first"] = ConnectionConfig(
+            connection_id="first",
+            connector_type="installed_demo",
+            name="First",
+            config={
+                "endpoint": "https://intranet.example",
+                "username": "a",
+                "password": "kept",
+            },
+            user_id="alice",
+        )
+        return True
+
+    monkeypatch.setattr(cls, "authenticate", plant_existing)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_v1_connections_app(manager, user)),
+        base_url="http://test",
+    ) as client:
+        response = await client.post(
+            "/v1/connectors/installed_demo/connections",
+            json={
+                "name": "Second",
+                "config": {
+                    "endpoint": "https://intranet.example",
+                    "username": "domain\\alice",
+                    "password": "valid",
+                },
+            },
+        )
+
+    assert response.status_code == 409
+    assert response.json()["connection_id"] == "first"
+    assert response.json()["error"] == "A installed_demo connection already exists"
+    assert list(manager.connections) == ["first"]
+    assert manager.connections["first"].config["password"] == "kept"
+    assert manager.connections["first"].name == "First"
+
+
+def _kept_connection() -> ConnectionConfig:
+    return ConnectionConfig(
+        connection_id="first",
+        connector_type="installed_demo",
+        name="First",
+        config={
+            "endpoint": "https://intranet.example",
+            "username": "a",
+            "password": "kept",
+        },
+        user_id="alice",
+    )
+
+
+@pytest.mark.asyncio
+async def test_create_only_does_not_overwrite_a_connection_found_before_sign_in(
+    installed_wheel, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("OPENRAG_CONNECTOR_PLUGINS", "installed_demo")
+    monkeypatch.setenv("OPENRAG_RUN_MODE", "on_prem")
+    monkeypatch.setenv("OPENRAG_ENCRYPTION_KEY", "isolated-test-master-secret")
+    monkeypatch.setattr(encryption, "_cached_master_secret", None)
+    manager = ConnectionManager(str(tmp_path / "connections.json"))
+    manager.connections["first"] = _kept_connection()
+    user = User(user_id="alice", name="Alice", email="alice@example.com")
+    cls = registry.get_plugin_connector_class("installed_demo")
+    body = plugin_connectors.PluginConfigBody(
+        name="Second",
+        config={
+            "endpoint": "https://intranet.example",
+            "username": "domain\\alice",
+            "password": "valid",
+        },
+    )
+
+    with pytest.raises(plugin_connectors.PluginConnectionExists) as raised:
+        await plugin_connectors.save_plugin_connection(
+            "installed_demo", cls, body, manager, user, create_only=True
+        )
+
+    assert raised.value.status_code == 409
+    assert raised.value.connection_id == "first"
+    assert list(manager.connections) == ["first"]
+    assert manager.connections["first"].config["password"] == "kept"
+    assert manager.connections["first"].name == "First"
+
+
+@pytest.mark.asyncio
+async def test_ui_save_still_updates_an_existing_plugin_connection(
+    installed_wheel, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("OPENRAG_CONNECTOR_PLUGINS", "installed_demo")
+    monkeypatch.setenv("OPENRAG_RUN_MODE", "on_prem")
+    monkeypatch.setenv("OPENRAG_ENCRYPTION_KEY", "isolated-test-master-secret")
+    monkeypatch.setattr(encryption, "_cached_master_secret", None)
+    manager = ConnectionManager(str(tmp_path / "connections.json"))
+    manager.connections["first"] = _kept_connection()
+    user = User(user_id="alice", name="Alice", email="alice@example.com")
+    cls = registry.get_plugin_connector_class("installed_demo")
+    body = plugin_connectors.PluginConfigBody(
+        name="Renamed",
+        config={
+            "endpoint": "https://intranet.example",
+            "username": "domain\\alice",
+            "password": "valid",
+        },
+    )
+
+    result = await plugin_connectors.save_plugin_connection(
+        "installed_demo", cls, body, manager, user
+    )
+
+    assert result == {"connection_id": "first", "status": "connected"}
+    assert list(manager.connections) == ["first"]
+    assert manager.connections["first"].name == "Renamed"
+    assert manager.connections["first"].config["password"] == "valid"

@@ -85,6 +85,7 @@ class IngestResponse(BaseModel):
     task_id: str
     status: str | None = None  # Optional - we poll for actual status
     filename: str | None = None
+    filter_ids: list[str] = Field(default_factory=list)
 
 
 class IngestTaskStatus(BaseModel):
@@ -97,6 +98,73 @@ class IngestTaskStatus(BaseModel):
     successful_files: int = 0
     failed_files: int = 0
     files: dict = {}  # Detailed per-file status
+    # None when the task requested no filters. False when ingestion finished
+    # but a requested filter was not applied. True only when every request landed.
+    filters_applied: bool | None = None
+
+
+class ConnectorCapabilities(BaseModel):
+    """What the /v1 connector routes accept for a connector type."""
+
+    sync_scopes: list[str] = Field(default_factory=list)
+    sync_modes: list[str] = Field(default_factory=list)
+    connection_api: bool = False
+
+
+class ConnectorConnection(BaseModel):
+    """One of your connections. Config and secrets are never returned."""
+
+    connection_id: str
+    name: str | None = None
+    is_active: bool = True
+    created_at: str | None = None
+    last_sync: str | None = None
+
+
+class Connector(BaseModel):
+    """A connector type with your connections to it."""
+
+    type: str
+    name: str | None = None
+    kind: str | None = None
+    available: bool = False
+    capabilities: ConnectorCapabilities = Field(default_factory=ConnectorCapabilities)
+    connections: list[ConnectorConnection] = Field(default_factory=list)
+    # Form field descriptors; only for types with capabilities.connection_api.
+    config_fields: list[dict] | None = None
+
+
+class ConnectorListResponse(BaseModel):
+    """Response from listing connectors."""
+
+    connectors: list[Connector] = Field(default_factory=list)
+
+
+class ConnectorSyncResponse(BaseModel):
+    """Response from starting a connector sync."""
+
+    status: str  # "sync_started" or "no_files"
+    task_ids: list[str] = Field(default_factory=list)
+    message: str | None = None
+    # Set on "no_files" when already-indexed documents joined filter_ids.
+    filters_applied: bool = False
+    filter_ids: list[str] = Field(default_factory=list)
+    # Already-indexed documents you don't own (shared, or another user's
+    # copy), left out of filter_ids.
+    filters_skipped: int = 0
+
+
+class ConnectorConnectionResponse(BaseModel):
+    """Response from creating or updating a connection."""
+
+    connection_id: str
+    status: str
+
+
+class ConnectionTestResponse(BaseModel):
+    """Response from testing a connection config."""
+
+    status: str
 
 
 class DeleteDocumentResponse(BaseModel):

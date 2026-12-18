@@ -442,6 +442,7 @@ class LangflowFileService:
         docling_task_id: str | None = None,
         original_filename: str | None = None,
         original_mimetype: str | None = None,
+        file_task: Any | None = None,
     ) -> dict[str, Any]:
         """
         Trigger the ingestion flow with provided file paths.
@@ -562,6 +563,10 @@ class LangflowFileService:
             chunk_overlap=chunk_overlap,
             connector_file_id=connector_file_id,
         )
+        # The chunks are written under this id. The task finalizer must label
+        # only this generation: the document id stays stable across versions.
+        if file_task is not None and ingest_run_id:
+            file_task.ingest_run_id = ingest_run_id
         headers.update(
             self._ingest_callback_global_var_headers(
                 ingest_token=ingest_token,
@@ -1254,6 +1259,7 @@ class LangflowFileService:
                 allowed_principal_labels=allowed_principal_labels,
                 original_filename=original_filename,
                 original_mimetype=original_mimetype,
+                file_task=file_task,
             )
             total_duration = round(time.time() - total_start_time, 2)
             logger.info(f"[LF] Ingestion completed successfully in {total_duration}s")

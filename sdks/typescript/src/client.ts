@@ -3,6 +3,7 @@
  */
 
 import { ChatClient } from "./chat";
+import { ConnectorsClient } from "./connectors";
 import { DocumentsClient } from "./documents";
 import { SearchClient } from "./search";
 import { KnowledgeFiltersClient } from "./knowledge-filters";
@@ -106,6 +107,8 @@ export class OpenRAGClient {
   readonly settings: SettingsClient;
   /** Knowledge filters client for managing filters. */
   readonly knowledgeFilters: KnowledgeFiltersClient;
+  /** Connectors client for syncs and connections. */
+  readonly connectors: ConnectorsClient;
 
   constructor(options: OpenRAGClientOptions = {}) {
     // Resolve API key from argument or environment
@@ -127,6 +130,7 @@ export class OpenRAGClient {
     this.documents = new DocumentsClient(this);
     this.settings = new SettingsClient(this);
     this.knowledgeFilters = new KnowledgeFiltersClient(this);
+    this.connectors = new ConnectorsClient(this);
   }
 
   /** @internal Get request headers with authentication. */
@@ -165,7 +169,7 @@ export class OpenRAGClient {
       });
 
       if (!options.stream) {
-        this._handleError(response);
+        await this._handleError(response);
       }
 
       return response;
@@ -175,35 +179,46 @@ export class OpenRAGClient {
   }
 
   /** @internal Handle error responses. */
-  _handleError(response: Response): void {
+  async _handleError(response: Response): Promise<void> {
     if (response.ok) return;
 
     const statusCode = response.status;
 
-    // We can't await the JSON here since this might be called in a sync context
-    // So we throw with a generic message based on status code
     const errorMessages: Record<number, string> = {
       401: "Invalid or missing API key",
       403: "Access denied",
       404: "Resource not found",
       400: "Invalid request",
+      422: "Invalid request",
       429: "Rate limit exceeded",
     };
 
-    const message = errorMessages[statusCode] || `HTTP ${statusCode}`;
+    let message = errorMessages[statusCode] || `HTTP ${statusCode}`;
+    let connectionId: string | undefined;
+    try {
+      const data = await response.json();
+      if (typeof data?.error === "string" && data.error) {
+        message = data.error;
+      }
+      if (typeof data?.connection_id === "string" && data.connection_id) {
+        connectionId = data.connection_id;
+      }
+    } catch {
+      // A non-JSON body keeps the status message above.
+    }
 
     if (statusCode === 401 || statusCode === 403) {
-      throw new AuthenticationError(message, statusCode);
+      throw new AuthenticationError(message, statusCode, connectionId);
     } else if (statusCode === 404) {
-      throw new NotFoundError(message, statusCode);
-    } else if (statusCode === 400) {
-      throw new ValidationError(message, statusCode);
+      throw new NotFoundError(message, statusCode, connectionId);
+    } else if (statusCode === 400 || statusCode === 422) {
+      throw new ValidationError(message, statusCode, connectionId);
     } else if (statusCode === 429) {
-      throw new RateLimitError(message, statusCode);
+      throw new RateLimitError(message, statusCode, connectionId);
     } else if (statusCode >= 500) {
-      throw new ServerError(message, statusCode);
+      throw new ServerError(message, statusCode, connectionId);
     } else {
-      throw new OpenRAGError(message, statusCode);
+      throw new OpenRAGError(message, statusCode, connectionId);
     }
   }
 }

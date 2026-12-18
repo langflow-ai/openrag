@@ -69,11 +69,22 @@ def _picker_file_metadata(entry: dict[str, Any]) -> dict[str, Any]:
     return metadata
 
 
+class PluginConnectionExists(HTTPException):
+    """A create lost the race to an existing connection and must not overwrite it."""
+
+    def __init__(self, connector_type: str, connection_id: str):
+        self.connection_id = connection_id
+        super().__init__(409, f"A {connector_type} connection already exists")
+
+
 class PluginConfigBody(BaseModel):
     # Validate explicitly to avoid Pydantic's 422 response echoing credential input.
     config: Any = None
     connection_id: Any = None
     name: Any = None
+
+
+_CONNECTION_BODY_FIELDS = frozenset({"config", "connection_id", "name"})
 
 
 async def _body(request: Request) -> PluginConfigBody:
@@ -84,6 +95,10 @@ async def _body(request: Request) -> PluginConfigBody:
         raise HTTPException(422, "Invalid connector configuration") from None
     if not isinstance(raw, dict):
         raise HTTPException(422, "Invalid connector configuration")
+    # A password sent next to connection_id, outside config, must not look like
+    # a successful re-test of the stored connection.
+    if raw.keys() - _CONNECTION_BODY_FIELDS:
+        raise HTTPException(422, "Unknown connector configuration field")
     return PluginConfigBody(
         config=raw.get("config"),
         connection_id=raw.get("connection_id"),
@@ -159,6 +174,45 @@ def _validated_config(cls, values: Any, existing=None) -> dict[str, str]:
         if field["required"] and not result.get(field["name"], "").strip():
             raise HTTPException(422, f"Missing required field: {field['name']}")
     return result
+
+
+# Stored secrets are replayed on sign-in. These fields choose the host that
+# receives them, so a new value has to come with the secrets themselves.
+_HOST_FIELDS = frozenset({"root_url", "endpoint", "endpoint_url", "base_url", "url"})
+
+
+def _reuses_stored_secrets_for_a_new_host(cls, values: Any, existing) -> bool:
+    """True when a new host would be signed in to with a secret this request omitted."""
+    if existing is None or not isinstance(getattr(existing, "config", None), dict):
+        return False
+    if not isinstance(values, dict):
+        return False
+    fields = plugin_config_fields(cls)
+    host_changed = False
+    for field in fields:
+        if field["type"] == "secret" or field["name"] not in values:
+            continue
+        new = values[field["name"]]
+        old = existing.config.get(field["name"])
+        if not isinstance(new, str) or not new.strip() or new == old:
+            continue
+        if field["name"] in _HOST_FIELDS or "://" in new:
+            host_changed = True
+    if not host_changed:
+        return False
+    secret_names = {field["name"] for field in fields if field["type"] == "secret"}
+    secret_names.update(getattr(cls, "SECRET_CONFIG_KEYS", ()))
+    # An optional secret that was never stored cannot be replayed, so it
+    # cannot block a host change. Every secret that is stored still has to
+    # be sent again.
+    stored_secrets = {
+        name
+        for name in secret_names
+        if isinstance(existing.config.get(name), str) and existing.config[name].strip()
+    }
+    return any(
+        not (isinstance(values.get(name), str) and values[name].strip()) for name in stored_secrets
+    )
 
 
 def _require_encryption(cls, config: dict[str, str], user_id: str) -> None:
@@ -281,8 +335,31 @@ async def plugin_test(
 ):
     cls = await _allowed_plugin(connector_type, request, session)
     body = await _body(request)
-    manager = connector_service.connection_manager
-    existing = await _existing_connection(manager, connector_type, user.user_id, body.connection_id)
+    return await check_plugin_connection(
+        connector_type, cls, body, connector_service.connection_manager, user
+    )
+
+
+async def check_plugin_connection(
+    connector_type: str, cls, body: PluginConfigBody, manager, user: User
+) -> dict[str, str]:
+    """Validate a config and sign in with it, without saving anything.
+
+    Shared by the UI's Test button and ``/v1``. Raises HTTPException with a
+    client-safe message.
+    """
+    # Stored secrets fill gaps only when this test names the connection.
+    # A test with no id is a new config and must carry its own secrets.
+    # A named connection can omit config entirely and reuse what is stored.
+    existing = None
+    if body.connection_id is not None and body.config is None:
+        body.config = {}
+    if body.connection_id is not None:
+        existing = await _existing_connection(
+            manager, connector_type, user.user_id, body.connection_id
+        )
+    if _reuses_stored_secrets_for_a_new_host(cls, body.config, existing):
+        raise HTTPException(422, "Send the credentials again when changing the server URL")
     config = _validated_config(cls, body.config, existing)
     try:
         authenticated = await cls({**config, "user_id": user.user_id}).authenticate()
@@ -302,8 +379,35 @@ async def plugin_configure(
 ):
     cls = await _allowed_plugin(connector_type, request, session)
     body = await _body(request)
-    manager = connector_service.connection_manager
+    return await save_plugin_connection(
+        connector_type, cls, body, connector_service.connection_manager, user
+    )
+
+
+async def save_plugin_connection(
+    connector_type: str,
+    cls,
+    body: PluginConfigBody,
+    manager,
+    user: User,
+    *,
+    create_only: bool = False,
+) -> dict[str, str]:
+    """Validate, sign in, then create or update the caller's connection.
+
+    Shared by the UI's Save button and ``/v1``. Raises HTTPException with a
+    client-safe message. ``create_only`` refuses to update an existing
+    connection for this user and connector type, whether it was already
+    stored before sign-in or appeared while this request was signing in.
+    ``/v1`` create promises 409 instead of replacing stored secrets. The UI
+    save leaves ``create_only`` false and still updates.
+    """
     existing = await _existing_connection(manager, connector_type, user.user_id, body.connection_id)
+    if _reuses_stored_secrets_for_a_new_host(cls, body.config, existing):
+        raise HTTPException(422, "Send the credentials again when changing the server URL")
+    # Snapshot the stored config this merge was built from. A name-only update
+    # authenticates before it writes; another save can rotate secrets in between.
+    merged_from = dict(existing.config) if existing and isinstance(existing.config, dict) else None
     config = _validated_config(cls, body.config, existing)
     _require_encryption(cls, config, user.user_id)
     if body.name is not None and (not isinstance(body.name, str) or len(body.name) > 120):
@@ -318,18 +422,44 @@ async def plugin_configure(
     # Authentication above stays outside the lock so a slow source probe never
     # blocks other saves; only the recheck and the write are serialized.
     async with _creation_lock(user.user_id, connector_type):
-        if existing is None:
-            # A concurrent first-time save may have created the connection while
-            # this request was authenticating: update it rather than add a second.
-            existing = await _existing_connection(manager, connector_type, user.user_id, None)
-            if existing is not None:
+        if body.connection_id is None:
+            # Recheck under the lock. A create that already saw a connection
+            # before sign-in must not update it, and one that appeared during
+            # sign-in must not be overwritten either.
+            current = await _existing_connection(manager, connector_type, user.user_id, None)
+            if current is not None and create_only:
+                raise PluginConnectionExists(connector_type, current.connection_id)
+            if existing is None and current is not None:
                 logger.warning(
                     "Concurrent first-time plugin save detected; updating the existing connection.",
                     connector_type=connector_type,
-                    connection_id=existing.connection_id,
+                    connection_id=current.connection_id,
                 )
+                existing = current
         if existing:
             connection_id = existing.connection_id
+            latest = await manager.get_connection(connection_id)
+            if (
+                latest is None
+                or not latest.is_active
+                or latest.user_id != user.user_id
+                or latest.connector_type != connector_type
+            ):
+                raise HTTPException(404, "Connection not found")
+            if isinstance(latest.config, dict) and latest.config != merged_from:
+                if _reuses_stored_secrets_for_a_new_host(cls, body.config, latest):
+                    raise HTTPException(
+                        422, "Send the credentials again when changing the server URL"
+                    )
+                config = _validated_config(cls, body.config, latest)
+                _require_encryption(cls, config, user.user_id)
+                try:
+                    authenticated = await cls({**config, "user_id": user.user_id}).authenticate()
+                except Exception as exc:
+                    raise _auth_failure(connector_type, "configure", exc) from None
+                if not authenticated:
+                    raise _auth_failure(connector_type, "configure")
+                existing = latest
             logger.info(
                 "Updating plugin connection...",
                 connector_type=connector_type,
@@ -337,9 +467,11 @@ async def plugin_configure(
             )
             previous_config, previous_name = existing.config, existing.name
             try:
-                await manager.update_connection(
+                updated = await manager.update_connection(
                     connection_id, config=config, name=body.name or existing.name
                 )
+                if updated is False:
+                    raise HTTPException(404, "Connection not found")
             except Exception as error:
                 existing.config, existing.name = previous_config, previous_name
                 logger.error(

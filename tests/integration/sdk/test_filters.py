@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 
 import pytest
-from openrag_sdk.exceptions import OpenRAGError
+from openrag_sdk.exceptions import NotFoundError, OpenRAGError, ValidationError
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("SKIP_SDK_INTEGRATION_TESTS") == "true",
@@ -261,3 +261,63 @@ class TestFilterIdInSearch:
                 "anything",
                 filter_id=f"does-not-exist-{uuid.uuid4().hex}",
             )
+
+
+class TestIngestIntoFilter:
+    """documents.ingest(filter_ids=...) adds the document to those filters.
+
+    The server only accepts filter_ids with OPENRAG_FILTER_COLLECTIONS_ENABLED=true;
+    these tests skip when it is off.
+    """
+
+    @pytest.mark.asyncio
+    async def test_ingest_with_filter_ids_scopes_search_to_members(self, client, tmp_path):
+        """Only the document ingested into the filter comes back with its filter_id."""
+        member = _make_doc(tmp_path, "member", "purple elephants")
+        other = _make_doc(tmp_path, "other", "yellow tigers")
+        filter_id = await _create_filter_for(client, "SDK ingest-into-filter", ["*"])
+
+        try:
+            try:
+                result = await client.documents.ingest(
+                    file_path=str(member), filter_ids=[filter_id]
+                )
+            except ValidationError as e:
+                if "OPENRAG_FILTER_COLLECTIONS_ENABLED" in str(e):
+                    pytest.skip("Server has filter collections disabled")
+                raise
+            await client.documents.ingest(file_path=str(other))
+            assert result.status == "completed"
+            assert result.successful_files > 0
+
+            knowledge_filter = await client.knowledge_filters.get(filter_id)
+            assert knowledge_filter is not None
+            assert knowledge_filter.query_data.filters["labels"] == [f"collection:{filter_id}"]
+
+            results = await client.search.query("animals", filter_id=filter_id)
+            for r in results.results:
+                assert r.filename == member.name, (
+                    f"Non-member leaked into filter search: {r.filename}"
+                )
+        finally:
+            await client.knowledge_filters.delete(filter_id)
+            await client.documents.delete(member.name)
+            await client.documents.delete(other.name)
+
+    @pytest.mark.asyncio
+    async def test_ingest_with_unknown_filter_id_is_rejected(self, client, tmp_path):
+        """An unknown filter id is rejected before any task is created."""
+        doc = _make_doc(tmp_path, "orphan", "green frogs")
+
+        try:
+            await client.documents.ingest(
+                file_path=str(doc), filter_ids=[f"does-not-exist-{uuid.uuid4().hex}"]
+            )
+        except NotFoundError:
+            return
+        except ValidationError as e:
+            if "OPENRAG_FILTER_COLLECTIONS_ENABLED" in str(e):
+                pytest.skip("Server has filter collections disabled")
+            raise
+        await client.documents.delete(doc.name)
+        pytest.fail("Ingest with an unknown filter id was not rejected")

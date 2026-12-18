@@ -68,6 +68,8 @@ export interface IngestResponse {
   task_id: string;
   status?: string | null;  // Optional - we poll for actual status
   filename?: string | null;
+  /** Knowledge filters the document will join when the task completes. */
+  filter_ids?: string[];
 }
 
 export interface IngestTaskStatus {
@@ -78,6 +80,110 @@ export interface IngestTaskStatus {
   successful_files: number;
   failed_files: number;
   files: Record<string, unknown>;
+  /**
+   * Null when the task requested no filters. False when ingestion finished
+   * but a requested filter was not applied.
+   */
+  filters_applied?: boolean | null;
+}
+
+// Connector types
+
+/** What the /v1 connector routes accept for a connector type. */
+export interface ConnectorCapabilities {
+  sync_scopes: string[];
+  sync_modes: string[];
+  connection_api: boolean;
+}
+
+/** One of your connections. Config and secrets are never returned. */
+export interface ConnectorConnection {
+  connection_id: string;
+  name: string | null;
+  is_active: boolean;
+  created_at: string | null;
+  last_sync: string | null;
+}
+
+/** A connector type with your connections to it. */
+export interface Connector {
+  type: string;
+  name: string | null;
+  kind: string | null;
+  available: boolean;
+  capabilities: ConnectorCapabilities;
+  connections: ConnectorConnection[];
+  /** Form field descriptors; only for types with `capabilities.connection_api`. */
+  config_fields?: Record<string, unknown>[];
+}
+
+export interface ConnectorListResponse {
+  connectors: Connector[];
+}
+
+export interface ConnectorSyncOptions {
+  /**
+   * The connection to sync. Defaults to the first of your active connections
+   * that signs in. Required with `selectedFiles` for plugin connectors.
+   */
+  connectionId?: string;
+  /** File IDs (or file objects) to sync. */
+  selectedFiles?: (string | Record<string, unknown>)[];
+  /** Buckets to sync (bucket connectors only). */
+  bucketFilter?: string[];
+  /** Sync everything the connection can reach. */
+  syncAll?: boolean;
+  maxFiles?: number;
+  /** Re-ingest files that are already indexed. */
+  replaceDuplicates?: boolean;
+  /** Knowledge filter IDs to label the synced documents with. */
+  filterIds?: string[];
+}
+
+export interface ConnectorSyncResponse {
+  /** "sync_started" or "no_files". */
+  status: string;
+  task_ids: string[];
+  message?: string;
+  /** Set on "no_files" when already-indexed documents joined `filterIds`. */
+  filters_applied?: boolean;
+  filter_ids?: string[];
+  /** Already-indexed documents you don't own (shared, or another user's copy), left out of `filterIds`. */
+  filters_skipped?: number;
+}
+
+export interface ConnectorWaitOptions {
+  /** Seconds between status checks (default 1). */
+  pollInterval?: number;
+  /** Maximum seconds to wait for all tasks together (default 600). */
+  timeout?: number;
+}
+
+export interface CreateConnectionOptions {
+  /** Field values, secrets included. */
+  config: Record<string, unknown>;
+  name?: string;
+}
+
+export interface UpdateConnectionOptions {
+  /** Field values to change; omitted fields keep their stored value. */
+  config?: Record<string, unknown>;
+  name?: string;
+}
+
+export interface TestConnectionOptions {
+  config?: Record<string, unknown>;
+  /** Fill the fields `config` leaves out from this stored connection. */
+  connectionId?: string;
+}
+
+export interface ConnectorConnectionResponse {
+  connection_id: string;
+  status: string;
+}
+
+export interface ConnectionTestResponse {
+  status: string;
 }
 
 export interface DeleteDocumentResponse {
@@ -361,7 +467,9 @@ export interface SearchQueryOptions {
 export class OpenRAGError extends Error {
   constructor(
     message: string,
-    public statusCode?: number
+    public statusCode?: number,
+    /** Set when a 409 names the connection that already exists. */
+    public connectionId?: string
   ) {
     super(message);
     this.name = "OpenRAGError";
@@ -369,36 +477,36 @@ export class OpenRAGError extends Error {
 }
 
 export class AuthenticationError extends OpenRAGError {
-  constructor(message: string, statusCode?: number) {
-    super(message, statusCode);
+  constructor(message: string, statusCode?: number, connectionId?: string) {
+    super(message, statusCode, connectionId);
     this.name = "AuthenticationError";
   }
 }
 
 export class NotFoundError extends OpenRAGError {
-  constructor(message: string, statusCode?: number) {
-    super(message, statusCode);
+  constructor(message: string, statusCode?: number, connectionId?: string) {
+    super(message, statusCode, connectionId);
     this.name = "NotFoundError";
   }
 }
 
 export class ValidationError extends OpenRAGError {
-  constructor(message: string, statusCode?: number) {
-    super(message, statusCode);
+  constructor(message: string, statusCode?: number, connectionId?: string) {
+    super(message, statusCode, connectionId);
     this.name = "ValidationError";
   }
 }
 
 export class RateLimitError extends OpenRAGError {
-  constructor(message: string, statusCode?: number) {
-    super(message, statusCode);
+  constructor(message: string, statusCode?: number, connectionId?: string) {
+    super(message, statusCode, connectionId);
     this.name = "RateLimitError";
   }
 }
 
 export class ServerError extends OpenRAGError {
-  constructor(message: string, statusCode?: number) {
-    super(message, statusCode);
+  constructor(message: string, statusCode?: number, connectionId?: string) {
+    super(message, statusCode, connectionId);
     this.name = "ServerError";
   }
 }

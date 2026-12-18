@@ -49,6 +49,28 @@ def _synced_ids(service) -> list[str]:
 
 
 @pytest.mark.asyncio
+async def test_max_files_caps_the_expanded_selection():
+    service = _make_service(
+        live_files=[
+            {"id": "a", "name": "a.pdf"},
+            {"id": "b", "name": "b.pdf"},
+            {"id": "c", "name": "c.pdf"},
+        ]
+    )
+
+    await service.sync_specific_files(
+        connection_id="conn-1",
+        user_id="user-1",
+        file_ids=["a", "b", "c"],
+        jwt_token="jwt",
+        allow_anonymous_delete=True,
+        max_files=1,
+    )
+
+    assert _synced_ids(service) == ["a"]
+
+
+@pytest.mark.asyncio
 async def test_deleted_ids_are_kept_alongside_live_files():
     service = _make_service(live_files=[{"id": "live-1", "name": "a.pdf"}])
 
@@ -115,3 +137,21 @@ async def test_preview_mode_reaches_the_processor(preview_mode):
 
     processor = service.task_service.create_custom_task.await_args.args[2]
     assert processor.preview_mode is preview_mode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filter_ids", [["f1", "f2"], None])
+async def test_filter_ids_reach_the_task(filter_ids):
+    """Synced files join the requested knowledge filters when the task completes."""
+    service = _make_service(live_files=[{"id": "live-1", "name": "a.pdf"}])
+
+    await service.sync_specific_files(
+        connection_id="conn-1",
+        user_id="user-1",
+        file_ids=["live-1"],
+        jwt_token="jwt",
+        allow_anonymous_delete=True,
+        filter_ids=filter_ids,
+    )
+
+    assert service.task_service.create_custom_task.await_args.kwargs["filter_ids"] == filter_ids
