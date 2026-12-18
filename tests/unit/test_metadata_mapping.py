@@ -109,3 +109,48 @@ async def test_existing_index_with_metadata_templates_is_left_alone() -> None:
     await _ensure_dynamic_templates(client, "documents", METADATA_DYNAMIC_TEMPLATES)
 
     assert client.indices.put_mapping_calls == []
+
+
+class _AliasedIndices(_Indices):
+    """get_mapping on an alias answers under the concrete index names."""
+
+    def __init__(self, responses: dict[str, list[dict]]):
+        super().__init__(None)
+        self._responses = responses
+
+    async def get_mapping(self, index):
+        return {
+            name: {"mappings": {"dynamic_templates": templates}}
+            for name, templates in self._responses.items()
+        }
+
+
+@pytest.mark.asyncio
+async def test_alias_reads_templates_from_its_concrete_index() -> None:
+    """Missing the concrete index's templates would drop them on put_mapping."""
+    from config.settings import METADATA_DYNAMIC_TEMPLATES
+    from utils.opensearch_init import _ensure_dynamic_templates
+
+    other = {"other_strings": {"match": "zzz_*", "mapping": {"type": "keyword"}}}
+    client = _Client()
+    client.indices = _AliasedIndices({"documents_v2": [other]})
+    await _ensure_dynamic_templates(client, "documents", METADATA_DYNAMIC_TEMPLATES)
+
+    assert client.indices.put_mapping_calls == [
+        {
+            "index": "documents",
+            "body": {"dynamic_templates": [other, *METADATA_DYNAMIC_TEMPLATES]},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_alias_over_several_indexes_is_skipped() -> None:
+    from config.settings import METADATA_DYNAMIC_TEMPLATES
+    from utils.opensearch_init import _ensure_dynamic_templates
+
+    client = _Client()
+    client.indices = _AliasedIndices({"documents_a": [], "documents_b": []})
+    await _ensure_dynamic_templates(client, "documents", METADATA_DYNAMIC_TEMPLATES)
+
+    assert client.indices.put_mapping_calls == []

@@ -129,10 +129,22 @@ async def _ensure_dynamic_templates(
     current templates are sent back with the missing ones appended. Templates
     only shape fields the index has not mapped yet; fields it already has keep
     their mapping until the index is reindexed.
+
+    If index_name is an alias, the response is keyed by the concrete index.
+    An alias over several indexes is skipped: their templates can differ, and
+    one merged list would overwrite the others.
     """
     try:
         current_mapping = await os_client.indices.get_mapping(index=index_name)
-        mappings = current_mapping.get(index_name, {}).get("mappings", {})
+        if len(current_mapping) != 1:
+            logger.warning(
+                "Skipped adding OpenSearch dynamic templates: expected one index",
+                index_name=index_name,
+                indexes=list(current_mapping),
+            )
+            return
+        ((_, index_mapping),) = current_mapping.items()
+        mappings = index_mapping.get("mappings", {})
         current = list(mappings.get("dynamic_templates", []))
         present = {name for entry in current for name in entry}
         missing = [entry for entry in templates if not present.intersection(entry)]
