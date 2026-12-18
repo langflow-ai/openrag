@@ -1,12 +1,16 @@
 import asyncio
-import concurrent.futures
 import os
 import threading
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-import agentd.patch as agentd_patch
 import httpx
+
+# Imported for its side effects, which OpenRAG relied on implicitly while agentd
+# imported litellm here: litellm loads .env and installs secret-redaction filters
+# and levels on the httpx/uvicorn/asyncio loggers. Keep the import so startup
+# logging and environment stay the same without agentd.
+import litellm  # noqa: F401
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from opensearchpy import AsyncOpenSearch
@@ -18,7 +22,6 @@ from utils.container_utils import determine_docling_host, get_container_host
 from utils.embedding_fields import build_knn_vector_field
 from utils.env_utils import get_env_float, get_env_int, get_env_set
 from utils.logging_config import get_logger
-from utils.openai_compat import install_agentd_response_event_compat
 from utils.upload_limits import max_upload_mb_from_env
 
 # Import configuration manager
@@ -29,12 +32,6 @@ load_dotenv(override=False)
 load_dotenv("../", override=False)
 
 logger = get_logger(__name__)
-
-# agentd builds Responses stream events with a model shape older than the
-# installed OpenAI SDK expects. Patch before the first patched client is built,
-# otherwise langflowless streaming chat dies on the first tool call.
-install_agentd_response_event_compat(agentd_patch)
-patch_openai_with_mcp = agentd_patch.patch_openai_with_mcp
 
 
 def get_legacy_embedding_provider_map_json() -> str | None:
@@ -1314,7 +1311,6 @@ class AppClients:
         self.opensearch = None
         self.langflow_client = None
         self.langflow_http_client = None
-        self._patched_async_client = None  # Private attribute - single client for all providers
         self._client_init_lock = threading.Lock()  # Lock for thread-safe initialization
         self.docling_http_client = None
         self._docling_service = None
@@ -1357,20 +1353,6 @@ class AppClients:
                 http_auth=os_auth,
                 http_compress=True,
                 pool_maxsize=OPENSEARCH_POOL_MAXSIZE,
-            )
-
-        # Initialize patched OpenAI client if API key is available
-        # This allows the app to start even if OPENAI_API_KEY is not set yet
-        # (e.g., when it will be provided during onboarding)
-        # The property will handle lazy initialization with probe when first accessed
-        openai_key = os.getenv("OPENAI_API_KEY")
-        if openai_key:
-            logger.info(
-                "OpenAI API key found in environment - will be initialized lazily on first use with HTTP/2 probe"
-            )
-        else:
-            logger.info(
-                "OpenAI API key not found in environment - will be initialized on first use if needed"
             )
 
         # Initialize docling-serve HTTP client for document conversion
@@ -1483,202 +1465,6 @@ class AppClients:
         return self.langflow_client
 
     @property
-    def patched_async_client(self):
-        """
-        Property that ensures OpenAI client is initialized on first access.
-        This allows lazy initialization so the app can start without an API key.
-
-        The client is patched with LiteLLM support to handle multiple providers.
-        All provider credentials are loaded into environment for LiteLLM routing.
-
-        Note: The client is a long-lived singleton that should be closed via cleanup().
-        Thread-safe via lock to prevent concurrent initialization attempts.
-        """
-        # Quick check without lock
-        if self._patched_async_client is not None:
-            return self._patched_async_client
-
-        # Use lock to ensure only one thread initializes
-        with self._client_init_lock:
-            # Double-check after acquiring lock
-            if self._patched_async_client is not None:
-                return self._patched_async_client
-
-            # Load all provider credentials into environment for LiteLLM
-            # LiteLLM routes based on model name prefixes (openai/, ollama/, watsonx/, etc.)
-            try:
-                config = get_openrag_config()
-
-                # Set OpenAI credentials
-                if config.providers.openai.api_key:
-                    os.environ["OPENAI_API_KEY"] = config.providers.openai.api_key
-                    logger.debug("Loaded OpenAI API key from config")
-                elif not os.environ.get("OPENAI_API_KEY"):
-                    # Provide dummy key to satisfy AsyncOpenAI constructor;
-                    # LiteLLM/MCP will handle routing to other providers if needed.
-                    os.environ["OPENAI_API_KEY"] = "no-key-required"
-                    logger.debug("Using dummy OpenAI API key to satisfy client constructor")
-
-                # Set Anthropic credentials
-                if config.providers.anthropic.api_key:
-                    os.environ["ANTHROPIC_API_KEY"] = config.providers.anthropic.api_key
-                    logger.debug("Loaded Anthropic API key from config")
-
-                # Set WatsonX credentials
-                if config.providers.watsonx.api_key:
-                    os.environ["WATSONX_API_KEY"] = config.providers.watsonx.api_key
-                if config.providers.watsonx.endpoint:
-                    os.environ["WATSONX_ENDPOINT"] = config.providers.watsonx.endpoint
-                    os.environ["WATSONX_API_BASE"] = (
-                        config.providers.watsonx.endpoint
-                    )  # LiteLLM expects this name
-                if config.providers.watsonx.project_id:
-                    os.environ["WATSONX_PROJECT_ID"] = config.providers.watsonx.project_id
-                if config.providers.watsonx.api_key:
-                    logger.debug("Loaded WatsonX credentials from config")
-
-                # Set Ollama endpoint
-                if config.providers.ollama.endpoint:
-                    os.environ["OLLAMA_BASE_URL"] = config.providers.ollama.endpoint
-                    os.environ["OLLAMA_ENDPOINT"] = config.providers.ollama.endpoint
-                    logger.debug("Loaded Ollama endpoint from config")
-
-                # Set Azure credentials
-                azure_creds = config.providers.credential_values("azure")
-                if azure_creds.get("api_key"):
-                    os.environ["AZURE_API_KEY"] = azure_creds["api_key"]
-                if azure_creds.get("api_base"):
-                    os.environ["AZURE_API_BASE"] = azure_creds["api_base"]
-                if azure_creds.get("api_version"):
-                    os.environ["AZURE_API_VERSION"] = azure_creds["api_version"]
-                if azure_creds:
-                    logger.debug("Loaded Azure OpenAI credentials from config")
-
-                azure_ai_creds = config.providers.credential_values("azure_ai")
-                if azure_ai_creds.get("api_key"):
-                    os.environ["AZURE_AI_API_KEY"] = azure_ai_creds["api_key"]
-                if azure_ai_creds.get("api_base"):
-                    os.environ["AZURE_AI_API_BASE"] = azure_ai_creds["api_base"]
-                if azure_ai_creds.get("api_version"):
-                    os.environ["AZURE_AI_API_VERSION"] = azure_ai_creds["api_version"]
-                if azure_ai_creds:
-                    logger.debug("Loaded Azure AI Foundry credentials from config")
-
-                # Determine model and provider for both probe and production client
-                model_name = config.knowledge.embedding_model or OPENAI_DEFAULT_EMBEDDING_MODEL
-                provider = config.knowledge.embedding_provider or "openai"
-            except Exception as e:
-                logger.debug("Could not load provider credentials from config", error=str(e))
-                # Provide fallbacks if config loading failed
-                model_name = OPENAI_DEFAULT_EMBEDDING_MODEL
-                provider = "openai"
-                # Ensure a dummy key is available to satisfy the AsyncOpenAI constructor
-                # and avoid AuthenticationError if config loading failed.
-                if not os.environ.get("OPENAI_API_KEY"):
-                    os.environ["OPENAI_API_KEY"] = "no-key-required"
-                    logger.debug("Using dummy OpenAI API key fallback (config load failed)")
-
-            # API key for AsyncOpenAI constructor
-            api_key = os.environ.get("OPENAI_API_KEY")
-
-            async def probe_http2():
-                """Returns True if HTTP/2 works, False to fall back to HTTP/1.1.
-
-                Closes the probe client before returning so all connections are
-                drained within the probe thread's event loop.  The actual
-                production client is created after this thread exits, in the
-                caller's event loop, avoiding cross-loop SSL transport errors.
-                """
-                # Use a standard OpenAI client for the probe (only runs for OpenAI provider)
-                client = AsyncOpenAI(api_key=api_key)
-                logger.info(f"Probing client with HTTP/2 using model {model_name}...")
-                try:
-                    await asyncio.wait_for(
-                        client.embeddings.create(model=model_name, input=["test"]), timeout=5.0
-                    )
-                    logger.info(f"HTTP/2 probe successful with {model_name}")
-                    return True
-                except (TimeoutError, Exception) as probe_error:
-                    logger.warning(
-                        f"HTTP/2 probe failed with {model_name}, falling back to HTTP/1.1",
-                        error=str(probe_error),
-                    )
-                    return False
-                finally:
-                    # Always close the probe client so its connections are fully
-                    # torn down before the thread's event loop is closed.
-                    try:
-                        await client.close()
-                    except Exception:
-                        pass
-
-            def run_probe_in_thread():
-                """Run the async probe in a new thread with its own event loop"""
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                try:
-                    return loop.run_until_complete(probe_http2())
-                finally:
-                    loop.close()
-
-            try:
-                # Run the probe only for OpenAI provider; local and other providers
-                # (Ollama, WatsonX) typically use HTTP/1.1 for reliability.
-                if provider.lower() == "openai":
-                    # Run the probe in a separate thread with its own event loop.
-                    # Only the probe result (bool) crosses the thread boundary;
-                    # the production client is created here so its connections are
-                    # bound to the caller's event loop, not the (now closed) probe loop.
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                        future = executor.submit(run_probe_in_thread)
-                        use_http2 = future.result(timeout=15)
-                else:
-                    use_http2 = False
-                    logger.debug(f"Skipping HTTP/2 probe for provider: {provider}")
-
-                if use_http2:
-                    self._patched_async_client = patch_openai_with_mcp(AsyncOpenAI(api_key=api_key))
-                    logger.info(
-                        f"OpenAI-compatible client initialized with HTTP/2 (model: {model_name})"
-                    )
-                else:
-                    http_client = httpx.AsyncClient(
-                        http2=False, timeout=httpx.Timeout(60.0, connect=10.0)
-                    )
-                    self._patched_async_client = patch_openai_with_mcp(
-                        AsyncOpenAI(api_key=api_key, http_client=http_client)
-                    )
-                    logger.info(
-                        f"OpenAI-compatible client initialized with HTTP/1.1 fallback (model: {model_name})"
-                    )
-                logger.info("Successfully initialized OpenAI client")
-            except Exception as e:
-                logger.error(
-                    f"Failed to initialize OpenAI client: {e.__class__.__name__}: {str(e)}"
-                )
-                raise ValueError(
-                    f"Failed to initialize OpenAI client: {str(e)}. Please complete onboarding or set OPENAI_API_KEY environment variable."
-                ) from e
-
-            return self._patched_async_client
-
-    @property
-    def patched_llm_client(self):
-        """Alias for patched_async_client - for backward compatibility with code expecting separate clients."""
-        return self.patched_async_client
-
-    async def refresh_patched_client(self):
-        """Reset patched client so next use picks up updated provider credentials."""
-        if self._patched_async_client is not None:
-            try:
-                await self._patched_async_client.close()
-                logger.info("Closed patched client for refresh")
-            except Exception as e:
-                logger.warning("Failed to close patched client during refresh", error=str(e))
-            finally:
-                self._patched_async_client = None
-
-    @property
     def docling_service(self):
         """Property that ensures DoclingService is initialized."""
         # Quick check without lock
@@ -1698,16 +1484,6 @@ class AppClients:
 
     async def cleanup(self):
         """Cleanup resources - should be called on application shutdown"""
-        # Close AsyncOpenAI client if it was created
-        if self._patched_async_client is not None:
-            try:
-                await self._patched_async_client.close()
-                logger.info("Closed AsyncOpenAI client")
-            except Exception as e:
-                logger.error("Failed to close AsyncOpenAI client", error=str(e))
-            finally:
-                self._patched_async_client = None
-
         # Close Langflow HTTP client if it exists
         if self.langflow_http_client is not None:
             try:
