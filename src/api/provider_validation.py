@@ -1462,52 +1462,61 @@ async def _test_openai_completion_with_tools(api_key: str, llm_model: str) -> No
             "Content-Type": "application/json",
         }
 
-        # Simple tool calling test
-        base_payload = {
+        messages = [{"role": "user", "content": "What tools do you have available?"}]
+        function = {
+            "name": "get_weather",
+            "description": "Get the current weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"location": {"type": "string", "description": "The city and state"}},
+                "required": ["location"],
+            },
+        }
+        chat_payload = {
             "model": llm_model,
-            "messages": [{"role": "user", "content": "What tools do you have available?"}],
-            "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "description": "Get the current weather",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "location": {"type": "string", "description": "The city and state"}
-                            },
-                            "required": ["location"],
-                        },
-                    },
-                }
-            ],
+            "messages": messages,
+            "tools": [{"type": "function", "function": function}],
         }
 
-        # Try with max_tokens first
-        payload = {**base_payload, "max_tokens": 50}
-        response = await _http_request_with_retry(
-            "POST",
-            "https://api.openai.com/v1/chat/completions",
-            headers=headers,
-            json=payload,
-            timeout=45.0,
-            retry_timeout_on_post=True,
-        )
-
-        # If max_tokens doesn't work, try with max_completion_tokens
-        if response.status_code != 200:
-            logger.warning(
-                "[API] max_tokens parameter failed, trying max_completion_tokens instead"
-            )
-            payload = {**base_payload, "max_completion_tokens": 50}
-            response = await _http_request_with_retry(
+        async def probe(endpoint: str, payload: dict[str, Any]) -> httpx.Response:
+            return await _http_request_with_retry(
                 "POST",
-                "https://api.openai.com/v1/chat/completions",
+                f"https://api.openai.com/v1/{endpoint}",
                 headers=headers,
                 json=payload,
                 timeout=45.0,
                 retry_timeout_on_post=True,
+            )
+
+        def needs_responses(response: httpx.Response) -> bool:
+            if response.status_code != 400:
+                return False
+            detail = _extract_error_details(response).lower()
+            return all(marker in detail for marker in ("tool", "reasoning_effort", "/v1/responses"))
+
+        response = await probe("chat/completions", {**chat_payload, "max_tokens": 50})
+        use_responses = needs_responses(response)
+        if response.status_code != 200 and not use_responses:
+            logger.warning(
+                "[API] max_tokens parameter failed, trying max_completion_tokens instead"
+            )
+            response = await probe(
+                "chat/completions", {**chat_payload, "max_completion_tokens": 50}
+            )
+            use_responses = needs_responses(response)
+
+        if use_responses:
+            # Unlike the LiteLLM gateway, this raw HTTP probe does not get
+            # LiteLLM's Chat Completions-to-Responses bridge.
+            response = await probe(
+                "responses",
+                {
+                    "model": llm_model,
+                    "input": messages,
+                    "tools": [{"type": "function", **function}],
+                    "max_output_tokens": 50,
+                    "store": False,
+                },
             )
 
         if response.status_code != 200:
