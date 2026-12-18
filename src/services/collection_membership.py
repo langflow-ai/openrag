@@ -12,8 +12,10 @@ edits, and membership is in place before the task reports COMPLETED.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Iterable
+import threading
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -26,6 +28,24 @@ if TYPE_CHECKING:
     from models.tasks import FileTask, UploadTask
 
 logger = get_logger(__name__)
+
+# One lock per owner, shared by a replacement (snapshot then delete) and every
+# membership write. Without it a sync can label chunks a replacement has already
+# snapshotted and is about to delete, and both sides report success.
+_membership_lock_guard = threading.Lock()
+_membership_locks: dict[str, asyncio.Lock] = {}
+
+
+def membership_lock(user_id: str | None) -> asyncio.Lock:
+    """The lock that serializes membership writes for one owner."""
+    key = user_id or ""
+    with _membership_lock_guard:
+        lock = _membership_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _membership_locks[key] = lock
+        return lock
+
 
 COLLECTION_LABEL_PREFIX = "collection:"
 LABELS_FIELD = "labels"
@@ -237,15 +257,24 @@ def filter_scope(filter_doc: dict, own_label: str | None = None) -> list[str]:
     return sorted(scoped)
 
 
-def build_own_document_chunks_query(document_id: str, user_id: str | None) -> dict:
+def build_own_document_chunks_query(
+    document_id: str, user_id: str | None, ingest_run_id: str | None = None
+) -> dict:
     """Chunks of ``document_id`` that belong to ``user_id``.
 
     Matches the id whether it was stored as ``document_id`` or as
     ``connector_file_id``. Connector sync records one or the other depending
     on the ingest path. For the anonymous (no-auth) user, chunks indexed
     without an owner count as theirs too.
+
+    ``ingest_run_id`` limits the match to the generation this task wrote.
+    Langflow keeps the same document id across content versions, so a task
+    that finishes after a later sync must not label the successor.
     """
-    return _ids_query([document_id], user_id)
+    query = _ids_query([document_id], user_id)
+    if ingest_run_id:
+        query["bool"]["filter"].append({"term": {"ingest_run_id": ingest_run_id}})
+    return query
 
 
 def _owner_clause(user_id: str | None) -> dict:
@@ -378,6 +407,19 @@ def _warn(file_task: FileTask) -> None:
     file_task.result = result
 
 
+def task_filters_applied(upload_task: UploadTask) -> bool | None:
+    """Whether every requested filter landed, or None when none were requested.
+
+    Task status stays ``completed`` when the bytes were indexed. Callers that
+    treat completion as membership have to read this: it is true only when
+    each file that asked for filters was marked labeled.
+    """
+    requested = [file_task for file_task in upload_task.file_tasks.values() if file_task.filter_ids]
+    if not requested:
+        return None
+    return all(file_task.collection_labels_applied for file_task in requested)
+
+
 def _is_version_conflict(error: Exception) -> bool:
     return getattr(error, "status_code", None) == 409 or "ConflictError" in type(error).__name__
 
@@ -502,7 +544,12 @@ class ChunkLabelError(RuntimeError):
 
 
 async def _update_chunk_labels(
-    os_client, index_name: str, query: dict, script: str, labels: list[str]
+    os_client,
+    index_name: str,
+    query: dict,
+    script: str,
+    labels: list[str],
+    user_id: str | None = None,
 ) -> tuple[int, int]:
     """Run a labels script over the chunks ``query`` matches, retrying conflicts.
 
@@ -516,6 +563,22 @@ async def _update_chunk_labels(
     matched: int | None = None
     changed = 0
     conflicts = 0
+    async with membership_lock(user_id):
+        return await _update_chunk_labels_locked(
+            os_client, index_name, query, script, labels, matched, changed, conflicts
+        )
+
+
+async def _update_chunk_labels_locked(
+    os_client,
+    index_name: str,
+    query: dict,
+    script: str,
+    labels: list[str],
+    matched: int | None,
+    changed: int,
+    conflicts: int,
+) -> tuple[int, int]:
     for attempt in range(1, _MAX_WRITE_ATTEMPTS + 1):
         try:
             response = await os_client.update_by_query(
@@ -563,19 +626,26 @@ async def _update_chunk_labels(
 
 
 async def _label_document_chunks(
-    os_client, index_name: str, document_id: str, user_id: str | None, labels: list[str]
+    os_client,
+    index_name: str,
+    document_id: str,
+    user_id: str | None,
+    labels: list[str],
+    ingest_run_id: str | None = None,
 ) -> None:
     """Add ``labels`` to the caller's chunks of a document, retrying conflicts.
 
     Raises if any chunk is still unlabeled after the last attempt, or if the
-    caller owns no chunks of the document.
+    caller owns no chunks of the document. ``ingest_run_id`` keeps the write
+    on the generation this task indexed.
     """
     matched, _ = await _update_chunk_labels(
         os_client,
         index_name,
-        build_own_document_chunks_query(document_id, user_id),
+        build_own_document_chunks_query(document_id, user_id, ingest_run_id),
         _ADD_LABELS_SCRIPT,
         labels,
+        user_id,
     )
     if not matched:
         # The content is indexed, but not as the caller's own document
@@ -620,6 +690,8 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
     os_client = clients.opensearch
     if os_client is None:
         logger.error("Cannot apply collection labels: OpenSearch client unavailable")
+        for file_task in candidates:
+            _warn(file_task)
         return
     index_name = get_index_name()
 
@@ -686,7 +758,12 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
         labels = [collection_label(fid) for fid in live_ids]
         try:
             await _label_document_chunks(
-                os_client, index_name, file_task.document_id, user_id, labels
+                os_client,
+                index_name,
+                file_task.document_id,
+                user_id,
+                labels,
+                file_task.ingest_run_id,
             )
         except Exception as e:
             logger.error(
@@ -879,11 +956,15 @@ async def _label_present(
     filter_ids: list[str],
     result: dict[str, list[str]],
     joined: set[str],
+    user_id: str | None,
+    confirm: Callable[[], Awaitable[set[str]]],
 ) -> bool:
     """Label every document in ``keys`` with one write per filter.
 
     Returns whether chunks may have changed. A miss or a write error marks
     every key failed: the lookup already found them, so a miss is a gap.
+    ``confirm`` re-reads which keys still match after the write. An aggregate
+    match is not enough: one target can disappear while another still matches.
     """
     changed_any = False
     for filter_id in filter_ids:
@@ -894,6 +975,7 @@ async def _label_present(
                 query,
                 _ADD_LABELS_SCRIPT,
                 [collection_label(filter_id)],
+                user_id,
             )
         except ChunkLabelError as error:
             result["failed"].extend(keys)
@@ -906,7 +988,21 @@ async def _label_present(
             return changed_any
         changed_any = changed_any or bool(changed)
         joined.add(filter_id)
-    result["updated" if changed_any else "unchanged"].extend(keys)
+    try:
+        still = await confirm()
+    except Exception as error:
+        logger.error(
+            "Failed to confirm which documents received collection labels",
+            error_type=type(error).__name__,
+        )
+        result["failed"].extend(keys)
+        return True
+    missed = [key for key in keys if key not in still]
+    kept = [key for key in keys if key in still]
+    if missed:
+        result["failed"].extend(missed)
+    if kept:
+        result["updated" if changed_any else "unchanged"].extend(kept)
     return changed_any
 
 
@@ -934,6 +1030,10 @@ async def _label_id_batch(
     present = [file_id for file_id in batch if file_id in owned]
     if not present:
         return False
+
+    async def confirm() -> set[str]:
+        return await _owned_ids(os_client, index_name, present, user_id, connector_type)
+
     return await _label_present(
         os_client,
         index_name,
@@ -942,6 +1042,8 @@ async def _label_id_batch(
         filter_ids,
         result,
         joined,
+        user_id,
+        confirm,
     )
 
 
@@ -1071,22 +1173,54 @@ async def _label_named_batch(
     present: list[str] = []
     present_ids: list[str] = []
     present_names: list[str] = []
+    matched_by_id: set[str] = set()
+    matched_by_name: set[str] = set()
     for target in unique:
         key = _target_key(target)
         id_hit = "id" in target and target["id"] in owned_ids
         owned_aliases = [alias for alias in aliases[key] if alias in owned_names]
+        id_supplied = "id" in target and bool(target.get("id"))
         if id_hit:
             # The id is this document. Adding its filename aliases would also
             # label other documents the caller owns under those names.
             present.append(key)
             present_ids.append(target["id"])
-        elif owned_aliases:
+            matched_by_id.add(key)
+        elif owned_aliases and not (connector_type and id_supplied):
+            # A connector id that missed is not this file. The caller's name
+            # can match an upload or another connector, so it is not a fallback
+            # target for a connector sync.
             present.append(key)
             present_names.extend(owned_aliases)
+            matched_by_name.add(key)
         else:
             result["not_found"].append(key)
     if not present:
         return False
+    present_set = set(present)
+
+    async def confirm() -> set[str]:
+        still_ids = (
+            await _owned_ids(os_client, index_name, present_ids, user_id, connector_type)
+            if present_ids
+            else set()
+        )
+        still_names = (
+            await _owned_filenames(os_client, index_name, present_names, user_id)
+            if present_names
+            else set()
+        )
+        kept: set[str] = set()
+        for target in unique:
+            key = _target_key(target)
+            if key not in present_set:
+                continue
+            if key in matched_by_id and target.get("id") in still_ids:
+                kept.add(key)
+            elif key in matched_by_name and any(alias in still_names for alias in aliases[key]):
+                kept.add(key)
+        return kept
+
     return await _label_present(
         os_client,
         index_name,
@@ -1100,6 +1234,8 @@ async def _label_named_batch(
         filter_ids,
         result,
         joined,
+        user_id,
+        confirm,
     )
 
 
@@ -1246,6 +1382,7 @@ async def update_filter_documents(
                 _own_document_or_filename_query(identifier, user_id),
                 script,
                 labels,
+                user_id,
             )
         except Exception as e:
             logger.error(

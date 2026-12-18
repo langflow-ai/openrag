@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from openrag_sdk import OpenRAGClient
-from openrag_sdk.exceptions import NotFoundError, ValidationError
+from openrag_sdk.exceptions import NotFoundError, OpenRAGError, ValidationError
 from openrag_sdk.models import IngestResponse
 
 
@@ -87,6 +87,26 @@ async def test_no_filter_ids_field_when_none_given(filter_ids):
 
     assert b'name="filter_ids"' not in recorder.requests[0].read()
     assert result.filter_ids == []
+
+
+@pytest.mark.asyncio
+async def test_wait_rejects_a_completed_task_whose_filters_were_not_applied():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "task_id": "task-1",
+                "status": "completed",
+                "filters_applied": False,
+                "files": {},
+            },
+        )
+
+    async with _client(handler) as client:
+        with pytest.raises(OpenRAGError, match="filters were not applied"):
+            await client.documents.wait_for_task(
+                "task-1", poll_interval=0.01, timeout=1
+            )
 
 
 @pytest.mark.asyncio

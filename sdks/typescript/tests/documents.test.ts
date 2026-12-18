@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   NotFoundError,
   OpenRAGClient,
+  OpenRAGError,
   ValidationError,
   type IngestResponse,
 } from "../src";
@@ -88,5 +89,18 @@ describe("documents.ingest filterIds", () => {
         wait: false,
       })
     ).rejects.toBeInstanceOf(error);
+  });
+
+  it("rejects a completed task whose filters were not applied", async () => {
+    stubFetch(200, {
+      task_id: "task-1",
+      status: "completed",
+      filters_applied: false,
+      files: {},
+    });
+
+    await expect(client().documents.waitForTask("task-1", 0.01, 1)).rejects.toBeInstanceOf(
+      OpenRAGError
+    );
   });
 });

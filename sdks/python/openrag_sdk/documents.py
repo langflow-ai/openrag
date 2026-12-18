@@ -4,7 +4,7 @@ import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
-from .exceptions import NotFoundError
+from .exceptions import NotFoundError, OpenRAGError
 from .models import (
     DeleteDocumentResponse,
     FileRecord,
@@ -133,11 +133,16 @@ class DocumentsClient:
             IngestTaskStatus with final status.
 
         Raises:
+            OpenRAGError: If the task completed without its filters.
             TimeoutError: If task doesn't complete within timeout.
         """
         elapsed = 0.0
         while elapsed < timeout:
             status = await self.get_task_status(task_id)
+            if status.status == "completed" and status.filters_applied is False:
+                raise OpenRAGError(
+                    f"Task {task_id} completed but its filters were not applied"
+                )
             if status.status in ("completed", "failed"):
                 return status
             await asyncio.sleep(poll_interval)

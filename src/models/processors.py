@@ -2,6 +2,7 @@ import asyncio
 import mimetypes
 import os
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -344,17 +345,21 @@ class TaskProcessor:
             return "skip"
 
         logger.info(f"Replacing existing document: {filename}")
-        if file_task is not None:
-            from services.collection_membership import carry_over_memberships
+        from services.collection_membership import carry_over_memberships, membership_lock
 
-            await carry_over_memberships(file_task, filename, owner_user_id)
-        deleted = await self.delete_document_by_filename(
-            filename,
-            opensearch_client,
-            owner_user_id=owner_user_id,
-            shared=shared,
-            allow_anonymous_delete=allow_anonymous_delete,
-        )
+        # Hold the membership lock across the snapshot and the delete so an
+        # immediate label cannot land on chunks this replacement is about to
+        # remove and then report that label as applied.
+        async with membership_lock(owner_user_id):
+            if file_task is not None:
+                await carry_over_memberships(file_task, filename, owner_user_id)
+            deleted = await self.delete_document_by_filename(
+                filename,
+                opensearch_client,
+                owner_user_id=owner_user_id,
+                shared=shared,
+                allow_anonymous_delete=allow_anonymous_delete,
+            )
         if deleted == 0:
             logger.warning(
                 "Replacement requested but deletion removed no chunks",
@@ -372,6 +377,13 @@ class TaskProcessor:
                 error=str(refresh_error),
             )
         return "replaced"
+
+    @staticmethod
+    def _remember_ingest_run(file_task: FileTask, result: dict) -> None:
+        """Keep the generation this result wrote, so completion labels only it."""
+        run_id = result.get("ingest_run_id") if isinstance(result, dict) else None
+        if isinstance(run_id, str) and run_id:
+            file_task.ingest_run_id = run_id
 
     @staticmethod
     def _claim_holder(upload_task: UploadTask, file_task: FileTask) -> str:
@@ -893,6 +905,7 @@ class TaskProcessor:
                 allowed_principals=allowed_principals,
                 allowed_principal_labels=allowed_principal_labels,
                 is_sample_data=is_sample_data,
+                ingest_run_id=f"{stable_document_id}-{uuid.uuid4().hex}",
             )
             parser_name = slim_doc.get("parser")
             if not parser_name:
@@ -973,6 +986,7 @@ class TaskProcessor:
                 "status": "indexed",
                 "id": stable_document_id,
                 "chunk_count": len(index_chunks),
+                "ingest_run_id": index_context.ingest_run_id,
             }
 
     async def process_item(self, upload_task: UploadTask, item: Any, file_task: FileTask) -> None:
@@ -1138,6 +1152,7 @@ class DocumentFileProcessor(TaskProcessor):
                 upload_task.failed_files += 1
             else:
                 file_task.status = TaskStatus.COMPLETED
+                self._remember_ingest_run(file_task, result)
                 file_task.result = result
                 file_task.updated_at = time.time()
                 upload_task.successful_files += 1
@@ -1811,6 +1826,7 @@ class ConnectorFileProcessor(TaskProcessor):
                 upload_task.failed_files += 1
             else:
                 file_task.status = TaskStatus.COMPLETED
+                self._remember_ingest_run(file_task, result)
                 file_task.result = result
                 file_task.updated_at = time.time()
                 upload_task.successful_files += 1
@@ -1923,6 +1939,7 @@ class S3FileProcessor(TaskProcessor):
                     upload_task.failed_files += 1
                 else:
                     file_task.status = TaskStatus.COMPLETED
+                    self._remember_ingest_run(file_task, result)
                     file_task.result = result
                     upload_task.successful_files += 1
 
@@ -2116,6 +2133,7 @@ class LangflowFileProcessor(TaskProcessor):
             else:
                 # Update task with success
                 file_task.status = TaskStatus.COMPLETED
+                self._remember_ingest_run(file_task, result)
                 file_task.result = result
                 file_task.updated_at = time.time()
                 upload_task.successful_files += 1

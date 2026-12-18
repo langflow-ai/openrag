@@ -80,6 +80,11 @@ export interface IngestTaskStatus {
   successful_files: number;
   failed_files: number;
   files: Record<string, unknown>;
+  /**
+   * Null when the task requested no filters. False when ingestion finished
+   * but a requested filter was not applied.
+   */
+  filters_applied?: boolean | null;
 }
 
 // Connector types

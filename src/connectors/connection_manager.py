@@ -115,6 +115,9 @@ class ConnectionManager:
         self.connections_file.parent.mkdir(parents=True, exist_ok=True)
         self.connections: dict[str, ConnectionConfig] = {}
         self.active_connectors: dict[str, BaseConnector] = {}
+        # Bumped when a connection's config is replaced. A sign-in that started
+        # on an older generation must not publish that connector after a PATCH.
+        self._config_generation: dict[str, int] = {}
         # Stored records that failed to load, kept in their at-rest form so a
         # save never drops them (e.g. a plugin secret under a rotated key).
         self._unloadable_records: list[dict[str, Any]] = []
@@ -421,6 +424,9 @@ class ConnectionManager:
             connection.name = name
         if config is not None:
             connection.config = config
+            self._config_generation[connection_id] = (
+                self._config_generation.get(connection_id, 0) + 1
+            )
         if user_id is not None:
             connection.user_id = user_id
 
@@ -555,19 +561,32 @@ class ConnectionManager:
             return None
 
         logger.debug(f"Creating connector for {connection_config.connector_type}")
+        generation = self._config_generation.get(connection_id, 0)
         connector = self._create_connector(connection_config)
 
         logger.debug(f"Attempting authentication for {connection_id}")
         auth_result = await connector.authenticate()
         logger.debug(f"Authentication result for {connection_id}: {auth_result}")
 
-        if auth_result:
-            self.active_connectors[connection_id] = connector
-            # ... rest of the method
-            return connector
-        else:
+        if not auth_result:
             logger.warning(f"Authentication failed for {connection_id}")
             return None
+
+        # No await between this check and the cache write, so a PATCH cannot
+        # land in the middle and then lose the race to this assignment.
+        latest = self.connections.get(connection_id)
+        if (
+            latest is None
+            or not latest.is_active
+            or self._config_generation.get(connection_id, 0) != generation
+        ):
+            logger.info(
+                "Connection config changed during sign-in; not caching the old session",
+                connection_id=connection_id,
+            )
+            return None
+        self.active_connectors[connection_id] = connector
+        return connector
 
     def get_available_connector_types(
         self, user_id: str | None = None

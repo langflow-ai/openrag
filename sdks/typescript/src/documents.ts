@@ -3,16 +3,17 @@
  */
 
 import type { OpenRAGClient } from "./client";
-import type {
-  DeleteDocumentOptions,
-  DeleteDocumentResponse,
-  FileRecord,
-  GetAllFilesResponse,
-  IngestResponse,
-  IngestTaskStatus,
-  ListFilesOptions,
-  ListFilesResponse,
-  NotFoundError,
+import {
+  OpenRAGError,
+  type DeleteDocumentOptions,
+  type DeleteDocumentResponse,
+  type FileRecord,
+  type GetAllFilesResponse,
+  type IngestResponse,
+  type IngestTaskStatus,
+  type ListFilesOptions,
+  type ListFilesResponse,
+  type NotFoundError,
 } from "./types";
 
 export interface IngestOptions {
@@ -123,6 +124,7 @@ export class DocumentsClient {
       successful_files: data.successful_files ?? 0,
       failed_files: data.failed_files ?? 0,
       files: data.files ?? {},
+      filters_applied: data.filters_applied ?? null,
     };
   }
 
@@ -144,6 +146,11 @@ export class DocumentsClient {
 
     while (Date.now() - startTime < timeoutMs) {
       const status = await this.getTaskStatus(taskId);
+      if (status.status === "completed" && status.filters_applied === false) {
+        throw new OpenRAGError(
+          `Ingestion task ${taskId} finished but its knowledge filters were not applied`
+        );
+      }
       if (status.status === "completed" || status.status === "failed") {
         return status;
       }

@@ -282,6 +282,28 @@ async def test_capped_sync_does_not_label_files_absent_from_the_source(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_capped_sync_labels_only_max_files_unchanged_documents(monkeypatch):
+    label = _up_to_date(monkeypatch, _label_result(updated=["k1"]))
+    monkeypatch.setattr(
+        connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=([], ["k1", "k2"]))
+    )
+    connector_service, working_connection = _make_services()
+
+    result = await _run(
+        connector_service,
+        working_connection,
+        connector_type="aws_s3",
+        existing_file_ids=["k1", "k2"],
+        filter_ids=["f1"],
+        reconcile=False,
+        max_files=1,
+    )
+
+    assert result["outcome"] == "up_to_date"
+    assert label.await_args.kwargs["connector_file_ids"] == ["k1"]
+
+
+@pytest.mark.asyncio
 async def test_partial_change_label_failure_starts_no_task(monkeypatch):
     _up_to_date(monkeypatch, _label_result(failed=["k1"]))
     monkeypatch.setattr(

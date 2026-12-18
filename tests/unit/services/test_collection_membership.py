@@ -703,6 +703,24 @@ def test_id_lookup_can_be_limited_to_one_connector_type():
     assert {"term": {"connector_type": "aws_s3"}} in id_clause["bool"]["filter"]
 
 
+def test_label_query_can_be_limited_to_the_indexed_generation():
+    query = build_own_document_chunks_query("doc-a", "user-1", ingest_run_id="doc-a-run")
+    assert {"term": {"ingest_run_id": "doc-a-run"}} in query["bool"]["filter"]
+
+
+@pytest.mark.asyncio
+async def test_completion_labels_only_the_generation_the_task_wrote(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    file_task = _file("a", TaskStatus.COMPLETED, document_id="doc-a")
+    file_task.ingest_run_id = "doc-a-run"
+
+    await apply_collection_labels(_task(file_task), "user-1")
+
+    query = fake.update_by_query_calls[0]["body"]["query"]
+    assert {"term": {"ingest_run_id": "doc-a-run"}} in query["bool"]["filter"]
+
+
 def test_anonymous_user_also_owns_ownerless_chunks():
     query = build_own_document_chunks_query("doc-a", "anonymous")
     should = query["bool"]["filter"][0]["bool"]["should"]
@@ -1376,6 +1394,53 @@ async def test_label_indexed_documents_reports_nothing_matched(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_label_indexed_documents_fails_only_the_target_that_disappeared(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    owned = {"file-1", "file-2"}
+
+    async def search(index, body):
+        asked = body["aggs"]["connector_ids"]["terms"]["include"]
+        # The confirmation runs after the write. file-1 is gone by then.
+        live = owned if not fake.update_by_query_calls else {"file-2"}
+        keys = [file_id for file_id in asked if file_id in live]
+        return {
+            "aggregations": {
+                "connector_ids": {"buckets": [{"key": key} for key in keys]},
+                "document_ids": {"buckets": []},
+            }
+        }
+
+    fake.search = search
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"], "user-1", connector_file_ids=["file-1", "file-2"]
+    )
+
+    assert result["updated"] == ["file-2"]
+    assert result["failed"] == ["file-1"]
+    assert result["not_found"] == []
+
+
+@pytest.mark.asyncio
+async def test_connector_sync_does_not_label_a_filename_when_the_id_missed(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _owned_lookup(fake, set(), owned_names={"Report.pdf"})
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"],
+        "user-1",
+        documents=[{"name": "Report.pdf", "id": "file-1"}],
+        connector_type="aws_s3",
+    )
+
+    assert result["updated"] == []
+    assert result["not_found"] == ["file-1"]
+    assert fake.update_by_query_calls == []
+
+
+@pytest.mark.asyncio
 async def test_label_indexed_documents_calls_a_later_miss_a_failure(monkeypatch):
     fake = _FakeOpenSearch(
         {"f1": {"query_data": _query_data()}, "f2": {"query_data": _query_data()}}
@@ -1409,7 +1474,8 @@ async def test_label_indexed_documents_batches_connector_ids(monkeypatch):
     )
 
     assert sorted(result["updated"]) == sorted(ids)
-    assert len(fake.lookup_bodies) == 2
+    # One ownership lookup and one confirmation per batch.
+    assert len(fake.lookup_bodies) == 4
     assert len(fake.update_by_query_calls) == 2
     assert [filter_id for filter_id, _ in fake.filter_updates] == ["f1"]
 

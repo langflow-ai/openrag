@@ -1102,12 +1102,16 @@ async def _sync_existing_connector_files(
                     listed = set(listed_unchanged)
                     unchanged_ids = [fid for fid in ids_to_sync if fid in listed]
                 if unchanged_ids:
-                    labeled = await _label_indexed_filters(
-                        filter_ids,
-                        user_id,
-                        connector_file_ids=unchanged_ids,
-                        connector_type=connector_type,
-                    )
+                    # max_files bounds this immediate write too, not only the
+                    # files queued for ingest below.
+                    to_label, _remaining = _take_file_budget(unchanged_ids, max_files)
+                    if to_label:
+                        labeled = await _label_indexed_filters(
+                            filter_ids,
+                            user_id,
+                            connector_file_ids=to_label,
+                            connector_type=connector_type,
+                        )
                     if labeled.error is not None:
                         return {"outcome": "filter_error", "response": labeled.error}
             if not changed_ids:
@@ -2539,12 +2543,14 @@ async def connector_sync(
                 ]
                 labeled = _FilterLabelOutcome()
                 if filter_ids and unchanged_ids:
-                    labeled = await _label_indexed_filters(
-                        filter_ids,
-                        user.user_id,
-                        connector_file_ids=unchanged_ids,
-                        connector_type=connector_type,
-                    )
+                    to_label, _remaining = _take_file_budget(unchanged_ids, body.max_files)
+                    if to_label:
+                        labeled = await _label_indexed_filters(
+                            filter_ids,
+                            user.user_id,
+                            connector_file_ids=to_label,
+                            connector_type=connector_type,
+                        )
                     if labeled.error is not None:
                         return labeled.error
                     filters_skipped = labeled.skipped

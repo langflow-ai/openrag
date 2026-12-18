@@ -98,6 +98,9 @@ class IngestTaskStatus(BaseModel):
     successful_files: int = 0
     failed_files: int = 0
     files: dict = {}  # Detailed per-file status
+    # None when the task requested no filters. False when ingestion finished
+    # but a requested filter was not applied. True only when every request landed.
+    filters_applied: bool | None = None
 
 
 class ConnectorCapabilities(BaseModel):

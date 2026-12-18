@@ -68,6 +68,10 @@ class FileTask:
     docling_status: DoclingPhaseStatus = DoclingPhaseStatus.PENDING
     phase: IngestionPhase = IngestionPhase.DOCLING
     document_id: str | None = None
+    # Generation written onto the chunks. The finalizer labels only this
+    # generation, so a later sync of the same connector file is not stamped
+    # with this task's filters.
+    ingest_run_id: str | None = None
     # Saved knowledge filters this file joins once its task completes
     # (services.collection_membership).
     filter_ids: tuple[str, ...] = ()
