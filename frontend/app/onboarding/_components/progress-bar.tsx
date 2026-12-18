@@ -1,4 +1,5 @@
 import { ArrowRight } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { trackButton } from "@/lib/analytics";
 
@@ -13,6 +14,7 @@ export function ProgressBar({
   totalSteps,
   onSkip,
 }: ProgressBarProps) {
+  const t = useTranslations("onboarding");
   const progressPercentage = ((currentStep + 1) / totalSteps) * 100;
 
   return (
@@ -30,7 +32,7 @@ export function ProgressBar({
           />
         </div>
         <span className="text-xs text-muted-foreground whitespace-nowrap">
-          {currentStep + 1}/{totalSteps}
+          {t("progress", { step: currentStep + 1, total: totalSteps })}
         </span>
       </div>
       <div className="w-full sm:w-auto sm:flex-1 flex justify-center sm:justify-end">
@@ -49,7 +51,7 @@ export function ProgressBar({
             }}
             className="flex items-center gap-2 text-mmd text-placeholder-foreground! hover:text-foreground! hover:no-underline!"
           >
-            Skip overview
+            {t("skip")}
             <ArrowRight className="w-4 h-4" />
           </Button>
         )}

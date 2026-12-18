@@ -1,3 +1,4 @@
+import { useTranslations } from "next-intl";
 import { useMemo } from "react";
 import { useDiscoverProviderModelsQuery } from "@/app/api/queries/useDiscoverProviderModelsQuery";
 import {
@@ -125,29 +126,26 @@ export function useOnboardingModelDiscovery({
     [catalog, provider, isEmbedding, discovered],
   );
 
-  const kindLabel = isEmbedding ? "embedding" : "language";
+  const t = useTranslations("onboarding.discovery");
+  const kind = isEmbedding ? "embedding" : "language";
   // A provider that discovers its models may configure no fallback at all, so
   // an empty picker means "not asked yet" or "could not ask", never "this
   // provider has nothing to offer".
   let status: string | null = null;
   if (discovers && !ready) {
     if (models.length === 0) {
-      status = `Enter the credentials above to list the ${kindLabel} models the cluster serves.`;
+      status = t("credentials", { kind });
     }
   } else if (ready) {
     if (inFlight) {
-      status = "Checking which models the cluster serves…";
+      status = t("checking");
     } else if (discovery.isError || !discoveredHalf) {
       status =
-        models.length > 0
-          ? `Couldn't list ${kindLabel} models from the cluster — showing configured defaults. Type a model ID to use another.`
-          : `Couldn't list ${kindLabel} models from the cluster. Type a model ID to continue.`;
+        models.length > 0 ? t("defaults", { kind }) : t("failed", { kind });
     } else if (discoveredHalf.length > 0) {
-      status = `Showing ${discoveredHalf.length} ${kindLabel} ${
-        discoveredHalf.length === 1 ? "model" : "models"
-      } served by the cluster.`;
+      status = t("served", { kind, count: discoveredHalf.length });
     } else {
-      status = `The cluster lists no ${kindLabel} models. Type a model ID to continue.`;
+      status = t("empty", { kind });
     }
   }
 

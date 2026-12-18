@@ -1,5 +1,6 @@
 "use client";
 
+import { useFormatter, useTranslations } from "next-intl";
 import { useId, useState } from "react";
 import AiFoundryLogo from "@/components/icons/ai-foundry-logo";
 import AnthropicLogo from "@/components/icons/anthropic-logo";
@@ -10,12 +11,7 @@ import OpenAILogo from "@/components/icons/openai-logo";
 import OpenShiftAILogo from "@/components/icons/openshift-ai-logo";
 import { CAPABILITY_ICONS } from "./capability-icons";
 import type { CatalogModel } from "./catalog-models";
-import {
-  ALL_CAPABILITIES,
-  formatPrice,
-  formatTokens,
-  supports,
-} from "./model-info";
+import { ALL_CAPABILITIES, supports } from "./model-info";
 
 function Fact({ label, value }: { label: string; value: string }) {
   return (
@@ -72,33 +68,47 @@ export function ModelFeatures({
   providerName: string;
   provider?: string;
 }) {
+  const t = useTranslations("models");
+  const format = useFormatter();
   const [showDetails, setShowDetails] = useState(false);
   const detailsId = useId();
-  const supportedCapabilities = ALL_CAPABILITIES.filter(({ key }) =>
+  const supportedCapabilities = ALL_CAPABILITIES.filter((key) =>
     supports(model, key),
   );
 
+  const formatTokens = (count?: number) =>
+    count ? format.number(count, "integer") : t("unavailable");
+  function formatPrice(perToken: number) {
+    const amount = perToken * 1_000_000;
+    return t("perMillion", {
+      price:
+        amount === 0
+          ? t("free")
+          : format.number(amount, amount < 1 ? "fractionalUsd" : "usd"),
+    });
+  }
+  const retirement = model.deprecation_date;
   const facts = [
-    ["Provider", providerName],
-    ["Context", formatTokens(model.max_input_tokens)],
-    ["Max output", formatTokens(model.max_output_tokens)],
+    [t("provider"), providerName],
+    [t("context"), formatTokens(model.max_input_tokens)],
+    [t("maxOutput"), formatTokens(model.max_output_tokens)],
     [
-      "Input",
+      t("input"),
       model.input_cost_per_token == null
-        ? "—"
-        : `${formatPrice(model.input_cost_per_token)} /M`,
+        ? t("unavailable")
+        : formatPrice(model.input_cost_per_token),
     ],
     [
-      "Output",
+      t("output"),
       model.output_cost_per_token == null
-        ? "—"
-        : `${formatPrice(model.output_cost_per_token)} /M`,
+        ? t("unavailable")
+        : formatPrice(model.output_cost_per_token),
     ],
   ];
   if (model.cache_read_input_token_cost != null) {
     facts.push([
-      "Cached input",
-      `${formatPrice(model.cache_read_input_token_cost)} /M`,
+      t("cachedInput"),
+      formatPrice(model.cache_read_input_token_cost),
     ]);
   }
 
@@ -118,7 +128,7 @@ export function ModelFeatures({
           aria-controls={detailsId}
           className="shrink-0 text-mmd text-primary hover:underline"
         >
-          {showDetails ? "Hide details" : "View details"}
+          {showDetails ? t("hideDetails") : t("viewDetails")}
         </button>
       </div>
       {showDetails && (
@@ -137,13 +147,16 @@ export function ModelFeatures({
             {model.mode !== "embedding" &&
               !supports(model, "function_calling") && (
                 <p className="border-l-2 border-destructive pl-2 text-mmd text-muted-foreground">
-                  This model does not advertise function calling, so it may not
-                  be able to run the OpenRAG agent tools.
+                  {t("noTools")}
                 </p>
               )}
-            {model.deprecation_date && (
+            {retirement && (
               <p className="border-l-2 border-warning pl-2 text-mmd text-muted-foreground">
-                Retires {model.deprecation_date}.
+                {t("retires", {
+                  date: Number.isNaN(Date.parse(retirement))
+                    ? retirement
+                    : format.dateTime(new Date(retirement), "calendarDate"),
+                })}
               </p>
             )}
           </div>
@@ -153,16 +166,16 @@ export function ModelFeatures({
           the design. Omit the row entirely rather than show an empty box. */}
       {supportedCapabilities.length > 0 && (
         <ul className="flex flex-wrap gap-2 px-4 py-3">
-          {supportedCapabilities.map(({ key, label, hint }) => {
+          {supportedCapabilities.map((key) => {
             const Icon = CAPABILITY_ICONS[key];
             return (
               <li
                 key={key}
-                title={hint}
+                title={t(`capabilities.${key}.hint`)}
                 className="inline-flex items-center gap-1 rounded-full border border-border px-2 py-1 text-xs text-foreground"
               >
                 <Icon className="size-3" />
-                {label}
+                {t(`capabilities.${key}.label`)}
               </li>
             );
           })}

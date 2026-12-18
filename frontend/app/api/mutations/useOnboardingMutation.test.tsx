@@ -205,7 +205,7 @@ describe("useOnboardingMutation", () => {
         HttpResponse.json({
           message: "done",
           edited: true,
-          chunk_size_adjusted_to: 500,
+          chunk_size_adjusted_to: 1500,
         }),
       ),
     );
@@ -222,7 +222,7 @@ describe("useOnboardingMutation", () => {
     );
 
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(toast.info).toHaveBeenCalledWith("Chunk size reduced to 500", {
+    expect(toast.info).toHaveBeenCalledWith("Chunk size reduced to 1,500", {
       description:
         "OpenRAG adjusted ingestion chunks to stay within watsonx.ai on-prem embedding limits.",
     });

@@ -1,3 +1,4 @@
+import { useTranslations } from "next-intl";
 import type { Dispatch, SetStateAction } from "react";
 import { useState } from "react";
 import OpenAILogo from "@/components/icons/openai-logo";
@@ -27,6 +28,7 @@ export function OpenAIOnboarding({
   hasEnvApiKey?: boolean;
   alreadyConfigured?: boolean;
 }) {
+  const t = useTranslations("onboarding");
   const [apiKey, setApiKey] = useState("");
   const [getFromEnv, setGetFromEnv] = useState(
     hasEnvApiKey && !alreadyConfigured,
@@ -87,9 +89,9 @@ export function OpenAIOnboarding({
       <div className="space-y-5">
         {!alreadyConfigured && (
           <LabelWrapper
-            label="Use environment OpenAI API key"
+            label={t("openaiEnvironment")}
             id="get-api-key"
-            description="Reuse the key from your environment config. Turn off to enter a different key."
+            description={t("reuseKey")}
             flex
           >
             <Tooltip>
@@ -104,9 +106,7 @@ export function OpenAIOnboarding({
                 </div>
               </TooltipTrigger>
               {!hasEnvApiKey && (
-                <TooltipContent>
-                  OpenAI API key not detected in the environment.
-                </TooltipContent>
+                <TooltipContent>{t("openaiMissing")}</TooltipContent>
               )}
             </Tooltip>
           </LabelWrapper>
@@ -114,16 +114,14 @@ export function OpenAIOnboarding({
         {(!getFromEnv || alreadyConfigured) && (
           <div className="space-y-1">
             <LabelInput
-              label="OpenAI API key"
-              helperText="The API key for your OpenAI account."
+              label={t("openaiKey")}
+              helperText={t("openaiHelp")}
               className={showModelsError ? "border-destructive!" : ""}
               id="api-key"
               type="password"
               required
               placeholder={
-                alreadyConfigured
-                  ? "sk-•••••••••••••••••••••••••••••••••••••••••"
-                  : "sk-..."
+                alreadyConfigured ? t("openaiMask") : t("keyExample")
               }
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
@@ -131,13 +129,12 @@ export function OpenAIOnboarding({
             />
             {alreadyConfigured && (
               <p className="text-mmd text-muted-foreground">
-                Existing OpenAI key detected. You can reuse it or enter a new
-                one.
+                {t("existingKey")}
               </p>
             )}
             {(isLoadingModels || isFetchingModels) && (
               <p className="text-mmd text-muted-foreground">
-                Validating API key...
+                {t("validating")}
               </p>
             )}
             {showModelsError && (

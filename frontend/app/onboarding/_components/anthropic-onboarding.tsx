@@ -1,3 +1,4 @@
+import { useTranslations } from "next-intl";
 import type { Dispatch, SetStateAction } from "react";
 import { useState } from "react";
 import AnthropicLogo from "@/components/icons/anthropic-logo";
@@ -25,6 +26,7 @@ export function AnthropicOnboarding({
   isEmbedding?: boolean;
   hasEnvApiKey?: boolean;
 }) {
+  const t = useTranslations("onboarding");
   const [apiKey, setApiKey] = useState("");
   const [getFromEnv, setGetFromEnv] = useState(hasEnvApiKey);
   const [prevHasEnvApiKey, setPrevHasEnvApiKey] = useState(hasEnvApiKey);
@@ -93,9 +95,9 @@ export function AnthropicOnboarding({
     <>
       <div className="space-y-5">
         <LabelWrapper
-          label="Use environment Anthropic API key"
+          label={t("anthropicEnvironment")}
           id="get-api-key"
-          description="Reuse the key from your environment config. Turn off to enter a different key."
+          description={t("reuseKey")}
           flex
         >
           <Tooltip>
@@ -110,28 +112,26 @@ export function AnthropicOnboarding({
               </div>
             </TooltipTrigger>
             {!hasEnvApiKey && (
-              <TooltipContent>
-                Anthropic API key not detected in the environment.
-              </TooltipContent>
+              <TooltipContent>{t("anthropicMissing")}</TooltipContent>
             )}
           </Tooltip>
         </LabelWrapper>
         {!getFromEnv && (
           <div className="space-y-1">
             <LabelInput
-              label="Anthropic API key"
-              helperText="The API key for your Anthropic account."
+              label={t("anthropicKey")}
+              helperText={t("anthropicHelp")}
               className={showModelsError ? "border-destructive!" : ""}
               id="api-key"
               type="password"
               required
-              placeholder="sk-..."
+              placeholder={t("keyExample")}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
             />
             {(isLoadingModels || isFetchingModels) && (
               <p className="text-mmd text-muted-foreground">
-                Validating API key...
+                {t("validating")}
               </p>
             )}
             {showModelsError && (
