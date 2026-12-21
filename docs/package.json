@@ -83,7 +83,8 @@
     "compression": "1.8.2",
     "source-map-js": "^1.2.2",
     "tinypool": "2.2.0",
-    "parse5": "8.1.1"
+    "parse5": "8.1.1",
+    "hast-util-raw": "9.2.2"
   },
   "browserslist": {
     "production": [
