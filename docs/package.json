@@ -82,7 +82,8 @@
     "colord": "2.9.4",
     "compression": "1.8.2",
     "source-map-js": "^1.2.2",
-    "tinypool": "2.2.0"
+    "tinypool": "2.2.0",
+    "parse5": "8.1.1"
   },
   "browserslist": {
     "production": [
