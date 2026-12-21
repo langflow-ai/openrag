@@ -336,3 +336,74 @@ async def test_filename_fallback_when_no_ids(monkeypatch):
     assert result == {"outcome": "synced", "task_id": "task-2"}
     call = connector_service.sync_connector_files.await_args
     assert call.kwargs["filename_filter"] == {"a.pdf", "b.pdf"}
+
+
+@pytest.mark.asyncio
+async def test_capped_mixed_sync_spends_one_file_budget_across_label_and_ingest(monkeypatch):
+    label = _up_to_date(monkeypatch, _label_result(updated=["k1"]))
+    monkeypatch.setattr(
+        connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=(["k2"], ["k1"]))
+    )
+    connector_service, working_connection = _make_services()
+
+    result = await _run(
+        connector_service,
+        working_connection,
+        connector_type="aws_s3",
+        existing_file_ids=["k1", "k2"],
+        filter_ids=["f1"],
+        reconcile=False,
+        max_files=1,
+    )
+
+    # The one allowed file went to labeling, so nothing is queued for ingest.
+    assert label.await_args.kwargs["connector_file_ids"] == ["k1"]
+    connector_service.sync_specific_files.assert_not_awaited()
+    assert result == {"outcome": "up_to_date", "filters_applied": True}
+
+
+@pytest.mark.asyncio
+async def test_capped_mixed_sync_ingests_with_the_budget_left_after_labeling(monkeypatch):
+    label = _up_to_date(monkeypatch, _label_result(updated=["k1"]))
+    monkeypatch.setattr(
+        connectors_api,
+        "bucket_changed_file_ids",
+        AsyncMock(return_value=(["k2", "k3"], ["k1"])),
+    )
+    connector_service, working_connection = _make_services()
+
+    await _run(
+        connector_service,
+        working_connection,
+        connector_type="aws_s3",
+        existing_file_ids=["k1", "k2", "k3"],
+        filter_ids=["f1"],
+        reconcile=False,
+        max_files=2,
+    )
+
+    assert label.await_args.kwargs["connector_file_ids"] == ["k1"]
+    assert connector_service.sync_specific_files.await_args.args[2] == ["k2"]
+
+
+@pytest.mark.asyncio
+async def test_uncapped_mixed_sync_labels_and_ingests_everything(monkeypatch):
+    label = _up_to_date(monkeypatch, _label_result(updated=["k1"]))
+    monkeypatch.setattr(
+        connectors_api,
+        "bucket_changed_file_ids",
+        AsyncMock(return_value=(["k2", "k3"], ["k1"])),
+    )
+    connector_service, working_connection = _make_services()
+
+    await _run(
+        connector_service,
+        working_connection,
+        connector_type="aws_s3",
+        existing_file_ids=["k1", "k2", "k3"],
+        filter_ids=["f1"],
+        reconcile=False,
+    )
+
+    assert label.await_args.kwargs["connector_file_ids"] == ["k1"]
+    assert connector_service.sync_specific_files.await_args.args[2] == ["k2", "k3"]

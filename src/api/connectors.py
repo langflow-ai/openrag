@@ -1094,6 +1094,10 @@ async def _sync_existing_connector_files(
             # lists. A capped sync skips that pass, so only ids the listing
             # itself classified as unchanged may be labeled.
             labeled = _FilterLabelOutcome()
+            # One budget covers both the immediate labeling and the ingest
+            # queued below, so a capped sync never processes more than
+            # ``max_files`` files in total.
+            remaining = max_files
             if filter_ids:
                 if reconcile:
                     changed = set(changed_ids)
@@ -1102,9 +1106,7 @@ async def _sync_existing_connector_files(
                     listed = set(listed_unchanged)
                     unchanged_ids = [fid for fid in ids_to_sync if fid in listed]
                 if unchanged_ids:
-                    # max_files bounds this immediate write too, not only the
-                    # files queued for ingest below.
-                    to_label, _remaining = _take_file_budget(unchanged_ids, max_files)
+                    to_label, remaining = _take_file_budget(unchanged_ids, max_files)
                     if to_label:
                         labeled = await _label_indexed_filters(
                             filter_ids,
@@ -1114,6 +1116,7 @@ async def _sync_existing_connector_files(
                         )
                     if labeled.error is not None:
                         return {"outcome": "filter_error", "response": labeled.error}
+            changed_ids, _remaining = _take_file_budget(changed_ids, remaining)
             if not changed_ids:
                 outcome: dict[str, Any] = {"outcome": "up_to_date"}
                 if labeled.applied:
@@ -1121,8 +1124,6 @@ async def _sync_existing_connector_files(
                 if labeled.skipped:
                     outcome["filters_skipped"] = labeled.skipped
                 return outcome
-            if max_files is not None:
-                changed_ids = changed_ids[:max_files]
             if labeled.skipped:
                 filters_skipped = labeled.skipped
             task_id = await connector_service.sync_specific_files(
@@ -2093,7 +2094,7 @@ def _selected_files_error(raw: list | None) -> str | None:
     return None
 
 
-def _take_file_budget(ids: list[str], budget: int | None) -> tuple[list[str], int | None]:
+def _take_file_budget(ids: list[Any], budget: int | None) -> tuple[list[Any], int | None]:
     """The ids that still fit in ``budget``, and what remains of the budget.
 
     ``None`` means no cap. A later batch receives the remainder so one
@@ -2293,6 +2294,9 @@ async def connector_sync(
             # Explicit files selected (e.g., from file picker) - sync those specific files
             from .documents import _ensure_index_exists
 
+            # Labeling duplicates and queuing the rest share one max_files budget.
+            file_budget = body.max_files
+            labeled = _FilterLabelOutcome()
             if not body.replace_duplicates and file_infos:
                 duplicate_connector = await connector_service.get_connector(
                     working_connection.connection_id
@@ -2323,19 +2327,21 @@ async def connector_sync(
                     # Duplicates are dropped from the task below, so the task
                     # cannot add them to filter_ids. Add them here, whether or
                     # not other selected files still start a task.
-                    labeled = _FilterLabelOutcome()
                     if filter_ids:
-                        labeled = await _label_indexed_filters(
-                            filter_ids,
-                            user.user_id,
-                            documents=_duplicate_documents_to_label(
-                                duplicate_check, duplicate_connector
-                            ),
-                            connector_type=connector_type,
+                        to_label, file_budget = _take_file_budget(
+                            _duplicate_documents_to_label(duplicate_check, duplicate_connector),
+                            body.max_files,
                         )
-                        if labeled.error is not None:
-                            return labeled.error
-                        filters_skipped = labeled.skipped
+                        if to_label:
+                            labeled = await _label_indexed_filters(
+                                filter_ids,
+                                user.user_id,
+                                documents=to_label,
+                                connector_type=connector_type,
+                            )
+                            if labeled.error is not None:
+                                return labeled.error
+                            filters_skipped = labeled.skipped
                     if not selected_files:
                         return JSONResponse(
                             _with_applied_filters(
@@ -2357,14 +2363,18 @@ async def connector_sync(
                         )
 
             await _ensure_index_exists(jwt_token)
-            if body.max_files is not None:
-                selected_files = selected_files[: body.max_files]
-                file_infos = [
-                    info for info in (file_infos or []) if info.get("id") in set(selected_files)
-                ] or None
+            if file_budget is not None:
+                selected_files, _file_budget = _take_file_budget(selected_files, file_budget)
+                kept = set(selected_files)
+                file_infos = [info for info in (file_infos or []) if info.get("id") in kept] or None
             if not selected_files:
                 return JSONResponse(
-                    {"status": "no_files", "message": "No files to sync."},
+                    _with_applied_filters(
+                        {"status": "no_files", "message": "No files to sync."},
+                        filter_ids,
+                        labeled.applied,
+                        labeled.skipped,
+                    ),
                     status_code=200,
                 )
             task_id = await connector_service.sync_specific_files(
@@ -2542,8 +2552,10 @@ async def connector_sync(
                     if file.get("id") and file["id"] not in blocked and file["id"] not in ingesting
                 ]
                 labeled = _FilterLabelOutcome()
+                # Labeling and the ingest below draw on one max_files budget.
+                file_budget = body.max_files
                 if filter_ids and unchanged_ids:
-                    to_label, _remaining = _take_file_budget(unchanged_ids, body.max_files)
+                    to_label, file_budget = _take_file_budget(unchanged_ids, body.max_files)
                     if to_label:
                         labeled = await _label_indexed_filters(
                             filter_ids,
@@ -2555,7 +2567,7 @@ async def connector_sync(
                         return labeled.error
                     filters_skipped = labeled.skipped
 
-                new_ids, file_budget = _take_file_budget(new_ids, body.max_files)
+                new_ids, file_budget = _take_file_budget(new_ids, file_budget)
                 replace_ids, _file_budget = _take_file_budget(replace_ids, file_budget)
                 if not new_ids and not replace_ids:
                     message = "All files in the selected buckets are already up to date."

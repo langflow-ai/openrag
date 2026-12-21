@@ -576,6 +576,109 @@ async def test_filename_duplicate_joins_through_the_callers_existing_document(mo
     assert ft.collection_labels_applied
 
 
+def _same_name_documents(fake, documents):
+    """Search over several documents that share a filename.
+
+    ``documents`` is a list of ``{"document_id", "connector_file_id", "filename"}``.
+    Only id-based and filename-based lookups are answered, as the code issues them.
+    """
+
+    async def search(index, body):
+        fake.search_calls.append(body)
+        first = body["query"]["bool"]["filter"][0]
+        if "should" in first["bool"]:
+            ids = set()
+            for clause in first["bool"]["should"]:
+                for field, values in clause["terms"].items():
+                    if field.startswith("connector_file_id"):
+                        ids.update(values)
+            matches = [d for d in documents if d["connector_file_id"] in ids]
+        else:
+            names = set(first["terms"]["filename"])
+            matches = [d for d in documents if d["filename"] in names]
+        return {"hits": {"hits": [{"_source": {"document_id": d["document_id"]}} for d in matches]}}
+
+    fake.search = search
+
+
+def _stamped_document_ids(fake):
+    return [
+        clause["terms"]["document_id"][0]
+        for call in fake.update_by_query_calls
+        for clause in call["body"]["query"]["bool"]["filter"][0]["bool"]["should"]
+        if "document_id" in clause["terms"]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_queued_connector_id_labels_only_its_own_document_among_same_name_files(
+    monkeypatch,
+):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _same_name_documents(
+        fake,
+        [
+            {
+                "document_id": "doc-1",
+                "connector_file_id": "folder-a/report.pdf",
+                "filename": "report.pdf",
+            },
+            {
+                "document_id": "doc-2",
+                "connector_file_id": "folder-b/report.pdf",
+                "filename": "report.pdf",
+            },
+        ],
+    )
+    _install(monkeypatch, fake)
+    # A queued string id, skipped because "report.pdf" is already indexed.
+    ft = FileTask(
+        file_path="folder-b/report.pdf",
+        filename="report.pdf",
+        status=TaskStatus.SKIPPED,
+        filter_ids=("f1",),
+        connector_file_id="folder-b/report.pdf",
+        connector_type="aws_s3",
+    )
+
+    await apply_collection_labels(_task(ft), "user-1")
+
+    assert ft.document_id == "doc-2"
+    assert _stamped_document_ids(fake) == ["doc-2"]
+    assert ft.collection_labels_applied
+
+
+@pytest.mark.asyncio
+async def test_queued_connector_id_never_falls_back_to_a_same_name_document(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _same_name_documents(
+        fake,
+        [
+            {
+                "document_id": "doc-1",
+                "connector_file_id": "folder-a/report.pdf",
+                "filename": "report.pdf",
+            }
+        ],
+    )
+    _install(monkeypatch, fake)
+    ft = FileTask(
+        file_path="folder-b/report.pdf",
+        filename="report.pdf",
+        status=TaskStatus.SKIPPED,
+        filter_ids=("f1",),
+        connector_file_id="folder-b/report.pdf",
+        connector_type="aws_s3",
+    )
+
+    await apply_collection_labels(_task(ft), "user-1")
+
+    assert fake.update_by_query_calls == []
+    assert ft.document_id is None
+    assert not ft.collection_labels_applied
+    assert "collection_warning" in ft.result
+
+
 @pytest.mark.asyncio
 async def test_filename_duplicate_the_caller_does_not_own_warns(monkeypatch):
     fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})

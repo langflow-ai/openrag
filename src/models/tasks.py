@@ -79,6 +79,11 @@ class FileTask:
     # A replace could not read the filters the old chunks belonged to, so the
     # file may have left them. Reported as collection_warning at completion.
     collection_carry_over_failed: bool = False
+    # Source identity of a connector file. A filename is not unique across
+    # sources, so membership for a file skipped as a filename duplicate is
+    # resolved through this id instead of the name.
+    connector_file_id: str | None = None
+    connector_type: str | None = None
 
     @property
     def duration_seconds(self) -> float:

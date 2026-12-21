@@ -366,15 +366,26 @@ async def carry_over_memberships(file_task: FileTask, filename: str, user_id: st
 
 
 async def _find_own_document_id(
-    os_client, index_name: str, filename: str, user_id: str | None
+    os_client,
+    index_name: str,
+    filename: str,
+    user_id: str | None,
+    connector_file_id: str | None = None,
+    connector_type: str | None = None,
 ) -> str | None:
+    """The caller's document a skipped duplicate stands for.
+
+    A connector file is identified by its source id. Filenames are not unique
+    across sources, so with an id the name is never used: a different document
+    that happens to share the name must not receive the filter.
+    """
+    if connector_file_id:
+        query = _ids_query([connector_file_id], user_id, connector_type)
+    else:
+        query = _own_filename_query(filename, user_id)
     response = await os_client.search(
         index=index_name,
-        body={
-            "size": 1,
-            "_source": ["document_id"],
-            "query": _own_filename_query(filename, user_id),
-        },
+        body={"size": 1, "_source": ["document_id"], "query": query},
     )
     hits = ((response or {}).get("hits") or {}).get("hits") or []
     return (hits[0].get("_source") or {}).get("document_id") if hits else None
@@ -702,7 +713,12 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
             continue
         try:
             document_id = await _find_own_document_id(
-                os_client, index_name, file_task.filename or "", user_id
+                os_client,
+                index_name,
+                file_task.filename or "",
+                user_id,
+                file_task.connector_file_id,
+                file_task.connector_type,
             )
         except Exception as e:
             logger.error(
