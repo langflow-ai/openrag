@@ -45,7 +45,7 @@
     "@tanstack/react-query": "^5.101.2",
     "ag-grid-community": "^36.0.0",
     "ag-grid-react": "^36.0.0",
-    "axios": "^1.20.0",
+    "axios": "^1.22.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
@@ -135,7 +135,9 @@
       "path-to-regexp": "^6.3.0"
     },
     "@xmldom/xmldom": "0.9.12",
-    "source-map-js": "1.2.2"
+    "source-map-js": "1.2.2",
+    "parse5": "8.1.1",
+    "hast-util-raw": "9.2.2"
   },
   "lint-staged": {
     "**/*.{js,ts,jsx,tsx,css}": "biome check --write --files-ignore-unknown=true"

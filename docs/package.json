@@ -71,7 +71,7 @@
     "@docsearch/react": "^4.6.3",
     "launch-editor": "2.14.2",
     "shell-quote": "1.11.0",
-    "http-proxy-middleware": "^2.0.10",
+    "http-proxy-middleware": "^2.0.12",
     "websocket-driver": "^0.8.3",
     "js-yaml": "5.4.2",
     "joi": "17.13.9",
@@ -82,7 +82,9 @@
     "colord": "2.9.4",
     "compression": "1.8.2",
     "source-map-js": "^1.2.2",
-    "tinypool": "2.2.0"
+    "tinypool": "2.2.0",
+    "parse5": "8.1.1",
+    "hast-util-raw": "9.2.2"
   },
   "browserslist": {
     "production": [
