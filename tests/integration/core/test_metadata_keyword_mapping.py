@@ -112,7 +112,9 @@ async def test_existing_index_picks_up_templates_for_new_keys():
 
     client = _build_admin_opensearch_client()
     index_name = f"test_metadata_mapping_{uuid4().hex}"
-    other = {"other_strings": {"match": "zzz_*", "mapping": {"type": "keyword"}}}
+    # An existing rule that also matches metadata strings. OpenSearch applies the
+    # first matching template, so it must not take precedence after the upgrade.
+    other = {"strings_as_text": {"match_mapping_type": "string", "mapping": {"type": "text"}}}
     try:
         # An index created before the templates existed, with a key already seen.
         await client.indices.create(
@@ -133,7 +135,7 @@ async def test_existing_index_picks_up_templates_for_new_keys():
         )
 
         mapping = (await client.indices.get_mapping(index=index_name))[index_name]["mappings"]
-        assert mapping["dynamic_templates"][0] == other
+        assert mapping["dynamic_templates"] == [*METADATA_DYNAMIC_TEMPLATES, other]
         metadata_fields = mapping["properties"]["metadata"]["properties"]
         assert metadata_fields["new_key"]["type"] == "keyword"
         # Keys mapped before the upgrade keep their old mapping until a reindex.

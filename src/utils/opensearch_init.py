@@ -126,9 +126,11 @@ async def _ensure_dynamic_templates(
     """Add missing dynamic templates to an existing index, matched by name.
 
     put_mapping replaces the whole dynamic_templates list, so the index's
-    current templates are sent back with the missing ones appended. Templates
-    only shape fields the index has not mapped yet; fields it already has keep
-    their mapping until the index is reindexed.
+    current templates are sent back with the missing ones in front of them.
+    OpenSearch applies the first template that matches a new field, so an
+    existing rule that also matches (all strings as text, say) can't override
+    the added ones. Templates only shape fields the index has not mapped yet;
+    fields it already has keep their mapping until the index is reindexed.
 
     If index_name is an alias, the response is keyed by the concrete index.
     An alias over several indexes is skipped: their templates can differ, and
@@ -152,7 +154,7 @@ async def _ensure_dynamic_templates(
         if missing:
             await os_client.indices.put_mapping(
                 index=index_name,
-                body={"dynamic_templates": [*current, *missing]},
+                body={"dynamic_templates": [*missing, *current]},
             )
             logger.info(
                 "Added OpenSearch dynamic templates",

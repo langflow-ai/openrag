@@ -84,7 +84,11 @@ async def test_existing_index_without_templates_gets_metadata_templates() -> Non
 
 @pytest.mark.asyncio
 async def test_existing_dynamic_templates_are_kept_when_adding_metadata_templates() -> None:
-    """put_mapping replaces the whole dynamic_templates list, so merge by name."""
+    """put_mapping replaces the whole dynamic_templates list, so merge by name.
+
+    OpenSearch applies the first matching template, so the metadata templates
+    go first: an existing rule that also matches metadata.* can't override them.
+    """
     from config.settings import METADATA_DYNAMIC_TEMPLATES
     from utils.opensearch_init import _ensure_dynamic_templates
 
@@ -95,7 +99,7 @@ async def test_existing_dynamic_templates_are_kept_when_adding_metadata_template
     assert client.indices.put_mapping_calls == [
         {
             "index": "documents",
-            "body": {"dynamic_templates": [other, *METADATA_DYNAMIC_TEMPLATES]},
+            "body": {"dynamic_templates": [*METADATA_DYNAMIC_TEMPLATES, other]},
         }
     ]
 
@@ -139,7 +143,7 @@ async def test_alias_reads_templates_from_its_concrete_index() -> None:
     assert client.indices.put_mapping_calls == [
         {
             "index": "documents",
-            "body": {"dynamic_templates": [other, *METADATA_DYNAMIC_TEMPLATES]},
+            "body": {"dynamic_templates": [*METADATA_DYNAMIC_TEMPLATES, other]},
         }
     ]
 
