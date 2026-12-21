@@ -107,6 +107,16 @@ def test_looks_like_provider_error_content():
     )
     assert looks_like_provider_error_content("Error: unauthorized")
     assert looks_like_provider_error_content("Unauthorized: Access token is expired")
+    assert not looks_like_provider_error_content(
+        "Key features of the MCP Gateway include routing, rate limiting, and quotas."
+    )
+    assert not looks_like_provider_error_content(
+        "Minimum responsibilities include routing, rate limits, and audit trails."
+    )
+    assert looks_like_provider_error_content("Rate limit exceeded, retry in 30s.")
+    assert looks_like_provider_error_content("HTTP 429: rate limit")
+    assert looks_like_provider_error_content("OpenAI rate limit reached.")
+    assert looks_like_provider_error_content("rate limit: too many requests")
     assert is_generic_upstream_error("An unknown error occurred.")
 
 

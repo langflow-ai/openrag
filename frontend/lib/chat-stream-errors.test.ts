@@ -105,6 +105,34 @@ describe("looksLikeProviderErrorContent", () => {
       ),
       false,
     );
+    assert.equal(
+      looksLikeProviderErrorContent(
+        "Key features of the MCP Gateway include centralized control for authentication, authorization, routing, rate limiting, and quotas.",
+      ),
+      false,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(
+        "Minimum responsibilities include routing, health checks, rate limits, and audit trails.",
+      ),
+      false,
+    );
+  });
+
+  it("recognizes error-shaped rate limit messages", () => {
+    assert.equal(
+      looksLikeProviderErrorContent("Rate limit exceeded, retry in 30s."),
+      true,
+    );
+    assert.equal(looksLikeProviderErrorContent("HTTP 429: rate limit"), true);
+    assert.equal(
+      looksLikeProviderErrorContent("OpenAI rate limit reached."),
+      true,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent("rate limit: too many requests"),
+      true,
+    );
   });
 
   it("recognizes error-shaped unauthorized messages", () => {

@@ -63,11 +63,20 @@ _UNAUTHORIZED_PROVIDER_ERROR_CONTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ``rate limit`` appears in ordinary prose ("rate limiting", "rate limits"),
+# so content needs an error-shaped use of the phrase.
+_RATE_LIMIT_PROVIDER_ERROR_CONTENT_RE = re.compile(
+    r"(?:\berror\b[:\s]*|\b429\b[:\s]*)rate limit(?:ed)?\b"
+    r"|^\s*rate limit(?:ed)?\b"
+    r"|\brate limit(?:ed)?\s+(?:exceeded|reached|hit)\b"
+    r"|\brate limit\s*:",
+    re.IGNORECASE,
+)
+
 
 _PROVIDER_ERROR_CONTENT_MARKERS = tuple(
     marker for marker in _PROVIDER_CREDENTIAL_ERROR_MARKERS if marker != "unauthorized"
 ) + (
-    "rate limit",
     "rate_limit",
     "permission denied",
     "quota exceeded",
@@ -471,8 +480,10 @@ def looks_like_provider_error_content(text: str | None) -> bool:
     if is_generic_upstream_error(content):
         return True
     lowered = content.lower()
-    if any(marker in lowered for marker in _PROVIDER_ERROR_CONTENT_MARKERS) or (
-        _UNAUTHORIZED_PROVIDER_ERROR_CONTENT_RE.search(lowered)
+    if (
+        any(marker in lowered for marker in _PROVIDER_ERROR_CONTENT_MARKERS)
+        or _UNAUTHORIZED_PROVIDER_ERROR_CONTENT_RE.search(lowered)
+        or _RATE_LIMIT_PROVIDER_ERROR_CONTENT_RE.search(lowered)
     ):
         return True
     # Ordinary assistant replies can contain error keys (examples, docs), so a

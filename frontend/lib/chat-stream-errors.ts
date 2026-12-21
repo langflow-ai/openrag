@@ -332,7 +332,6 @@ export function looksLikeProviderErrorContent(text: string): boolean {
     "authentication failed",
     "invalid credentials",
     "could not authenticate",
-    "rate limit",
     "rate_limit",
     "provider request failed",
     "insufficient_quota",
@@ -343,6 +342,9 @@ export function looksLikeProviderErrorContent(text: string): boolean {
   // Tighter matches for phrases that also appear in ordinary explanations.
   if (
     /(?:\berror\b[:\s]*|\b(?:401|403)\b[:\s]*)unauthorized\b|^\s*unauthorized\s*(?:[.!]?\s*$|:)/.test(
+      lowered,
+    ) ||
+    /(?:\berror\b[:\s]*|\b429\b[:\s]*)rate limit(?:ed)?\b|^\s*rate limit(?:ed)?\b|\brate limit(?:ed)?\s+(?:exceeded|reached|hit)\b|\brate limit\s*:/.test(
       lowered,
     ) ||
     /(?:^|\berror\b[:\s]*)permission denied\b/.test(lowered) ||
