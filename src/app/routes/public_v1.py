@@ -170,6 +170,12 @@ def register_public_v1_routes(app: FastAPI):
         methods=["DELETE"],
         tags=["public"],
     )
+    app.add_api_route(
+        "/v1/knowledge-filters/{filter_id}/documents",
+        v1_knowledge_filters.update_documents_endpoint,
+        methods=["POST"],
+        tags=["public"],
+    )
 
     # Status endpoints (OSS-only) — component logs route must be registered before
     # the bare /v1/status route so Starlette matches the literal "/logs" suffix

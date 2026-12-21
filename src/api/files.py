@@ -143,6 +143,8 @@ async def list_files(
     _validate_date_range(created_after, created_before)
     parsed_after_key = _parse_after_key(after_key)
     labels = None
+    document_ids = None
+    web_source_ids = None
     # isinstance: direct callers (the /v2 wrapper, tests) may pass the Query default.
     if isinstance(filter_id, str) and filter_id:
         scope = await apply_saved_filter(filter_id, {}, knowledge_filter_service, user)
@@ -151,6 +153,8 @@ async def list_files(
         owner = scope.get("owners")
         data_sources = scope.get("data_sources")
         labels = scope.get("labels")
+        document_ids = scope.get("document_ids")
+        web_source_ids = scope.get("web_source_ids")
 
     try:
         result = await file_service.list_files(
@@ -169,6 +173,8 @@ async def list_files(
             created_after=created_after,
             created_before=created_before,
             labels=labels,
+            document_ids=document_ids,
+            web_source_ids=web_source_ids,
         )
         return JSONResponse(result)
     except Exception as e:
@@ -255,6 +261,8 @@ async def upload_histogram(
         raise HTTPException(status_code=422, detail="tz must be an IANA time zone") from err
 
     labels = None
+    document_ids = None
+    web_source_ids = None
     # Same scoping as list_files, so the counts match the rows it returns.
     if isinstance(filter_id, str) and filter_id:
         scope = await apply_saved_filter(filter_id, {}, knowledge_filter_service, user)
@@ -263,6 +271,8 @@ async def upload_histogram(
         owner = scope.get("owners")
         data_sources = scope.get("data_sources")
         labels = scope.get("labels")
+        document_ids = scope.get("document_ids")
+        web_source_ids = scope.get("web_source_ids")
 
     try:
         result = await file_service.upload_histogram(
@@ -276,6 +286,8 @@ async def upload_histogram(
             owner=owner,
             data_sources=data_sources,
             labels=labels,
+            document_ids=document_ids,
+            web_source_ids=web_source_ids,
         )
         return JSONResponse(result)
     except Exception as e:

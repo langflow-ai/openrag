@@ -225,7 +225,9 @@ class KnowledgeFilterService:
                 updated_doc = await self.get_knowledge_filter(filter_id, user_id, jwt_token)
                 if updated_doc.get("success"):
                     return updated_doc
-                return {"success": False, "error": "Failed to read updated knowledge filter"}
+                # The write was acknowledged; only the readback failed. Report the
+                # committed state rather than a failed write the caller might retry.
+                return {"success": True, "filter": {**existing["filter"], **updates}}
             else:
                 return {"success": False, "error": "Failed to update knowledge filter"}
 

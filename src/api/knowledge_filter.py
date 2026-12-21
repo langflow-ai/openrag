@@ -136,6 +136,10 @@ def normalize_query_data(query_data: str | dict) -> str:
     if isinstance(labels, list) and labels:
         # Membership condition written by services.collection_membership.
         normalized_filters["labels"] = [label for label in labels if isinstance(label, str)]
+    for scope_key in ("document_ids", "web_source_ids"):
+        scope_ids = filters.get(scope_key)
+        if isinstance(scope_ids, list) and scope_ids:
+            normalized_filters[scope_key] = [i for i in scope_ids if isinstance(i, str)]
     bounds, date_context = _normalize_date_range(data, filters)
     normalized_filters.update(bounds)
 
@@ -282,14 +286,21 @@ def _keep_saved_labels(query_data: str | dict, saved_query_data: str | dict | No
     if incoming is None or saved is None:
         return query_data
     incoming_filters = incoming.get("filters")
-    if isinstance(incoming_filters, dict) and "labels" in incoming_filters:
-        return query_data
     saved_filters = saved.get("filters")
-    saved_labels = saved_filters.get("labels") if isinstance(saved_filters, dict) else None
-    if not saved_labels:
+    if not isinstance(saved_filters, dict):
         return query_data
-    filters = incoming_filters if isinstance(incoming_filters, dict) else {}
-    return {**incoming, "filters": {**filters, "labels": saved_labels}}
+    filters = dict(incoming_filters) if isinstance(incoming_filters, dict) else {}
+    carried = False
+    # Same rule for each scope the filter editor doesn't know about: keep the
+    # saved value unless the edit mentions the key (even as an empty list).
+    for key in ("labels", "document_ids", "web_source_ids"):
+        saved_value = saved_filters.get(key)
+        if saved_value and key not in filters:
+            filters[key] = saved_value
+            carried = True
+    if not carried:
+        return query_data
+    return {**incoming, "filters": filters}
 
 
 async def update_knowledge_filter(
@@ -299,7 +310,7 @@ async def update_knowledge_filter(
     session_manager=Depends(get_session_manager),
     user: User = Depends(require_permission("kf:edit:own")),
 ):
-    """Update an existing knowledge filter by delete + recreate"""
+    """Update an existing knowledge filter in place"""
     jwt_token = user.jwt_token
 
     existing_result = await knowledge_filter_service.get_knowledge_filter(
@@ -320,38 +331,30 @@ async def update_knowledge_filter(
         logger.error("Failed to normalize query_data", exc_info=True)
         return JSONResponse({"error": "Invalid queryData format"}, status_code=400)
 
-    delete_result = await knowledge_filter_service.delete_knowledge_filter(
-        filter_id, user_id=user.user_id, jwt_token=jwt_token
-    )
-    if not delete_result.get("success"):
-        return JSONResponse(
-            {"error": "Failed to delete existing knowledge filter"}, status_code=500
-        )
-
-    updated_filter = {
-        "id": filter_id,
+    updates = {
         "name": body.name if body.name is not None else existing_filter["name"],
         "description": body.description
         if body.description is not None
         else existing_filter["description"],
         "query_data": normalized_query_data,
-        "owner": existing_filter["owner"],
         "allowed_users": body.allowedUsers
         if body.allowedUsers is not None
         else existing_filter.get("allowed_users", []),
         "allowed_groups": body.allowedGroups
         if body.allowedGroups is not None
         else existing_filter.get("allowed_groups", []),
-        "created_at": existing_filter["created_at"],
         "updated_at": datetime.now(UTC).isoformat(),
     }
 
-    result = await knowledge_filter_service.create_knowledge_filter(
-        updated_filter, user_id=user.user_id, jwt_token=jwt_token
+    # In-place update: a failure leaves the existing filter untouched.
+    result = await knowledge_filter_service.update_knowledge_filter(
+        filter_id, updates, user_id=user.user_id, jwt_token=jwt_token
     )
 
     if result.get("success"):
-        return JSONResponse(result, status_code=200)
+        # The in-place update service doesn't echo the id; clients (and the old
+        # delete + recreate response) rely on a top-level ``id``.
+        return JSONResponse({**result, "id": filter_id}, status_code=200)
     return _error_response(result)
 
 

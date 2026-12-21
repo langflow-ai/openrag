@@ -277,12 +277,14 @@ export function parseRealtimeChunk(
   }
 
   if (type === "response.output_item.done" && item?.type === "function_call") {
-    const functionCall = calls.find(
-      (fc) =>
-        fc.id === item.id ||
-        fc.name === item.tool_name ||
-        fc.name === item.name,
-    );
+    const functionCall =
+      calls.find((fc) => fc.id === item.id) ||
+      calls.find(
+        (fc) =>
+          fc.status === "pending" &&
+          (fc.name === item.tool_name || fc.name === item.name),
+      ) ||
+      calls.find((fc) => fc.name === item.tool_name || fc.name === item.name);
     if (functionCall) {
       functionCall.status = item.status === "completed" ? "completed" : "error";
       functionCall.id = item.id as string;
@@ -307,15 +309,16 @@ export function parseRealtimeChunk(
     item.type.includes("_call") &&
     item.type !== "function_call"
   ) {
-    const functionCall = calls.find(
-      (fc) =>
-        fc.id === item.id ||
-        fc.name === item.tool_name ||
-        fc.name === item.name ||
-        fc.name === item.type ||
-        fc.name.includes((item.type as string).replace("_call", "")) ||
-        (item.type as string).includes(fc.name),
-    );
+    const matchesByName = (fc: FunctionCall) =>
+      fc.name === item.tool_name ||
+      fc.name === item.name ||
+      fc.name === item.type ||
+      fc.name.includes((item.type as string).replace("_call", "")) ||
+      (item.type as string).includes(fc.name);
+    const functionCall =
+      calls.find((fc) => fc.id === item.id) ||
+      calls.find((fc) => fc.status === "pending" && matchesByName(fc)) ||
+      calls.find(matchesByName);
     if (functionCall) {
       functionCall.arguments = (item.inputs ||
         functionCall.arguments) as Record<string, unknown>;

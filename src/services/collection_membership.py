@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi.responses import JSONResponse
 
@@ -57,6 +57,26 @@ if (!changed) {
     ctx.op = 'noop';
 }
 """
+
+# Takes each label out of the chunk's labels, or leaves the chunk untouched.
+_REMOVE_LABELS_SCRIPT = """
+if (ctx._source.labels == null) {
+    ctx.op = 'noop';
+    return;
+}
+if (!(ctx._source.labels instanceof List)) {
+    def existing = ctx._source.labels;
+    ctx._source.labels = new ArrayList();
+    ctx._source.labels.add(existing);
+}
+// removeIf rather than remove: Painless resolves List.remove by arity, as
+// remove(int index).
+if (!ctx._source.labels.removeIf(label -> params.labels.contains(label))) {
+    ctx.op = 'noop';
+}
+"""
+
+FILTER_DOCUMENT_ACTIONS = ("add", "remove")
 
 
 def collection_label(filter_id: str) -> str:
@@ -108,43 +128,76 @@ async def validate_ingest_filter_ids(
         )
 
     for filter_id in filter_ids:
-        result = await knowledge_filter_service.get_knowledge_filter(
-            filter_id, user_id=user.user_id, jwt_token=user.jwt_token
+        rejection = await check_filter_accepts_members(
+            filter_id, user=user, knowledge_filter_service=knowledge_filter_service
         )
-        if not result.get("success"):
-            return JSONResponse(
-                {"error": f"Knowledge filter {filter_id} not found", "filter_id": filter_id},
-                status_code=404,
-            )
-        scoped_by = filter_scope(result.get("filter") or {})
-        if scoped_by:
-            return JSONResponse(
-                {
-                    "error": (
-                        f"Knowledge filter {filter_id} is also scoped by "
-                        f"{', '.join(scoped_by)}. Documents can only be added to a "
-                        "filter that has no other conditions."
-                    ),
-                    "filter_id": filter_id,
-                    "scoped_by": scoped_by,
-                },
-                status_code=400,
-            )
+        if rejection is not None:
+            return rejection
     return None
 
 
-def filter_scope(filter_doc: dict) -> list[str]:
+async def check_filter_accepts_members(
+    filter_id: str,
+    *,
+    user,
+    knowledge_filter_service,
+    adding: bool = True,
+) -> JSONResponse | None:
+    """Reject a filter the caller can't see (404), or can't add members to (400).
+
+    The lookup is DLS-scoped, so a filter the caller can't see is reported as
+    not found. When ``adding``, a filter scoped by anything besides membership
+    is rejected: search ANDs conditions, so new members would not come back.
+    The caller's ``kf:edit:own`` permission is checked separately.
+    """
+    result = await knowledge_filter_service.get_knowledge_filter(
+        filter_id, user_id=user.user_id, jwt_token=user.jwt_token
+    )
+    if not result.get("success"):
+        return JSONResponse(
+            {"error": f"Knowledge filter {filter_id} not found", "filter_id": filter_id},
+            status_code=404,
+        )
+    if not adding:
+        return None
+    scoped_by = filter_scope(result.get("filter") or {}, own_label=collection_label(filter_id))
+    if scoped_by:
+        return JSONResponse(
+            {
+                "error": (
+                    f"Knowledge filter {filter_id} is also scoped by "
+                    f"{', '.join(scoped_by)}. Documents can only be added to a "
+                    "filter that has no other conditions."
+                ),
+                "filter_id": filter_id,
+                "scoped_by": scoped_by,
+            },
+            status_code=400,
+        )
+    return None
+
+
+def filter_scope(filter_doc: dict, own_label: str | None = None) -> list[str]:
     """The conditions, other than membership, that narrow what a filter matches.
 
     Search requires a document to match every condition, so a member must also
-    fall inside this scope to be returned. Ingest rejects filters that have one
-    rather than adding members the filter would not return.
+    fall inside this scope to be returned. Adding members is rejected for a
+    filter that has one, rather than adding members it would not return.
+
+    ``labels`` counts as scope when it holds anything besides ``"*"`` and
+    ``own_label`` (the filter's own ``collection:<id>``). Search ORs the values
+    of one dimension, so adding the collection label next to another label
+    would widen the filter to everything carrying that label.
     """
     from api.v1._filter_resolution import _strip_wildcards
 
     filters = _query_data(filter_doc).get("filters")
-    concrete = _strip_wildcards(filters if isinstance(filters, dict) else None)
-    return sorted(key for key in concrete if key != LABELS_FIELD)
+    filters = filters if isinstance(filters, dict) else {}
+    scoped = {key for key in _strip_wildcards(filters) if key != LABELS_FIELD}
+    labels = filters.get(LABELS_FIELD)
+    if isinstance(labels, list) and any(value not in ("*", own_label) for value in labels):
+        scoped.add(LABELS_FIELD)
+    return sorted(scoped)
 
 
 def build_own_document_chunks_query(document_id: str, user_id: str | None) -> dict:
@@ -153,34 +206,53 @@ def build_own_document_chunks_query(document_id: str, user_id: str | None) -> di
     For the anonymous (no-auth) user, chunks indexed without an owner count as
     theirs too.
     """
-    from utils.opensearch_queries import build_owner_or_shared_filter
-
-    owner_clause: dict
-    if user_id in _ANONYMOUS_USER_IDS:
-        owner_clause = build_owner_or_shared_filter("anonymous")
-    else:
-        owner_clause = {"term": {"owner": user_id}}
     return {
         "bool": {
             "filter": [
                 {"term": {"document_id": document_id}},
-                owner_clause,
+                _owner_clause(user_id),
             ]
         }
     }
 
 
-def _own_filename_query(filename: str, user_id: str | None) -> dict:
-    """Chunks indexed under ``filename`` (or one of its aliases) owned by ``user_id``."""
-    from utils.file_utils import get_filename_aliases
+def _owner_clause(user_id: str | None) -> dict:
     from utils.opensearch_queries import build_owner_or_shared_filter
 
     if user_id in _ANONYMOUS_USER_IDS:
-        owner_clause = build_owner_or_shared_filter("anonymous")
-    else:
-        owner_clause = {"term": {"owner": user_id}}
+        return build_owner_or_shared_filter("anonymous")
+    return {"term": {"owner": user_id}}
+
+
+def _own_filename_query(filename: str, user_id: str | None) -> dict:
+    """Chunks indexed under ``filename`` (or one of its aliases) owned by ``user_id``."""
+    from utils.file_utils import get_filename_aliases
+
     names = get_filename_aliases(filename) or [filename]
-    return {"bool": {"filter": [{"terms": {"filename": names}}, owner_clause]}}
+    return {"bool": {"filter": [{"terms": {"filename": names}}, _owner_clause(user_id)]}}
+
+
+def _own_document_or_filename_query(identifier: str, user_id: str | None) -> dict:
+    """Chunks owned by ``user_id`` whose document ID or filename is ``identifier``."""
+    from utils.file_utils import get_filename_aliases
+
+    names = get_filename_aliases(identifier) or [identifier]
+    return {
+        "bool": {
+            "filter": [
+                {
+                    "bool": {
+                        "should": [
+                            {"term": {"document_id": identifier}},
+                            {"terms": {"filename": names}},
+                        ],
+                        "minimum_should_match": 1,
+                    }
+                },
+                _owner_clause(user_id),
+            ]
+        }
+    }
 
 
 async def carry_over_memberships(file_task: FileTask, filename: str, user_id: str | None) -> None:
@@ -328,12 +400,21 @@ def _with_collection_condition(query_data: dict, label: str) -> dict | None:
     return {**query_data, "filters": {**filters, LABELS_FIELD: [*concrete, label]}}
 
 
-async def _ensure_filter_condition(os_client, filter_id: str) -> None:
+async def _ensure_filter_condition(
+    os_client, filter_id: str
+) -> Literal["missing", "scoped", "present", "written"]:
     """Add ``labels: [collection:<id>]`` to the filter if it isn't there yet.
 
     Reads the current filter and writes back with its sequence number, so an
     edit made since the read is never overwritten: on a conflict it reloads
-    and merges again.
+    and merges again. Returns ``"missing"`` if the filter no longer exists,
+    ``"present"`` if it already had the condition, or ``"written"``.
+
+    Every version read is checked against ``filter_scope``: a filter edited
+    since the caller's own check to add another condition returns
+    ``"scoped"`` and is left unchanged. Merging the collection label next to,
+    say, ``labels: ["important"]`` would widen it to everything labeled
+    ``important``.
     """
     label = collection_label(filter_id)
     for attempt in range(1, _MAX_WRITE_ATTEMPTS + 1):
@@ -343,10 +424,19 @@ async def _ensure_filter_condition(os_client, filter_id: str) -> None:
                 "Knowledge filter no longer exists; skipping collection condition",
                 filter_id=filter_id,
             )
-            return
-        updated = _with_collection_condition(_query_data(hit.get("_source") or {}), label)
+            return "missing"
+        source = hit.get("_source") or {}
+        scoped_by = filter_scope(source, own_label=label)
+        if scoped_by:
+            logger.warning(
+                "Knowledge filter gained other conditions; skipping collection condition",
+                filter_id=filter_id,
+                scoped_by=scoped_by,
+            )
+            return "scoped"
+        updated = _with_collection_condition(_query_data(source), label)
         if updated is None:
-            return
+            return "present"
         try:
             await os_client.update(
                 index=KNOWLEDGE_FILTERS_INDEX,
@@ -366,7 +456,78 @@ async def _ensure_filter_condition(os_client, filter_id: str) -> None:
                 continue
             raise
         logger.info("Added collection condition to knowledge filter", filter_id=filter_id)
-        return
+        return "written"
+    raise AssertionError("unreachable: the last attempt returns or raises")
+
+
+class ChunkLabelError(RuntimeError):
+    """A label write that didn't finish. ``changed`` chunks were written first."""
+
+    def __init__(self, message: str, *, matched: int, changed: int):
+        super().__init__(message)
+        self.matched = matched
+        self.changed = changed
+
+
+async def _update_chunk_labels(
+    os_client, index_name: str, query: dict, script: str, labels: list[str]
+) -> tuple[int, int]:
+    """Run a labels script over the chunks ``query`` matches, retrying conflicts.
+
+    ``conflicts="proceed"`` lets OpenSearch finish the pass when a chunk changes
+    under it, but those chunks are left unchanged; the scripts are idempotent,
+    so rerunning picks them up. Returns ``(matched, changed)``: the chunks the
+    query matched on the first pass and the chunks changed over all passes.
+    Raises ``ChunkLabelError``, with the counts so far, on a reported failure
+    or if chunks are still conflicted after the last attempt.
+    """
+    matched: int | None = None
+    changed = 0
+    conflicts = 0
+    for attempt in range(1, _MAX_WRITE_ATTEMPTS + 1):
+        try:
+            response = await os_client.update_by_query(
+                index=index_name,
+                body={
+                    "query": query,
+                    "script": {
+                        "lang": "painless",
+                        "source": script,
+                        "params": {"labels": labels},
+                    },
+                },
+                refresh=True,
+                conflicts="proceed",
+            )
+        except Exception as e:
+            # Keep what earlier passes wrote: the caller may need to act on it.
+            raise ChunkLabelError(
+                f"update_by_query failed: {e}", matched=matched or 0, changed=changed
+            ) from e
+        response = response if isinstance(response, dict) else {}
+        failures = response.get("failures") or []
+        conflicts = response.get("version_conflicts") or 0
+        if matched is None:
+            matched = response.get("total") or 0
+        changed += response.get("updated") or 0
+        if failures:
+            raise ChunkLabelError(
+                f"update_by_query reported {len(failures)} failure(s)",
+                matched=matched,
+                changed=changed,
+            )
+        if not matched or not conflicts:
+            return matched, changed
+        logger.debug(
+            "Collection label write hit version conflicts; retrying",
+            version_conflicts=conflicts,
+            attempt=attempt,
+        )
+    raise ChunkLabelError(
+        f"{conflicts} chunk(s) still conflicted after {_MAX_WRITE_ATTEMPTS} attempts",
+        matched=matched or 0,
+        changed=changed,
+    )
 
 
 async def _label_document_chunks(
@@ -374,45 +535,20 @@ async def _label_document_chunks(
 ) -> None:
     """Add ``labels`` to the caller's chunks of a document, retrying conflicts.
 
-    ``conflicts="proceed"`` lets OpenSearch finish the pass when a chunk changes
-    under it, but those chunks are left unlabeled; the script is idempotent, so
-    rerunning it picks them up. Raises if any chunk is still unlabeled after the
-    last attempt.
+    Raises if any chunk is still unlabeled after the last attempt, or if the
+    caller owns no chunks of the document.
     """
-    for attempt in range(1, _MAX_WRITE_ATTEMPTS + 1):
-        response = await os_client.update_by_query(
-            index=index_name,
-            body={
-                "query": build_own_document_chunks_query(document_id, user_id),
-                "script": {
-                    "lang": "painless",
-                    "source": _ADD_LABELS_SCRIPT,
-                    "params": {"labels": labels},
-                },
-            },
-            refresh=True,
-            conflicts="proceed",
-        )
-        response = response if isinstance(response, dict) else {}
-        failures = response.get("failures") or []
-        conflicts = response.get("version_conflicts") or 0
-        if failures:
-            raise RuntimeError(f"update_by_query reported {len(failures)} failure(s)")
-        if not response.get("total"):
-            # The content is indexed, but not as the caller's own document
-            # (another user's, shared, or sample data), so nothing joined.
-            raise RuntimeError("No chunks of the document are owned by the caller")
-        if not conflicts:
-            return
-        logger.debug(
-            "Collection label write hit version conflicts; retrying",
-            document_id=document_id,
-            version_conflicts=conflicts,
-            attempt=attempt,
-        )
-    raise RuntimeError(
-        f"{conflicts} chunk(s) still conflicted after {_MAX_WRITE_ATTEMPTS} attempts"
+    matched, _ = await _update_chunk_labels(
+        os_client,
+        index_name,
+        build_own_document_chunks_query(document_id, user_id),
+        _ADD_LABELS_SCRIPT,
+        labels,
     )
+    if not matched:
+        # The content is indexed, but not as the caller's own document
+        # (another user's, shared, or sample data), so nothing joined.
+        raise RuntimeError("No chunks of the document are owned by the caller")
 
 
 async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) -> None:
@@ -536,7 +672,8 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
     failed_conditions: set[str] = set()
     for filter_id in labeled_filters:
         try:
-            await _ensure_filter_condition(os_client, filter_id)
+            if await _ensure_filter_condition(os_client, filter_id) == "scoped":
+                failed_conditions.add(filter_id)
         except Exception as e:
             failed_conditions.add(filter_id)
             logger.error(
@@ -562,3 +699,118 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
             invalidate_corpus_caches()
         except Exception:
             pass
+
+
+class CollectionConditionError(RuntimeError):
+    """Documents were added, but the filter's ``labels`` condition wasn't written.
+
+    ``result`` holds the per-document outcome. Running the same request again
+    is safe and finishes the job.
+    """
+
+    def __init__(self, filter_id: str, result: dict[str, list[str]]):
+        super().__init__(f"Failed to add the collection condition to filter {filter_id}")
+        self.filter_id = filter_id
+        self.result = result
+
+
+async def update_filter_documents(
+    filter_id: str, action: str, documents: Iterable[str], user_id: str | None
+) -> dict[str, list[str]]:
+    """Add documents to a filter, or remove them, by document ID or filename.
+
+    Only the caller's own chunks change. Access to the filter is checked by the
+    caller of this function. Each entry lands in one list of the result:
+
+    * ``updated``: at least one chunk changed.
+    * ``unchanged``: matched, but already in the requested state (a repeated
+      add, or a remove of a document that isn't a member).
+    * ``not_found``: none of the caller's chunks match.
+    * ``failed``: the write errored or stayed conflicted; retrying is safe.
+
+    Adding writes the filter's ``labels`` condition once a document joins.
+    Removing leaves the condition in place, so a filter whose last member is
+    removed matches nothing rather than every document. Raises
+    ``CollectionConditionError`` if the condition can't be written.
+    """
+    if action not in FILTER_DOCUMENT_ACTIONS:
+        raise ValueError(f"Unknown action {action!r}")
+
+    from config.settings import clients, get_index_name
+
+    os_client = clients.opensearch
+    if os_client is None:
+        raise RuntimeError("OpenSearch client unavailable")
+    index_name = get_index_name()
+    script = _ADD_LABELS_SCRIPT if action == "add" else _REMOVE_LABELS_SCRIPT
+    labels = [collection_label(filter_id)]
+
+    result: dict[str, list[str]] = {"updated": [], "unchanged": [], "not_found": [], "failed": []}
+    # Whether any chunk carries the label now (so the filter needs its
+    # condition), and whether any chunk may have changed (so caches are stale).
+    joined = False
+    wrote = False
+    for identifier in normalize_filter_ids(list(documents)):
+        try:
+            matched, changed = await _update_chunk_labels(
+                os_client,
+                index_name,
+                _own_document_or_filename_query(identifier, user_id),
+                script,
+                labels,
+            )
+        except Exception as e:
+            logger.error(
+                "Failed to update filter membership",
+                filter_id=filter_id,
+                action=action,
+                document=identifier,
+                error=str(e),
+            )
+            result["failed"].append(identifier)
+            # Some chunks may have been written before the error. Only a
+            # known partial write counts as joined: writing the condition for
+            # nothing would turn an unscoped filter into an empty collection.
+            partial = e.changed if isinstance(e, ChunkLabelError) else 0
+            joined = joined or partial > 0
+            wrote = True
+            continue
+        if not matched:
+            result["not_found"].append(identifier)
+        elif changed:
+            result["updated"].append(identifier)
+            wrote = True
+        else:
+            result["unchanged"].append(identifier)
+        joined = joined or bool(matched)
+
+    try:
+        if action == "add" and joined:
+            # Also on a repeated add: it repairs a condition an earlier call
+            # failed to write. A no-op when the condition is already there.
+            try:
+                condition = await _ensure_filter_condition(os_client, filter_id)
+            except Exception as e:
+                logger.error(
+                    "Failed to add collection condition to knowledge filter",
+                    filter_id=filter_id,
+                    error=str(e),
+                )
+                raise CollectionConditionError(filter_id, result) from e
+            # A repaired condition changes what the filter matches.
+            wrote = wrote or condition == "written"
+            if condition in ("missing", "scoped"):
+                # Since the access check it was deleted (or is mid-PUT, which
+                # deletes and recreates it, so it may come back without the
+                # condition), or it gained another condition. A retry gets a
+                # clear 404 or 400, or finishes the job.
+                raise CollectionConditionError(filter_id, result)
+    finally:
+        if wrote:
+            try:
+                from services.search_cache import invalidate_corpus_caches
+
+                invalidate_corpus_caches()
+            except Exception:
+                pass
+    return result

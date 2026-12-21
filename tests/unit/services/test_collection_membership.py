@@ -111,6 +111,37 @@ async def test_validate_rejects_a_filter_with_another_scope_with_400(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "labels", [["important"], ["*", "important"], ["collection:f1", "collection:other"]]
+)
+async def test_validate_rejects_a_filter_with_other_labels_with_400(monkeypatch, labels):
+    # Search ORs the values of one dimension, so adding collection:f1 next to
+    # another label would widen the filter to everything carrying that label.
+    _allow(monkeypatch, True)
+    service = _FilterService({"f1"}, {"f1": json.dumps({"filters": {"labels": labels}})})
+
+    result = await validate_ingest_filter_ids(
+        ["f1"], request=Mock(), user=USER, rbac=Mock(), knowledge_filter_service=service
+    )
+
+    assert result.status_code == 400
+    assert json.loads(result.body)["scoped_by"] == ["labels"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("labels", [["*"], [], ["collection:f1"], ["*", "collection:f1"]])
+async def test_validate_accepts_wildcard_or_own_labels(monkeypatch, labels):
+    _allow(monkeypatch, True)
+    service = _FilterService({"f1"}, {"f1": json.dumps({"filters": {"labels": labels}})})
+
+    result = await validate_ingest_filter_ids(
+        ["f1"], request=Mock(), user=USER, rbac=Mock(), knowledge_filter_service=service
+    )
+
+    assert result is None
+
+
+@pytest.mark.asyncio
 async def test_validate_accepts_a_filter_scoped_only_by_membership(monkeypatch):
     _allow(monkeypatch, True)
     service = _FilterService(
@@ -665,15 +696,30 @@ def test_anonymous_user_also_owns_ownerless_chunks():
 @pytest.mark.asyncio
 async def test_wildcard_label_is_replaced_by_the_collection_label(monkeypatch):
     fake = _FakeOpenSearch(
-        {"f1": {"query_data": _query_data({"data_sources": ["*"], "labels": ["*", "team:a"]})}}
+        {"f1": {"query_data": _query_data({"data_sources": ["*"], "labels": ["*"]})}}
     )
     _install(monkeypatch, fake)
 
     await apply_collection_labels(_task(_file("a", TaskStatus.COMPLETED)), "user-1")
 
     saved = json.loads(fake.filters["f1"]["query_data"])
-    assert saved["filters"]["labels"] == ["team:a", "collection:f1"]
-    assert _strip_wildcards(saved["filters"])["labels"] == ["team:a", "collection:f1"]
+    assert saved["filters"]["labels"] == ["collection:f1"]
+    assert _strip_wildcards(saved["filters"])["labels"] == ["collection:f1"]
+
+
+@pytest.mark.asyncio
+async def test_wildcard_next_to_another_label_is_left_alone(monkeypatch):
+    # Dropping "*" would leave ["team:a", "collection:f1"], which matches
+    # everything labeled team:a, not only members.
+    original = _query_data({"data_sources": ["*"], "labels": ["*", "team:a"]})
+    fake = _FakeOpenSearch({"f1": {"query_data": original}})
+    _install(monkeypatch, fake)
+    ft = _file("a", TaskStatus.COMPLETED)
+
+    await apply_collection_labels(_task(ft), "user-1")
+
+    assert fake.filters["f1"]["query_data"] == original
+    assert "collection_warning" in ft.result
 
 
 @pytest.mark.asyncio
@@ -751,6 +797,22 @@ async def test_failed_condition_write_leaves_file_retryable_until_it_succeeds(mo
     assert fake.filters["f1"]["name"] == "new"
     assert saved["limit"] == 25
     assert saved["filters"]["labels"] == ["collection:f1"]
+
+
+@pytest.mark.asyncio
+async def test_filter_scoped_while_the_task_ran_gets_no_condition(monkeypatch):
+    # Edited after the request was accepted: merging the collection label next
+    # to "important" would widen the filter to everything labeled "important".
+    scoped = json.dumps({"filters": {"labels": ["important"]}})
+    fake = _FakeOpenSearch({"f1": {"query_data": scoped}})
+    _install(monkeypatch, fake)
+    ft = _file("a", TaskStatus.COMPLETED, document_id="doc-a")
+
+    await apply_collection_labels(_task(ft), "user-1")
+
+    assert fake.filter_updates == []
+    assert not ft.collection_labels_applied
+    assert "collection_warning" in ft.result
 
 
 # --- task completion order ---------------------------------------------------
@@ -993,8 +1055,9 @@ def _update_service(existing_filters: dict):
         }
     )
     service.delete_knowledge_filter = AsyncMock(return_value={"success": True})
-    service.create_knowledge_filter = AsyncMock(
-        side_effect=lambda doc, **_: {"success": True, "filter": doc}
+    service.create_knowledge_filter = AsyncMock(return_value={"success": True})
+    service.update_knowledge_filter = AsyncMock(
+        side_effect=lambda fid, updates, **_: {"success": True, "filter": updates}
     )
     return service
 
@@ -1010,7 +1073,10 @@ async def _update(service, query_data):
         user=USER,
     )
     assert response.status_code == 200
-    saved = service.create_knowledge_filter.await_args.args[0]
+    # Edits must update in place, never delete + recreate.
+    service.delete_knowledge_filter.assert_not_awaited()
+    service.create_knowledge_filter.assert_not_awaited()
+    saved = service.update_knowledge_filter.await_args.args[1]
     return json.loads(saved["query_data"])["filters"]
 
 
@@ -1047,3 +1113,132 @@ async def test_update_without_query_data_keeps_the_saved_membership():
     filters = await _update(service, None)
 
     assert filters["labels"] == ["collection:f1"]
+
+
+@pytest.mark.asyncio
+async def test_failed_update_does_not_delete_the_filter():
+    service = _update_service({"data_sources": ["*"]})
+    service.update_knowledge_filter = AsyncMock(return_value={"success": False, "error": "boom"})
+    from api.knowledge_filter import UpdateFilterBody, update_knowledge_filter
+
+    response = await update_knowledge_filter(
+        "f1",
+        UpdateFilterBody(name="Renamed"),
+        knowledge_filter_service=service,
+        session_manager=MagicMock(),
+        user=USER,
+    )
+
+    assert response.status_code != 200
+    service.delete_knowledge_filter.assert_not_awaited()
+
+
+def test_normalization_keeps_document_and_web_source_id_scopes():
+    from api.knowledge_filter import normalize_query_data
+
+    data = {"filters": {"document_ids": ["d1"], "web_source_ids": ["w1"]}}
+
+    filters = json.loads(normalize_query_data(data))["filters"]
+
+    assert filters["document_ids"] == ["d1"]
+    assert filters["web_source_ids"] == ["w1"]
+
+
+@pytest.mark.asyncio
+async def test_update_without_id_scopes_keeps_the_saved_ones():
+    service = _update_service({"document_ids": ["d1"], "web_source_ids": ["w1"]})
+
+    filters = await _update(service, {"filters": {"owners": ["alice"]}})
+
+    assert filters["document_ids"] == ["d1"]
+    assert filters["web_source_ids"] == ["w1"]
+    assert filters["owners"] == ["alice"]
+
+
+@pytest.mark.asyncio
+async def test_update_with_explicit_empty_id_scopes_clears_them():
+    service = _update_service({"document_ids": ["d1"]})
+
+    filters = await _update(service, {"filters": {"document_ids": []}})
+
+    assert "document_ids" not in filters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["internal", "v1"])
+async def test_update_response_keeps_the_top_level_id(route):
+    service = _update_service({"data_sources": ["*"]})
+    from api.knowledge_filter import UpdateFilterBody
+
+    body = UpdateFilterBody(name="Renamed")
+    if route == "internal":
+        from api.knowledge_filter import update_knowledge_filter as handler
+    else:
+        from api.v1.knowledge_filters import update_endpoint as handler
+
+    response = await handler(
+        "f1", body, knowledge_filter_service=service, session_manager=MagicMock(), user=USER
+    )
+
+    assert response.status_code == 200
+    assert json.loads(response.body)["id"] == "f1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["internal", "v1"])
+async def test_update_keeps_the_id_when_only_the_readback_failed(route, monkeypatch):
+    from services.knowledge_filter_service import KnowledgeFilterService
+
+    service = KnowledgeFilterService(MagicMock())
+    existing = {"id": "f1", "name": "Legal", "description": "", "query_data": "{}", "owner": "u"}
+    reads = [{"success": True, "filter": existing}, {"success": True, "filter": existing}]
+    reads.append({"success": False, "error": "boom"})
+
+    async def fake_get(*_a, **_k):
+        return reads.pop(0)
+
+    client = MagicMock()
+    client.update = AsyncMock(return_value={"result": "updated"})
+    client.indices.refresh = AsyncMock()
+    monkeypatch.setattr(service, "get_knowledge_filter", fake_get)
+    monkeypatch.setattr(service, "_write_client", lambda *_a, **_k: client)
+
+    from api.knowledge_filter import UpdateFilterBody
+
+    if route == "internal":
+        from api.knowledge_filter import update_knowledge_filter as handler
+    else:
+        from api.v1.knowledge_filters import update_endpoint as handler
+
+    response = await handler(
+        "f1",
+        UpdateFilterBody(name="Renamed"),
+        knowledge_filter_service=service,
+        session_manager=MagicMock(),
+        user=USER,
+    )
+
+    payload = json.loads(response.body)
+    assert response.status_code == 200
+    assert payload["id"] == "f1"
+    assert payload["filter"]["name"] == "Renamed"
+
+
+@pytest.mark.asyncio
+async def test_update_write_errors_keep_their_status_and_have_no_id():
+    service = _update_service({"data_sources": ["*"]})
+    service.update_knowledge_filter = AsyncMock(
+        return_value={"success": False, "error": "Failed to update knowledge filter"}
+    )
+    from api.knowledge_filter import UpdateFilterBody, update_knowledge_filter
+
+    response = await update_knowledge_filter(
+        "f1",
+        UpdateFilterBody(name="Renamed"),
+        knowledge_filter_service=service,
+        session_manager=MagicMock(),
+        user=USER,
+    )
+
+    assert response.status_code == 500
+    assert "id" not in json.loads(response.body)
