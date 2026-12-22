@@ -84,7 +84,9 @@
     "source-map-js": "^1.2.2",
     "tinypool": "2.2.0",
     "parse5": "8.1.1",
-    "hast-util-raw": "9.2.2"
+    "hast-util-raw": "9.2.2",
+    "domutils": "^4.1.2",
+    "renderkid": { "css-select": "^5.1.0", "htmlparser2": "^8.0.2" }
   },
   "browserslist": {
     "production": [
