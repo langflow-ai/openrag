@@ -187,6 +187,10 @@ async def record_outcomes(upload_task: UploadTask) -> None:
                     # no document exists to label.
                     await repo.mark_abandoned(intent_id, "The file no longer exists at the source")
                 elif ft.status in (TaskStatus.COMPLETED, TaskStatus.SKIPPED):
+                    if ft.collection_index_unavailable:
+                        # OpenSearch, not the file, was the problem: stay
+                        # pending without using up an attempt.
+                        continue
                     await repo.record_attempt(intent_id, _warning(ft))
             await session.commit()
     except Exception as exc:  # noqa: BLE001
@@ -347,7 +351,7 @@ async def reconcile_pending(
         else:
             by_user.setdefault(row.user_id, []).append((row, file_task))
 
-    results: list[tuple[str, bool, str | None]] = []
+    results: list[tuple[str, bool, str | None, bool]] = []
     for owner, entries in by_user.items():
         try:
             await apply_labels_to_files(
@@ -363,14 +367,21 @@ async def reconcile_pending(
             summary.errors.append(str(exc))
         for row, file_task in entries:
             applied = file_task.collection_labels_applied
-            results.append((row.id, applied, None if applied else _warning(file_task)))
+            results.append(
+                (
+                    row.id,
+                    applied,
+                    None if applied else _warning(file_task),
+                    file_task.collection_index_unavailable,
+                )
+            )
 
     from config.settings import get_membership_max_attempts
 
     budget = get_membership_max_attempts()
     # A pass that failed because OpenSearch went away says nothing about the
     # rows, so it must not spend their retry budget.
-    index_down = any(not applied for _, applied, _ in results) and not await _reachable(
+    index_down = any(not applied for _, applied, _, _ in results) and not await _reachable(
         clients.opensearch
     )
     try:
@@ -381,12 +392,12 @@ async def reconcile_pending(
                     intent_id, "The ingest did not record which document it wrote"
                 )
                 summary.abandoned += 1
-            for intent_id, applied, error in results:
+            for intent_id, applied, error, unavailable in results:
                 if applied:
                     await repo.mark_applied(intent_id)
                     summary.applied += 1
                     continue
-                if index_down:
+                if index_down or unavailable:
                     summary.retry_later += 1
                     continue
                 row = await repo.record_attempt(intent_id, error)

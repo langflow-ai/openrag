@@ -76,6 +76,10 @@ class FileTask:
     # (services.collection_membership).
     filter_ids: tuple[str, ...] = ()
     collection_labels_applied: bool = False
+    # The membership pass could not finish because OpenSearch was unreachable
+    # or overloaded. Not a verdict on the file, so it does not count against
+    # the retry budget (services.membership_ledger).
+    collection_index_unavailable: bool = False
     # A replace could not read the filters the old chunks belonged to, so the
     # file may have left them. Reported as collection_warning at completion.
     collection_carry_over_failed: bool = False

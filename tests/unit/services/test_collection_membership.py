@@ -2378,3 +2378,100 @@ async def test_finished_rows_are_pruned_after_the_retention_period(membership_db
 
     assert removed == 1
     assert set(await _rows(membership_db, "t1")) == {"/new", "/pending"}
+
+
+def _outage_errors():
+    from opensearchpy import ConnectionError as OSConnectionError
+    from opensearchpy import ConnectionTimeout, TransportError
+
+    return [
+        OSConnectionError("N/A", "refused", Exception("refused")),
+        ConnectionTimeout("TIMEOUT", "timed out", Exception("timed out")),
+        TransportError(503, "service_unavailable", {}),
+        TransportError(429, "too_many_requests", {}),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", _outage_errors(), ids=lambda e: type(e).__name__ + str(e.status_code)
+)
+async def test_a_failed_write_reports_an_outage_without_using_an_attempt(
+    error, monkeypatch, membership_db
+):
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.update_by_query = AsyncMock(side_effect=error)
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    task = _task(ft)
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+
+    await apply_collection_labels(task, "user-1")
+    await membership_ledger.record_outcomes(task)
+
+    row = (await _rows(membership_db, "t1"))["/a"]
+    assert ft.collection_index_unavailable
+    assert (row.state, row.attempt_count) == ("pending", 0)
+
+
+@pytest.mark.asyncio
+async def test_an_error_that_is_not_an_outage_still_counts(monkeypatch, membership_db):
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.update_by_query = AsyncMock(side_effect=RuntimeError("script rejected"))
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    task = _task(ft)
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+
+    await apply_collection_labels(task, "user-1")
+    await membership_ledger.record_outcomes(task)
+
+    row = (await _rows(membership_db, "t1"))["/a"]
+    assert not ft.collection_index_unavailable
+    assert (row.state, row.attempt_count) == ("pending", 1)
+
+
+@pytest.mark.asyncio
+async def test_the_reconciler_keeps_a_row_pending_when_one_call_hits_an_outage(
+    monkeypatch, membership_db
+):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    # The index answers a ping, but the write is refused: not a verdict on the file.
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.update_by_query = AsyncMock(side_effect=_outage_errors()[2])
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    summary = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    row = (await _rows(membership_db, "t1"))["/a"]
+    assert (summary.retry_later, row.state, row.attempt_count) == (1, "pending", 0)
+
+
+@pytest.mark.asyncio
+async def test_a_filter_that_cannot_be_read_during_an_outage_does_not_use_an_attempt(
+    monkeypatch, membership_db
+):
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.get = AsyncMock(side_effect=_outage_errors()[0])
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    task = _task(ft)
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+
+    await apply_collection_labels(task, "user-1")
+    await membership_ledger.record_outcomes(task)
+
+    row = (await _rows(membership_db, "t1"))["/a"]
+    assert (row.state, row.attempt_count) == ("pending", 0)

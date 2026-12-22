@@ -418,6 +418,28 @@ def _skipped_by_filename(file_task: FileTask) -> bool:
     )
 
 
+_UNAVAILABLE_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def _is_unavailable(error: BaseException | None) -> bool:
+    """Whether OpenSearch could not be reached or is shedding load.
+
+    Looks through ``__cause__``, since writes surface as ``ChunkLabelError``.
+    Other failures (a missing document, a rejected script) are not outages.
+    """
+    from opensearchpy import ConnectionError as OpenSearchConnectionError
+
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, OpenSearchConnectionError):
+            return True
+        if getattr(error, "status_code", None) in _UNAVAILABLE_STATUSES:
+            return True
+        error = error.__cause__
+    return False
+
+
 def _warn(file_task: FileTask) -> None:
     result = file_task.result if isinstance(file_task.result, dict) else {}
     result["collection_warning"] = "The document could not be added to its filters."
@@ -709,6 +731,8 @@ async def apply_labels_to_files(
     candidates = [ft for ft in file_tasks if _labelable(ft) or _skipped_by_filename(ft)]
     if not candidates:
         return
+    for file_task in candidates:
+        file_task.collection_index_unavailable = False
 
     from config.settings import clients, get_index_name
 
@@ -716,6 +740,7 @@ async def apply_labels_to_files(
     if os_client is None:
         logger.error("Cannot apply collection labels: OpenSearch client unavailable")
         for file_task in candidates:
+            file_task.collection_index_unavailable = True
             _warn(file_task)
         return
     index_name = get_index_name()
@@ -741,6 +766,7 @@ async def apply_labels_to_files(
                 filename=file_task.filename,
                 error=str(e),
             )
+            file_task.collection_index_unavailable = _is_unavailable(e)
             document_id = None
         if document_id:
             file_task.document_id = document_id
@@ -752,6 +778,7 @@ async def apply_labels_to_files(
 
     filter_docs: dict[str, dict | None] = {}
     unavailable: set[str] = set()
+    outage_filters: set[str] = set()  # of those, the ones that failed on an outage
     for filter_id in {fid for ft in pending for fid in ft.filter_ids}:
         try:
             filter_docs[filter_id] = await _load_filter(os_client, filter_id)
@@ -765,6 +792,8 @@ async def apply_labels_to_files(
             )
             filter_docs[filter_id] = None
             unavailable.add(filter_id)
+            if _is_unavailable(e):
+                outage_filters.add(filter_id)
             continue
         if filter_docs[filter_id] is None:
             logger.warning(
@@ -781,6 +810,9 @@ async def apply_labels_to_files(
         live_ids = [fid for fid in file_task.filter_ids if filter_docs.get(fid) is not None]
         if not live_ids:
             if unavailable.intersection(file_task.filter_ids):
+                file_task.collection_index_unavailable = bool(
+                    outage_filters.intersection(file_task.filter_ids)
+                )
                 _warn(file_task)
             else:
                 file_task.collection_labels_applied = True
@@ -803,6 +835,7 @@ async def apply_labels_to_files(
                 filter_ids=live_ids,
                 error=str(e),
             )
+            file_task.collection_index_unavailable = _is_unavailable(e)
             _warn(file_task)
             continue
         labeled_files.append((file_task, live_ids))
@@ -815,6 +848,8 @@ async def apply_labels_to_files(
                 failed_conditions.add(filter_id)
         except Exception as e:
             failed_conditions.add(filter_id)
+            if _is_unavailable(e):
+                outage_filters.add(filter_id)
             logger.error(
                 "Failed to add collection condition to knowledge filter",
                 filter_id=filter_id,
@@ -825,6 +860,9 @@ async def apply_labels_to_files(
         if failed_conditions.intersection(live_ids) or unavailable.intersection(
             file_task.filter_ids
         ):
+            file_task.collection_index_unavailable = bool(
+                outage_filters.intersection(file_task.filter_ids)
+            )
             _warn(file_task)
             continue
         file_task.collection_labels_applied = True
