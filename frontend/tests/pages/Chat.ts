@@ -636,7 +636,7 @@ export class Chat {
       await this.page.waitForTimeout(1000);
       const currentText = (await responseLocator.textContent()) || "";
 
-      if (/^Thinking\.{0,3}$/.test(currentText.trim())) {
+      if ((await responseLocator.locator(".thinking-dots").count()) > 0) {
         continue;
       }
 

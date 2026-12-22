@@ -117,6 +117,9 @@ def test_looks_like_provider_error_content():
     assert looks_like_provider_error_content("HTTP 429: rate limit")
     assert looks_like_provider_error_content("OpenAI rate limit reached.")
     assert looks_like_provider_error_content("rate limit: too many requests")
+    assert looks_like_provider_error_content(
+        "Error from provider: You have exceeded your rate limit. Please try again later."
+    )
     assert is_generic_upstream_error("An unknown error occurred.")
 
 

@@ -69,7 +69,8 @@ _RATE_LIMIT_PROVIDER_ERROR_CONTENT_RE = re.compile(
     r"(?:\berror\b[:\s]*|\b429\b[:\s]*)rate limit(?:ed)?\b"
     r"|^\s*rate limit(?:ed)?\b"
     r"|\brate limit(?:ed)?\s+(?:exceeded|reached|hit)\b"
-    r"|\brate limit\s*:",
+    r"|\brate limit\s*:"
+    r"|^\s*error from provider:.*\brate limit(?:ed)?\b",
     re.IGNORECASE,
 )
 

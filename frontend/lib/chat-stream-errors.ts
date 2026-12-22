@@ -344,7 +344,7 @@ export function looksLikeProviderErrorContent(text: string): boolean {
     /(?:\berror\b[:\s]*|\b(?:401|403)\b[:\s]*)unauthorized\b|^\s*unauthorized\s*(?:[.!]?\s*$|:)/.test(
       lowered,
     ) ||
-    /(?:\berror\b[:\s]*|\b429\b[:\s]*)rate limit(?:ed)?\b|^\s*rate limit(?:ed)?\b|\brate limit(?:ed)?\s+(?:exceeded|reached|hit)\b|\brate limit\s*:/.test(
+    /(?:\berror\b[:\s]*|\b429\b[:\s]*)rate limit(?:ed)?\b|^\s*rate limit(?:ed)?\b|\brate limit(?:ed)?\s+(?:exceeded|reached|hit)\b|\brate limit\s*:|^\s*error from provider:.*\brate limit(?:ed)?\b/.test(
       lowered,
     ) ||
     /(?:^|\berror\b[:\s]*)permission denied\b/.test(lowered) ||

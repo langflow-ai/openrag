@@ -133,6 +133,12 @@ describe("looksLikeProviderErrorContent", () => {
       looksLikeProviderErrorContent("rate limit: too many requests"),
       true,
     );
+    assert.equal(
+      looksLikeProviderErrorContent(
+        "Error from provider: You have exceeded your rate limit. Please try again later.",
+      ),
+      true,
+    );
   });
 
   it("recognizes error-shaped unauthorized messages", () => {
