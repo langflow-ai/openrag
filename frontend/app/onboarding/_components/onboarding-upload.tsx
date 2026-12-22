@@ -1,5 +1,6 @@
 import { X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
+import { useTranslations } from "next-intl";
 import {
   type ChangeEvent,
   useCallback,
@@ -30,12 +31,7 @@ interface OnboardingUploadProps {
   onComplete: () => void;
 }
 
-const STEP_LIST = [
-  "Uploading your document",
-  "Generating embeddings",
-  "Ingesting document",
-  "Processing your document",
-];
+const STEP_LIST = ["uploadDocument", "generate", "ingest", "process"] as const;
 
 type UploadState = {
   isUploading: boolean;
@@ -151,6 +147,7 @@ function uploadReducer(state: UploadState, action: UploadAction): UploadState {
 }
 
 const OnboardingUpload = ({ onComplete }: OnboardingUploadProps) => {
+  const t = useTranslations("onboarding");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const completeTimeoutRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const didCompleteRef = useRef(false);
@@ -249,7 +246,7 @@ const OnboardingUpload = ({ onComplete }: OnboardingUploadProps) => {
     );
 
     if (failedTask || hasFailedFile) {
-      let errorMessage = "Document ingestion failed. Please try again.";
+      let errorMessage = t("documentFailed");
       if (matchingTask.error) {
         errorMessage = matchingTask.error;
       } else {
@@ -300,7 +297,7 @@ const OnboardingUpload = ({ onComplete }: OnboardingUploadProps) => {
         createFilterMutation
           .mutateAsync({
             name: displayName,
-            description: `Filter for ${filename}`,
+            description: t("filter", { filename }),
             queryData: queryData,
           })
           .then(async (result) => {
@@ -328,6 +325,7 @@ const OnboardingUpload = ({ onComplete }: OnboardingUploadProps) => {
       }
     }
   }, [
+    t,
     tasks,
     currentStep,
     refetchNudges,
@@ -411,7 +409,7 @@ const OnboardingUpload = ({ onComplete }: OnboardingUploadProps) => {
       }, 1500);
     } catch (uploadError) {
       const errorMessage =
-        uploadError instanceof Error ? uploadError.message : "Upload failed";
+        uploadError instanceof Error ? uploadError.message : t("uploadFailed");
       console.error("Upload failed", errorMessage);
       dispatch({ type: "upload_failed", error: errorMessage });
 
@@ -426,7 +424,7 @@ const OnboardingUpload = ({ onComplete }: OnboardingUploadProps) => {
       }
 
       // Show error toast notification
-      toast.error("Document upload failed", {
+      toast.error(t("uploadError"), {
         description: errorMessage,
         duration: 5000,
       });
@@ -490,11 +488,12 @@ const OnboardingUpload = ({ onComplete }: OnboardingUploadProps) => {
               onClick={handleUploadClick}
               disabled={isUploading}
             >
-              <div>{isUploading ? "Uploading..." : "Add a document"}</div>
+              <div>{isUploading ? t("uploading") : t("addDocument")}</div>
             </Button>
             <input
               ref={fileInputRef}
               type="file"
+              aria-label={t("addDocument")}
               onChange={handleFileChange}
               className="hidden"
               accept={SUPPORTED_EXTENSIONS.join(",")}
@@ -511,7 +510,7 @@ const OnboardingUpload = ({ onComplete }: OnboardingUploadProps) => {
               currentStep={currentStep}
               setCurrentStep={(step) => dispatch({ type: "set_step", step })}
               isCompleted={false}
-              steps={STEP_LIST}
+              steps={STEP_LIST.map((key) => t(key))}
             />
           </motion.div>
         )}

@@ -1,3 +1,4 @@
+import { useFormatter, useTranslations } from "next-intl";
 import { useEffect, useRef } from "react";
 import type { CatalogCredentialField } from "@/components/models/catalog-models";
 import { secretsToReenter } from "@/components/models/provider-credentials";
@@ -26,6 +27,8 @@ export function useOnboardingCompletionBlocker({
   fields: CatalogCredentialField[];
   onCompletionBlockerChange?: (blocker: string | null) => void;
 }): string[] {
+  const t = useTranslations("onboarding");
+  const format = useFormatter();
   const reenterKeys = secretsToReenter(
     credentials,
     savedSecrets,
@@ -38,7 +41,7 @@ export function useOnboardingCompletionBlocker({
   // A string, so the effect below re-runs only when the reason changes.
   const completionBlocker =
     reenterLabels.length > 0
-      ? `Enter ${reenterLabels.join(", ")} again: the endpoint or TLS setting changed.`
+      ? t("reenter", { fields: format.list(reenterLabels, "fields") })
       : null;
   const onCompletionBlockerChangeRef = useRef(onCompletionBlockerChange);
   onCompletionBlockerChangeRef.current = onCompletionBlockerChange;

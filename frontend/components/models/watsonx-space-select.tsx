@@ -1,6 +1,7 @@
 "use client";
 
 import { Check, ChevronsUpDown, Plus, RefreshCw, X } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { useEffect, useId, useReducer, useState } from "react";
 import { LabelWrapper } from "@/components/label-wrapper";
 import { Button } from "@/components/ui/button";
@@ -86,6 +87,8 @@ export function WatsonxSpaceSelect({
   helperText,
   idPrefix,
 }: WatsonxSpaceSelectProps) {
+  const t = useTranslations("models");
+  const common = useTranslations("common");
   const generatedId = useId();
   const id = `${idPrefix}-space-${generatedId.replaceAll(":", "")}`;
   const [state, dispatch] = useReducer(reduceSpaceSelect, initialState);
@@ -145,7 +148,7 @@ export function WatsonxSpaceSelect({
           error?: string;
         };
         if (response.status < 200 || response.status >= 300) {
-          throw new Error(result.error || "Could not load deployment spaces");
+          throw new Error(result.error || t("loadError"));
         }
         dispatch({ type: "loaded", spaces: result.spaces ?? [] });
       } catch (requestError) {
@@ -155,7 +158,7 @@ export function WatsonxSpaceSelect({
           error:
             requestError instanceof Error
               ? requestError.message
-              : "Could not load deployment spaces",
+              : t("loadError"),
         });
       }
     }, 350);
@@ -165,6 +168,7 @@ export function WatsonxSpaceSelect({
       controller.abort();
     };
   }, [
+    t,
     apiBase,
     username,
     apiKey,
@@ -190,7 +194,7 @@ export function WatsonxSpaceSelect({
 
   return (
     <div className="min-w-0 space-y-2">
-      <LabelWrapper label="Deployment space ID" helperText={helperText} id={id}>
+      <LabelWrapper label={t("spaceId")} helperText={helperText} id={id}>
         <div className="flex min-w-0 gap-2">
           <Popover
             open={open}
@@ -213,8 +217,8 @@ export function WatsonxSpaceSelect({
               >
                 <span className="min-w-0 truncate text-left">
                   {status === "loading"
-                    ? "Loading deployment spaces…"
-                    : selectedLabel || "Select a deployment space"}
+                    ? t("loadingSpaces")
+                    : selectedLabel || t("selectSpace")}
                 </span>
                 <ChevronsUpDown className="opacity-50" />
               </Button>
@@ -222,14 +226,12 @@ export function WatsonxSpaceSelect({
             <PopoverContent className="w-(--radix-popover-trigger-width) p-0">
               <Command>
                 <CommandInput
-                  placeholder="Search or enter a deployment space ID…"
+                  placeholder={t("searchSpace")}
                   value={search}
                   onValueChange={setSearch}
                 />
                 <CommandList>
-                  <CommandEmpty>
-                    No accessible deployment spaces. Enter an ID to use it.
-                  </CommandEmpty>
+                  <CommandEmpty>{t("noSpaces")}</CommandEmpty>
                   <CommandGroup>
                     {typedSpaceId && !typedSpaceExists && (
                       <CommandItem
@@ -239,8 +241,12 @@ export function WatsonxSpaceSelect({
                       >
                         <Plus />
                         <span className="min-w-0 truncate">
-                          Use <span className="font-mono">{typedSpaceId}</span>{" "}
-                          as deployment space ID
+                          {t.rich("useSpace", {
+                            id: typedSpaceId,
+                            code: (chunks) => (
+                              <span className="font-mono">{chunks}</span>
+                            ),
+                          })}
                         </span>
                       </CommandItem>
                     )}
@@ -273,21 +279,21 @@ export function WatsonxSpaceSelect({
           <Button
             type="button"
             variant="outline"
-            aria-label="Refresh deployment spaces"
+            aria-label={t("refreshSpaces")}
             disabled={!ready || status === "loading"}
             onClick={() => setRefreshAttempt((attempt) => attempt + 1)}
             className="shrink-0 px-3"
             ignoreTitleCase
           >
             <RefreshCw className={cn(status === "loading" && "animate-spin")} />
-            <span className="hidden sm:inline">Refresh</span>
+            <span className="hidden sm:inline">{common("refresh")}</span>
           </Button>
           {value && (
             <Button
               type="button"
               variant="ghost"
               size="iconMd"
-              aria-label="Clear deployment space"
+              aria-label={t("clearSpace")}
               onClick={() => onValueChange("")}
             >
               <X />
@@ -297,17 +303,15 @@ export function WatsonxSpaceSelect({
       </LabelWrapper>
       {!ready && (
         <p className="text-sm text-muted-foreground">
-          Enter connection credentials to load deployment spaces.
+          {t("credentialsRequired")}
         </p>
       )}
       {error && (
         <div role="alert" className="space-y-1 text-sm text-destructive">
           <p>{error}</p>
           <p>
-            Check the cluster URL, credentials, and that watsonx.ai is
-            available.
-            {tlsVerificationEnabled &&
-              " For an internal or self-signed certificate, provide its CA bundle—or temporarily turn off Verify TLS certificates on a trusted network to diagnose—then refresh."}
+            {t("checkConnection")}
+            {tlsVerificationEnabled && t("checkCertificate")}
           </p>
         </div>
       )}

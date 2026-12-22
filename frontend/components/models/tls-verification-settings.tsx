@@ -1,6 +1,7 @@
 "use client";
 
 import { AlertTriangle } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { useRef } from "react";
 import { LabelWrapper } from "@/components/label-wrapper";
 import type { CatalogCredentialField } from "@/components/models/catalog-models";
@@ -12,10 +13,6 @@ import {
   isTlsVerificationDisabled,
   parseTlsSetting,
 } from "./tls-verification";
-
-const SWITCH_DESCRIPTION =
-  "Validates the cluster certificate before sending credentials or model traffic.";
-const CA_PATH_LABEL = "Custom CA bundle path";
 
 /**
  * A provider's `tls_verify` catalogue field (its `ssl_verify` credential) as a
@@ -46,6 +43,7 @@ export function TlsVerificationField({
   onValueChange: (value: string) => void;
   idPrefix: string;
 }) {
+  const t = useTranslations("models");
   // Written when verification is on with no CA path and nothing to restore.
   const verifiedValue =
     typeof field.default_value === "string" ? field.default_value : "";
@@ -74,7 +72,7 @@ export function TlsVerificationField({
             {field.label}
           </Label>
           <p id={descriptionId} className="text-sm text-muted-foreground">
-            {SWITCH_DESCRIPTION}
+            {t("verificationHelp")}
           </p>
         </div>
         <Switch
@@ -95,7 +93,7 @@ export function TlsVerificationField({
       {enabled ? (
         <LabelWrapper
           id={caPathId}
-          label={CA_PATH_LABEL}
+          label={t("caPath")}
           helperText={field.tooltip ?? undefined}
         >
           <Input
@@ -117,10 +115,7 @@ export function TlsVerificationField({
             className="mt-0.5 h-4 w-4 shrink-0"
             aria-hidden="true"
           />
-          <p>
-            Certificate verification is disabled. Credentials and model traffic
-            can be intercepted. Use this only for local development.
-          </p>
+          <p>{t("disabledWarning")}</p>
         </div>
       )}
     </div>

@@ -1,1 +1,98 @@
-{}
+{
+  "provider": "Provider",
+  "context": "Context",
+  "maxOutput": "Max output",
+  "input": "Input",
+  "unavailable": "—",
+  "output": "Output",
+  "cachedInput": "Cached input",
+  "hideDetails": "Hide details",
+  "viewDetails": "View details",
+  "noTools": "This model does not advertise function calling, so it may not be able to run the OpenRAG agent tools.",
+  "customSearch": "Search or type a model name",
+  "search": "Search model...",
+  "customBadge": "CUSTOM",
+  "noCustomModels": "No models available. Search to enter a custom model.",
+  "fewer": "Show fewer",
+  "hideRetiring": "Hide retiring models",
+  "custom": "Custom",
+  "embeddings": "Embeddings",
+  "embeddingsHelp": "Leave endpoint blank only if the chat endpoint also serves your embedding model.",
+  "advanced": "Advanced settings",
+  "disabledWarning": "Certificate verification is disabled. Credentials and model traffic can be intercepted. Use this only for local development.",
+  "loadError": "Could not load deployment spaces",
+  "spaceId": "Deployment space ID",
+  "loadingSpaces": "Loading deployment spaces…",
+  "selectSpace": "Select a deployment space",
+  "searchSpace": "Search or enter a deployment space ID…",
+  "noSpaces": "No accessible deployment spaces. Enter an ID to use it.",
+  "refreshSpaces": "Refresh deployment spaces",
+  "clearSpace": "Clear deployment space",
+  "credentialsRequired": "Enter connection credentials to load deployment spaces.",
+  "checkConnection": "Check the cluster URL, credentials, and that watsonx.ai is available.",
+  "checkCertificate": " For an internal or self-signed certificate, provide its CA bundle—or temporarily turn off Verify TLS certificates on a trusted network to diagnose—then refresh.",
+  "capabilities": {
+    "function_calling": {
+      "label": "Tools",
+      "hint": "Can call tools"
+    },
+    "vision": {
+      "label": "Vision",
+      "hint": "Accepts images"
+    },
+    "reasoning": {
+      "label": "Reasoning",
+      "hint": "Extended thinking"
+    },
+    "structured_output": {
+      "label": "Structured output",
+      "hint": "Supports JSON schemas"
+    },
+    "prompt_caching": {
+      "label": "Prompt caching",
+      "hint": "Caches shared prompt prefixes"
+    },
+    "pdf_input": {
+      "label": "PDF input",
+      "hint": "Accepts PDFs"
+    },
+    "web_search": {
+      "label": "Web search",
+      "hint": "Provider-side web search"
+    },
+    "audio_input": {
+      "label": "Audio in",
+      "hint": "Accepts audio"
+    },
+    "computer_use": {
+      "label": "Computer use",
+      "hint": "Can drive a screen"
+    },
+    "parallel_tools": {
+      "label": "Parallel tools",
+      "hint": "Can call tools in parallel"
+    }
+  },
+  "supported": "{label}: supported",
+  "unsupported": "{label}: unsupported",
+  "free": "Free",
+  "perMillion": "{price} /M",
+  "retires": "Retires {date}.",
+  "verificationHelp": "Validates the cluster certificate before sending credentials or model traffic.",
+  "caPath": "Custom CA bundle path",
+  "useSpace": "Use <code>{id}</code> as deployment space ID",
+  "select": "Select model...",
+  "empty": "No models available",
+  "preview": "Showing {limit, number} of {count, plural, one {# model} other {# models}}. Search all models or choose Show all.",
+  "showAll": "Show all {count, plural, one {# model} other {# models}}",
+  "moreGroup": "Show {count, plural, one {# more {group} model} other {# more {group} models}}",
+  "fewerGroup": "Show fewer {group} models",
+  "more": "Show {count, number} more",
+  "hideGroup": "Hide retiring {group} models",
+  "showGroup": "Show {count, plural, one {# retiring {group} model} other {# retiring {group} models}}",
+  "showRetiring": "Show {count, number} retiring",
+  "useProvider": "Use {provider}:{value}",
+  "useValue": "Use {value}",
+  "useQuoted": "Use “{value}”",
+  "useTagged": "Use <tag>{provider}:</tag> “{value}”"
+}

@@ -1,3 +1,4 @@
+import { useTranslations } from "next-intl";
 import type { Dispatch, SetStateAction } from "react";
 import { useEffect, useState } from "react";
 import OllamaLogo from "@/components/icons/ollama-logo";
@@ -21,6 +22,7 @@ export function OllamaOnboarding({
   alreadyConfigured?: boolean;
   existingEndpoint?: string;
 }) {
+  const t = useTranslations("onboarding");
   const [endpoint, setEndpoint] = useState(
     alreadyConfigured
       ? undefined
@@ -92,28 +94,20 @@ export function OllamaOnboarding({
     <div className="space-y-4">
       <div className="space-y-1">
         <LabelInput
-          label="Ollama Base URL"
-          helperText="Base URL of your Ollama server"
+          label={t("ollamaUrl")}
+          helperText={t("ollamaHelp")}
           id="api-endpoint"
           required
-          placeholder={
-            alreadyConfigured
-              ? "http://••••••••••••••••••••"
-              : "http://localhost:11434"
-          }
+          placeholder={alreadyConfigured ? t("ollamaMask") : t("ollamaExample")}
           value={endpoint}
           onChange={(e) => setEndpoint(e.target.value)}
           disabled={alreadyConfigured}
         />
         {alreadyConfigured && (
-          <p className="text-mmd text-muted-foreground">
-            Reusing endpoint from model provider selection.
-          </p>
+          <p className="text-mmd text-muted-foreground">{t("reuseEndpoint")}</p>
         )}
         {showConnecting && (
-          <p className="text-mmd text-muted-foreground">
-            Connecting to Ollama server...
-          </p>
+          <p className="text-mmd text-muted-foreground">{t("connecting")}</p>
         )}
         {hasConnectionError && (
           <p className="text-mmd text-accent-amber-foreground">
@@ -122,15 +116,14 @@ export function OllamaOnboarding({
         )}
         {hasNoModels && (
           <p className="text-mmd text-accent-amber-foreground">
-            No models found. Install embedding and agent models on your Ollama
-            server.
+            {t("noOllamaModels")}
           </p>
         )}
       </div>
       {isEmbedding && setEmbeddingModel && (
         <LabelWrapper
-          label="Embedding model"
-          helperText="Model used for knowledge ingest and retrieval"
+          label={t("embeddingModel")}
+          helperText={t("embeddingHelp")}
           id="embedding-model"
           required={true}
         >
@@ -139,9 +132,7 @@ export function OllamaOnboarding({
             data-testid="embedding-model-selector"
             icon={<OllamaLogo className="w-4 h-4" />}
             noOptionsPlaceholder={
-              isLoadingModels
-                ? "Loading models..."
-                : "No embedding models detected. Install an embedding model to continue."
+              isLoadingModels ? t("loadingModels") : t("noEmbeddingModels")
             }
             value={embeddingModel}
             onValueChange={setEmbeddingModel}
@@ -150,8 +141,8 @@ export function OllamaOnboarding({
       )}
       {!isEmbedding && setLanguageModel && (
         <LabelWrapper
-          label="Language model"
-          helperText="Model used for chat"
+          label={t("languageModel")}
+          helperText={t("languageHelp")}
           id="embedding-model"
           required={true}
         >
@@ -160,9 +151,7 @@ export function OllamaOnboarding({
             data-testid="language-model-selector"
             icon={<OllamaLogo className="w-4 h-4" />}
             noOptionsPlaceholder={
-              isLoadingModels
-                ? "Loading models..."
-                : "No language models detected. Install a language model to continue."
+              isLoadingModels ? t("loadingModels") : t("noLanguageModels")
             }
             value={languageModel}
             onValueChange={setLanguageModel}

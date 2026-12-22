@@ -1,6 +1,7 @@
 "use client";
 
 import { CheckIcon, ChevronsUpDownIcon } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { useDeferredValue, useId, useMemo, useState } from "react";
 import { useGetModelProvidersQuery } from "@/app/api/queries/useGetModelProvidersQuery";
 import { Badge } from "@/components/ui/badge";
@@ -89,10 +90,10 @@ export function ModelSelector({
   selectedProvider,
   onValueChange,
   icon,
-  placeholder = "Select model...",
+  placeholder: providedPlaceholder,
   searchPlaceholder,
   previewLimit,
-  noOptionsPlaceholder = "No models available",
+  noOptionsPlaceholder: providedEmpty,
   custom = false,
   hasError = false,
   defaultOpen = false,
@@ -101,6 +102,9 @@ export function ModelSelector({
   variant = "outline",
   ...props
 }: ModelSelectorProps) {
+  const t = useTranslations("models");
+  const placeholder = providedPlaceholder ?? t("select");
+  const noOptionsPlaceholder = providedEmpty ?? t("empty");
   // Badges come from `config/model_providers.yaml` via the providers API, so a
   // provider that declares one gets it in the picker heading without a
   // frontend change — the same list Settings and Onboarding already read.
@@ -129,8 +133,7 @@ export function ModelSelector({
   // only pick from a fixed list (the watsonx endpoint picker) keep the plain
   // label, and any caller passing its own copy still wins.
   const searchBoxPlaceholder =
-    searchPlaceholder ??
-    (custom ? "Search or type a model name" : "Search model...");
+    searchPlaceholder ?? (custom ? t("customSearch") : t("search"));
 
   const [searchValue, setSearchValue] = useState("");
   const [showAllFlatOptions, setShowAllFlatOptions] = useState(false);
@@ -324,7 +327,7 @@ export function ModelSelector({
                 value &&
                 !allOptions.find((framework) => framework.value === value) && (
                   <Badge variant="outline" className="text-xs">
-                    CUSTOM
+                    {t("customBadge")}
                   </Badge>
                 )}
             </div>
@@ -352,8 +355,10 @@ export function ModelSelector({
           />
           {showFlatPreviewHint && (
             <p className="px-3 py-2 text-xs text-muted-foreground">
-              Showing {previewLimit} of {options?.length} models. Search all
-              models or choose Show all.
+              {t("preview", {
+                limit: previewLimit ?? 0,
+                count: options?.length ?? 0,
+              })}
             </p>
           )}
           <CommandList
@@ -404,7 +409,7 @@ export function ModelSelector({
                           disabled
                           className="text-muted-foreground ml-6"
                         >
-                          No models available. Search to enter a custom model.
+                          {t("noCustomModels")}
                         </CommandItem>
                       ) : (
                         group.options.map((option) => {
@@ -466,8 +471,12 @@ export function ModelSelector({
                           value={`__toggle-${group.group}`}
                           aria-label={
                             group.options.length < group.matchCount
-                              ? `Show ${group.matchCount - group.options.length} more ${group.group} models`
-                              : `Show fewer ${group.group} models`
+                              ? t("moreGroup", {
+                                  count:
+                                    group.matchCount - group.options.length,
+                                  group: group.group,
+                                })
+                              : t("fewerGroup", { group: group.group })
                           }
                           data-testid={
                             groupProvider
@@ -478,8 +487,10 @@ export function ModelSelector({
                           onSelect={() => toggleGroup(group.group)}
                         >
                           {group.options.length < group.matchCount
-                            ? `Show ${group.matchCount - group.options.length} more`
-                            : "Show fewer"}
+                            ? t("more", {
+                                count: group.matchCount - group.options.length,
+                              })
+                            : t("fewer")}
                         </CommandItem>
                       )}
                       {group.deprecatedCount > 0 && (
@@ -487,8 +498,11 @@ export function ModelSelector({
                           value={`__deprecated-${group.group}`}
                           aria-label={
                             deprecatedGroups.has(group.group)
-                              ? `Hide retiring ${group.group} models`
-                              : `Show ${group.deprecatedCount} retiring ${group.group} models`
+                              ? t("hideGroup", { group: group.group })
+                              : t("showGroup", {
+                                  count: group.deprecatedCount,
+                                  group: group.group,
+                                })
                           }
                           data-testid={
                             groupProvider
@@ -499,8 +513,10 @@ export function ModelSelector({
                           onSelect={() => toggleDeprecated(group.group)}
                         >
                           {deprecatedGroups.has(group.group)
-                            ? "Hide retiring models"
-                            : `Show ${group.deprecatedCount} retiring`}
+                            ? t("hideRetiring")
+                            : t("showRetiring", {
+                                count: group.deprecatedCount,
+                              })}
                         </CommandItem>
                       )}
                       {showCustom && (
@@ -508,8 +524,11 @@ export function ModelSelector({
                           value={`${group.group}-${customValue}`}
                           aria-label={
                             groupProvider
-                              ? `Use ${groupProvider}:${customValue}`
-                              : `Use ${customValue}`
+                              ? t("useProvider", {
+                                  provider: groupProvider,
+                                  value: customValue,
+                                })
+                              : t("useValue", { value: customValue })
                           }
                           data-testid={`model-custom-option-${groupProvider ?? "unknown"}-${customValue}`}
                           onSelect={() => {
@@ -537,21 +556,19 @@ export function ModelSelector({
                                 among search results, and without a verb it
                                 reads as one more model that already exists
                                 rather than the thing that adds yours. */}
-                            <span>Use</span>
-                            {/* The provider tag is shown, never typed: the
-                                group the row sits under decides it, and it is
-                                what makes the id route back here. Without it
-                                on screen there is nothing to tell you a name
-                                typed under Azure OpenAI is stored as
-                                `azure:<name>`. */}
-                            {groupProvider && (
-                              <span className="rounded-sm bg-muted px-1 font-mono text-xs text-muted-foreground">
-                                {groupProvider}:
-                              </span>
-                            )}
-                            <span>&ldquo;{customValue}&rdquo;</span>
+                            {groupProvider
+                              ? t.rich("useTagged", {
+                                  provider: groupProvider,
+                                  value: customValue,
+                                  tag: (chunks) => (
+                                    <span className="rounded-sm bg-muted px-1 font-mono text-xs text-muted-foreground">
+                                      {chunks}
+                                    </span>
+                                  ),
+                                })
+                              : t("useQuoted", { value: customValue })}
                             <span className="text-xs text-foreground p-1 rounded-md bg-muted">
-                              Custom
+                              {t("custom")}
                             </span>
                           </div>
                         </CommandItem>
@@ -579,9 +596,9 @@ export function ModelSelector({
                         )}
                       />
                       <div className="flex items-center gap-2">
-                        Use &ldquo;{customValue}&rdquo;
+                        {t("useQuoted", { value: customValue })}
                         <span className="text-xs text-foreground p-1 rounded-md bg-muted">
-                          Custom
+                          {t("custom")}
                         </span>
                       </div>
                     </CommandItem>
@@ -625,12 +642,12 @@ export function ModelSelector({
                 {showFlatPreviewHint && (
                   <CommandItem
                     value="__show-all-models"
-                    aria-label={`Show all ${options?.length} models`}
+                    aria-label={t("showAll", { count: options?.length ?? 0 })}
                     data-testid="model-show-all-options"
                     className="text-xs text-muted-foreground"
                     onSelect={() => setShowAllFlatOptions(true)}
                   >
-                    Show all {options?.length} models
+                    {t("showAll", { count: options?.length ?? 0 })}
                   </CommandItem>
                 )}
                 {showFlatCustomEntry && (
@@ -652,9 +669,9 @@ export function ModelSelector({
                       )}
                     />
                     <div className="flex items-center gap-2">
-                      Use &ldquo;{customValue}&rdquo;
+                      {t("useQuoted", { value: customValue })}
                       <span className="text-xs text-foreground p-1 rounded-md bg-muted">
-                        Custom
+                        {t("custom")}
                       </span>
                     </div>
                   </CommandItem>

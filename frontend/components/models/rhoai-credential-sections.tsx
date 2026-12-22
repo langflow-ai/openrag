@@ -1,3 +1,4 @@
+import { useTranslations } from "next-intl";
 import type { ReactNode } from "react";
 import type { CatalogCredentialField } from "@/components/models/catalog-models";
 import {
@@ -25,6 +26,7 @@ export function RhoaiCredentialSections({
   renderField: (field: CatalogCredentialField) => ReactNode;
   openByDefault: RhoaiSectionsOpen;
 }) {
+  const t = useTranslations("models");
   const { primary, embeddings, advanced } = groupRhoaiFields(fields);
   const defaultValue = [
     ...(openByDefault.embeddings ? ["embeddings"] : []),
@@ -45,11 +47,10 @@ export function RhoaiCredentialSections({
         >
           {embeddings.length > 0 && (
             <AccordionItem value="embeddings">
-              <AccordionTrigger>Embeddings</AccordionTrigger>
+              <AccordionTrigger>{t("embeddings")}</AccordionTrigger>
               <AccordionContent className="space-y-4">
                 <p className="text-sm text-muted-foreground">
-                  Leave endpoint blank only if the chat endpoint also serves
-                  your embedding model.
+                  {t("embeddingsHelp")}
                 </p>
                 {embeddings.map(renderField)}
               </AccordionContent>
@@ -57,7 +58,7 @@ export function RhoaiCredentialSections({
           )}
           {advanced.length > 0 && (
             <AccordionItem value="advanced">
-              <AccordionTrigger>Advanced settings</AccordionTrigger>
+              <AccordionTrigger>{t("advanced")}</AccordionTrigger>
               <AccordionContent className="space-y-4">
                 {advanced.map(renderField)}
               </AccordionContent>

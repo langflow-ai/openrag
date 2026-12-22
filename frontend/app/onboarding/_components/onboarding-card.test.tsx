@@ -1,5 +1,5 @@
 import { HttpResponse, http } from "msw";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ModelProvidersResponse } from "@/app/api/queries/useGetModelProvidersQuery";
 import {
   renderWithProviders,
@@ -119,4 +119,24 @@ describe("OnboardingCard embedding step", () => {
       await screen.findByRole("textbox", { name: /Chat endpoint/ }),
     ).toBeInTheDocument();
   });
+});
+
+it("guards submission when the button is enabled before the model is ready", async () => {
+  // Simulate a stale completion check to exercise the submit handler's own guard.
+  const completion = await import("./onboarding-completion");
+  const { toast } = await import("sonner");
+  const ready = vi
+    .spyOn(completion, "canCompleteOnboarding")
+    .mockReturnValue(true);
+  const error = vi.spyOn(toast, "error");
+  try {
+    const { user } = renderEmbeddingStep();
+    await waitForCatalogueFilter();
+    await user.click(screen.getByRole("tab", { name: /Red Hat OpenShift AI/ }));
+    await user.click(screen.getByRole("button", { name: "Complete" }));
+    expect(error).toHaveBeenCalledWith("Please complete all required fields");
+  } finally {
+    ready.mockRestore();
+    error.mockRestore();
+  }
 });

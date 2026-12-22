@@ -1,5 +1,6 @@
 "use client";
 
+import { useTranslations } from "next-intl";
 import Logo from "@/components/icons/openrag-logo";
 
 /**
@@ -13,22 +14,19 @@ import Logo from "@/components/icons/openrag-logo";
  * to fill that card and center its content.
  */
 export function OnboardingBlocked() {
+  const t = useTranslations("onboarding");
+  const common = useTranslations("common");
   return (
     <div className="flex h-full w-full flex-col items-center justify-center gap-6 px-8 text-center">
       <Logo className="fill-primary" width={50} height={40} />
-      <h1 className="text-2xl font-medium font-chivo">
-        OpenRAG isn&apos;t set up yet
-      </h1>
-      <p className="max-w-md text-muted-foreground">
-        An admin needs to finish setting up OpenRAG for this workspace before it
-        can be used. Once that&apos;s done, check back here.
-      </p>
+      <h1 className="text-2xl font-medium font-chivo">{t("blockedTitle")}</h1>
+      <p className="max-w-md text-muted-foreground">{t("blockedHelp")}</p>
       <button
         type="button"
         onClick={() => window.location.reload()}
         className="px-4 py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90"
       >
-        Refresh
+        {common("refresh")}
       </button>
     </div>
   );
