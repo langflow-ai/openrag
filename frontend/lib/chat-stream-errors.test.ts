@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
+import providerErrorContentCases from "../../tests/fixtures/provider_error_content_cases.json";
 import {
   dedupeConsecutiveErrorMessages,
   extractStreamProviderError,
@@ -64,6 +65,39 @@ describe("extractStreamProviderError", () => {
 });
 
 describe("looksLikeProviderErrorContent", () => {
+  it.each(providerErrorContentCases)("classifies shared case: $text", ({
+    text,
+    expected,
+  }) => {
+    assert.equal(looksLikeProviderErrorContent(text), expected);
+  });
+
+  it("limits ambiguous rate-limit matches to 300 trimmed characters", () => {
+    const prefix = "Rate limit headers ";
+    assert.equal(
+      looksLikeProviderErrorContent(
+        `  ${prefix}${"a".repeat(300 - prefix.length)}  `,
+      ),
+      true,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(
+        `${prefix}${"a".repeat(301 - prefix.length)}`,
+      ),
+      false,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(
+        `${prefix}${"😀".repeat(300 - prefix.length)}`,
+      ),
+      true,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(`${"a".repeat(301)} HTTP 429: rate limit`),
+      true,
+    );
+  });
+
   it("detects watsonx credential dumps streamed as assistant text", () => {
     assert.equal(
       looksLikeProviderErrorContent(
