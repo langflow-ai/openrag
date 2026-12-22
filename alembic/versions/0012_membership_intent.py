@@ -1,6 +1,6 @@
 """Durable record of knowledge-filter membership an ingest owes its files.
 
-Revision ID: 0012_collection_membership_intent
+Revision ID: 0012_membership_intent
 Revises: 0011_failed_ingestion
 """
 
@@ -8,7 +8,7 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0012_collection_membership_intent"
+revision = "0012_membership_intent"
 down_revision = "0011_failed_ingestion"
 branch_labels = None
 depends_on = None

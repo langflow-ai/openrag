@@ -23,7 +23,6 @@ still resolve the file from what is stored.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -35,7 +34,6 @@ from utils.logging_config import get_logger
 
 logger = get_logger(__name__)
 
-DEFAULT_MAX_ATTEMPTS = 5
 # A row touched this recently is left alone: its task may be about to register.
 _RECONCILE_IDLE = timedelta(seconds=60)
 _RETAIN_FINISHED = timedelta(days=7)
@@ -45,16 +43,6 @@ _ANONYMOUS = "anonymous"
 
 class MembershipIntentError(RuntimeError):
     """The filter intent of an ingest could not be saved, so the ingest was not started."""
-
-
-def max_attempts() -> int:
-    """Passes allowed before a row is abandoned (``OPENRAG_MEMBERSHIP_MAX_ATTEMPTS``)."""
-    raw = os.getenv("OPENRAG_MEMBERSHIP_MAX_ATTEMPTS")
-    try:
-        value = int(raw) if raw else DEFAULT_MAX_ATTEMPTS
-    except ValueError:
-        return DEFAULT_MAX_ATTEMPTS
-    return value if value > 0 else DEFAULT_MAX_ATTEMPTS
 
 
 def _session_factory():
@@ -229,6 +217,28 @@ async def reopen(file_tasks: Iterable[FileTask]) -> None:
         )
 
 
+async def drop_filter(user_id: str | None, filter_id: str, identifiers: Iterable[str]) -> None:
+    """A removal from a filter supersedes any add still owed for the same documents.
+
+    Without this the reconciler would later replay the older add and undo the
+    removal. Best effort: it is logged, never raised.
+    """
+    names = [name for name in identifiers if name]
+    if not names:
+        return
+    try:
+        async with _session_factory()() as session:
+            await MembershipIntentRepo(session).drop_filter(user_id or _ANONYMOUS, filter_id, names)
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "Could not retire pending knowledge filter membership after a removal",
+            filter_id=filter_id,
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+
+
 async def abandon(file_tasks: Iterable[FileTask], reason: str) -> None:
     """Give up on files the user cancelled; nothing is left to label."""
     ids = [ft.membership_intent_id for ft in file_tasks if ft.membership_intent_id]
@@ -261,6 +271,13 @@ class ReconcileSummary:
         return self.applied + self.retry_later + self.abandoned
 
 
+async def _reachable(os_client) -> bool:
+    try:
+        return bool(await os_client.ping())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _file_task_for(row: MembershipIntent) -> FileTask | None:
     """A file task describing what the row owes, or None when nothing can be done.
 
@@ -270,24 +287,25 @@ def _file_task_for(row: MembershipIntent) -> FileTask | None:
     identity, and a filename can belong to a different document, so it is not
     guessed at.
     """
-    common = dict(
-        file_path=row.file_key,
-        filename=row.filename,
-        filter_ids=tuple(load_filter_ids(row)),
-        connector_file_id=row.connector_file_id,
-        connector_type=row.connector_type,
-        membership_intent_id=row.id,
-    )
-    if row.document_id:
+    if not row.document_id and not row.connector_file_id:
+        return None
+
+    def build(status: TaskStatus, document_id: str | None, run_id: str | None) -> FileTask:
         return FileTask(
-            status=TaskStatus.COMPLETED,
-            document_id=row.document_id,
-            ingest_run_id=row.ingest_run_id,
-            **common,
+            file_path=row.file_key,
+            status=status,
+            filename=row.filename,
+            document_id=document_id,
+            ingest_run_id=run_id,
+            filter_ids=tuple(load_filter_ids(row)),
+            connector_file_id=row.connector_file_id,
+            connector_type=row.connector_type,
+            membership_intent_id=row.id,
         )
-    if row.connector_file_id:
-        return FileTask(status=TaskStatus.SKIPPED, **common)
-    return None
+
+    if row.document_id:
+        return build(TaskStatus.COMPLETED, row.document_id, row.ingest_run_id)
+    return build(TaskStatus.SKIPPED, None, None)
 
 
 async def reconcile_pending(
@@ -307,7 +325,7 @@ async def reconcile_pending(
     from services.collection_membership import apply_labels_to_files
 
     summary = ReconcileSummary()
-    if clients.opensearch is None:
+    if clients.opensearch is None or not await _reachable(clients.opensearch):
         # Not a failed attempt: the index is not reachable yet.
         return summary
 
@@ -347,7 +365,14 @@ async def reconcile_pending(
             applied = file_task.collection_labels_applied
             results.append((row.id, applied, None if applied else _warning(file_task)))
 
-    budget = max_attempts()
+    from config.settings import get_membership_max_attempts
+
+    budget = get_membership_max_attempts()
+    # A pass that failed because OpenSearch went away says nothing about the
+    # rows, so it must not spend their retry budget.
+    index_down = any(not applied for _, applied, _ in results) and not await _reachable(
+        clients.opensearch
+    )
     try:
         async with _session_factory()() as session:
             repo = MembershipIntentRepo(session)
@@ -360,6 +385,9 @@ async def reconcile_pending(
                 if applied:
                     await repo.mark_applied(intent_id)
                     summary.applied += 1
+                    continue
+                if index_down:
+                    summary.retry_later += 1
                     continue
                 row = await repo.record_attempt(intent_id, error)
                 if row is not None and row.attempt_count >= budget:

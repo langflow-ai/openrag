@@ -4,7 +4,7 @@
 OpenSearch; the spans go through the real Langfuse SDK into memory.
 """
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from langfuse._client.attributes import LangfuseOtelSpanAttributes as LF
@@ -350,5 +350,10 @@ async def test_untraced_ingest_behaves_the_same(monkeypatch, text_file):
 
     result = await pipeline.run(text_file)
 
-    assert result == {"status": "indexed", "id": "doc-1", "chunk_count": 1}
+    assert result == {
+        "status": "indexed",
+        "id": "doc-1",
+        "chunk_count": 1,
+        "ingest_run_id": ANY,
+    }
     assert len(pipeline.indexed) == 1

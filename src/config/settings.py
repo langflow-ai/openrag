@@ -456,6 +456,19 @@ def is_filter_collections_flag_enabled() -> bool:
     return raw in ("true", "1", "yes", "on")
 
 
+DEFAULT_MEMBERSHIP_MAX_ATTEMPTS = 5
+
+
+def get_membership_max_attempts() -> int:
+    """Reconcile passes allowed before a pending filter membership is given up on.
+
+    Read per-call from ``OPENRAG_MEMBERSHIP_MAX_ATTEMPTS``; a missing, invalid or
+    non-positive value means the default.
+    """
+    value = get_env_int("OPENRAG_MEMBERSHIP_MAX_ATTEMPTS", DEFAULT_MEMBERSHIP_MAX_ATTEMPTS)
+    return value if value and value > 0 else DEFAULT_MEMBERSHIP_MAX_ATTEMPTS
+
+
 def is_date_range_v2_flag_enabled() -> bool:
     """Raw opt-in flag for the date range v2 experience.
 

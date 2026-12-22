@@ -2222,10 +2222,6 @@ class TaskService:
 
             upload_task.updated_at = time.time()
 
-        from services import membership_ledger
-
-        await membership_ledger.abandon([file_task], "File cancelled by user")
-
         # Cancel the running asyncio task if it exists (outside the lock to avoid deadlock)
         file_task_key = (task_id, file_path)
         if file_task_key in self._file_tasks:
@@ -2237,6 +2233,11 @@ class TaskService:
                     task_id=task_id,
                     file_path=file_path,
                 )
+
+        # After the worker is signalled, so it cannot keep going during the write.
+        from services import membership_ledger
+
+        await membership_ledger.abandon([file_task], "File cancelled by user")
 
         return True
 

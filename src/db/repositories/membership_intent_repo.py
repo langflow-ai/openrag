@@ -6,7 +6,7 @@ from collections.abc import Collection, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
-from sqlalchemy import CursorResult, delete, select
+from sqlalchemy import CursorResult, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
@@ -141,9 +141,48 @@ class MembershipIntentRepo:
         row.state = STATE_PENDING
         row.attempt_count = 0
         row.last_error = None
+        # The failed attempt's document and generation are not the retry's.
+        row.document_id = None
+        row.ingest_run_id = None
         row.updated_at = datetime.now(UTC)
         self.session.add(row)
         await self.session.flush()
+
+    async def drop_filter(self, user_id: str, filter_id: str, identifiers: Collection[str]) -> int:
+        """Take ``filter_id`` out of the user's pending rows for these documents.
+
+        A row left with no filters is abandoned. Returns the rows changed.
+        ``identifiers`` are what a removal names: a document id, a connector file
+        id or a filename.
+        """
+        if not identifiers:
+            return 0
+        ids = list(identifiers)
+        result = await self.session.execute(
+            select(MembershipIntent).where(
+                col(MembershipIntent.state) == STATE_PENDING,
+                col(MembershipIntent.user_id) == user_id,
+                or_(
+                    col(MembershipIntent.document_id).in_(ids),
+                    col(MembershipIntent.connector_file_id).in_(ids),
+                    col(MembershipIntent.filename).in_(ids),
+                ),
+            )
+        )
+        changed = 0
+        for row in result.scalars().all():
+            remaining = [fid for fid in load_filter_ids(row) if fid != filter_id]
+            if len(remaining) == len(load_filter_ids(row)):
+                continue
+            row.filter_ids = _dump_filter_ids(remaining)
+            if not remaining:
+                row.state = STATE_ABANDONED
+                row.last_error = "Removed from the filter before it was added"
+            row.updated_at = datetime.now(UTC)
+            self.session.add(row)
+            changed += 1
+        await self.session.flush()
+        return changed
 
     async def mark_abandoned(self, intent_id: str, reason: str | None = None) -> None:
         row = await self.session.get(MembershipIntent, intent_id)

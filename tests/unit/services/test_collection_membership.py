@@ -17,6 +17,7 @@ from services.collection_membership import (
     build_own_document_chunks_query,
     collection_label,
     normalize_filter_ids,
+    update_filter_documents,
     validate_ingest_filter_ids,
 )
 from services.search_service import _build_search_filter_clauses
@@ -397,6 +398,9 @@ class _FakeOpenSearch:
             return {"aggregations": {"labels": {"buckets": [{"key": label} for label in labels]}}}
         hits = [{"_source": {"document_id": doc["document_id"]}}] if doc else []
         return {"hits": {"hits": hits}}
+
+    async def ping(self):
+        return True
 
     async def get(self, index, id):
         assert index == "knowledge_filters"
@@ -2213,3 +2217,164 @@ async def test_a_file_deleted_at_the_source_is_closed_not_retried(monkeypatch, m
     await membership_ledger.record_outcomes(task)
 
     assert (await _rows(membership_db, "t1"))["b::gone.pdf"].state == "abandoned"
+
+
+@pytest.mark.asyncio
+async def test_an_opensearch_outage_does_not_spend_the_retry_budget(monkeypatch, membership_db):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.update_by_query = AsyncMock(side_effect=RuntimeError("connection refused"))
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    # The index answers the opening check, then drops while the pass runs.
+    answers = iter([True, False])
+    fake.ping = AsyncMock(side_effect=lambda: next(answers))
+    summary = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    row = (await _rows(membership_db, "t1"))["/a"]
+    assert (summary.retry_later, row.state, row.attempt_count) == (1, "pending", 0)
+
+
+@pytest.mark.asyncio
+async def test_reconciler_does_nothing_while_opensearch_does_not_answer(monkeypatch, membership_db):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.ping = AsyncMock(return_value=False)
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    summary = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    assert summary.examined == 0
+    assert fake.update_by_query_calls == []
+    assert (await _rows(membership_db, "t1"))["/a"].attempt_count == 0
+
+
+@pytest.mark.asyncio
+async def test_removing_a_document_retires_the_add_still_owed_for_it(monkeypatch, membership_db):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch(
+        {"f1": {"query_data": _query_data()}, "f2": {"query_data": _query_data()}}
+    )
+    _install(monkeypatch, fake)
+    both = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a", filter_ids=("f1", "f2"))
+    only = _queued("/b", status=TaskStatus.COMPLETED, document_id="doc-b")
+    other = _queued("/c", status=TaskStatus.COMPLETED, document_id="doc-c")
+    for ft in (both, only, other):
+        await membership_ledger.record_intents("user-1", "t1", [ft])
+        await membership_ledger.checkpoint(ft, "user-1")
+
+    await update_filter_documents("f1", "remove", ["doc-a", "doc-b"], "user-1")
+    fake.update_by_query_calls.clear()
+    await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    rows = await _rows(membership_db, "t1")
+    assert json.loads(rows["/a"].filter_ids) == ["f2"]
+    assert rows["/b"].state == "abandoned"
+    # Replay adds only what is still owed: f2 for doc-a, f1 for doc-c.
+    replayed = sorted(
+        (call["body"]["script"]["params"]["labels"][0], document_id)
+        for call in fake.update_by_query_calls
+        for document_id in [
+            clause["terms"]["document_id"][0]
+            for clause in call["body"]["query"]["bool"]["filter"][0]["bool"]["should"]
+            if "document_id" in clause["terms"]
+        ]
+    )
+    assert replayed == [("collection:f1", "doc-c"), ("collection:f2", "doc-a")]
+
+
+@pytest.mark.asyncio
+async def test_reopening_for_a_retry_forgets_the_failed_generation(membership_db):
+    from services import membership_ledger
+
+    ft = _queued(
+        "b::a.pdf",
+        status=TaskStatus.FAILED,
+        error="boom",
+        document_id="doc-old",
+        ingest_run_id="run-old",
+        connector_file_id="b::a.pdf",
+    )
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    await membership_ledger.reopen([ft])
+
+    row = (await _rows(membership_db, "t1"))["b::a.pdf"]
+    assert (row.state, row.document_id, row.ingest_run_id) == ("pending", None, None)
+    assert row.connector_file_id == "b::a.pdf"
+
+
+@pytest.mark.asyncio
+async def test_removal_only_retires_the_callers_pending_adds(membership_db):
+    from db.repositories.membership_intent_repo import MembershipIntentRepo
+    from services import membership_ledger
+
+    mine = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    theirs = _queued("/a2", status=TaskStatus.COMPLETED, document_id="doc-a")
+    done = _queued("/a3", status=TaskStatus.COMPLETED, document_id="doc-a")
+    for user, task, ft in (
+        ("user-1", "t1", mine),
+        ("user-2", "t2", theirs),
+        ("user-1", "t3", done),
+    ):
+        await membership_ledger.record_intents(user, task, [ft])
+        await membership_ledger.checkpoint(ft, user)
+    async with membership_db() as session:
+        repo = MembershipIntentRepo(session)
+        await repo.mark_applied((await repo.list_for_task("t3"))[0].id)
+        await session.commit()
+
+    await membership_ledger.drop_filter("user-1", "f1", ["doc-a"])
+
+    states = {
+        task: (await _rows(membership_db, task))[path].state
+        for task, path in (("t1", "/a"), ("t2", "/a2"), ("t3", "/a3"))
+    }
+    assert states == {"t1": "abandoned", "t2": "pending", "t3": "applied"}
+
+
+@pytest.mark.asyncio
+async def test_finished_rows_are_pruned_after_the_retention_period(membership_db):
+    from datetime import timedelta
+
+    from db.repositories.membership_intent_repo import MembershipIntentRepo
+    from services import membership_ledger
+
+    old = _queued("/old", status=TaskStatus.COMPLETED, document_id="doc-old")
+    new = _queued("/new", status=TaskStatus.COMPLETED, document_id="doc-new")
+    pending = _queued("/pending", status=TaskStatus.COMPLETED, document_id="doc-p")
+    for ft in (old, new, pending):
+        await membership_ledger.record_intents("user-1", "t1", [ft])
+    async with membership_db() as session:
+        repo = MembershipIntentRepo(session)
+        rows = {r.file_key: r for r in await repo.list_for_task("t1")}
+        await repo.mark_applied(rows["/old"].id)
+        await repo.mark_applied(rows["/new"].id)
+        await session.commit()
+        # Age the first two rows, and the unfinished one, by a month.
+        for key in ("/old", "/pending"):
+            rows[key].updated_at -= timedelta(days=30)
+            session.add(rows[key])
+        await session.commit()
+    async with membership_db() as session:
+        removed = await MembershipIntentRepo(session).prune_finished(timedelta(days=7))
+        await session.commit()
+
+    assert removed == 1
+    assert set(await _rows(membership_db, "t1")) == {"/new", "/pending"}

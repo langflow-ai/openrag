@@ -1400,11 +1400,17 @@ async def update_filter_documents(
     labels = [collection_label(filter_id)]
 
     result: dict[str, list[str]] = {"updated": [], "unchanged": [], "not_found": [], "failed": []}
+    identifiers = normalize_filter_ids(list(documents))
+    if action == "remove":
+        # Before the write, so recovery cannot replay an older add after it.
+        from services import membership_ledger
+
+        await membership_ledger.drop_filter(user_id, filter_id, identifiers)
     # Whether any chunk carries the label now (so the filter needs its
     # condition), and whether any chunk may have changed (so caches are stale).
     joined = False
     wrote = False
-    for identifier in normalize_filter_ids(list(documents)):
+    for identifier in identifiers:
         try:
             matched, changed = await _update_chunk_labels(
                 os_client,
