@@ -344,12 +344,12 @@ export function looksLikeProviderErrorContent(text: string): boolean {
     /(?:\berror\b[:\s]*|\b(?:401|403)\b[:\s]*)unauthorized\b|^\s*unauthorized\s*(?:[.!]?\s*$|:)/.test(
       lowered,
     ) ||
-    /(?:\berror\b[:\s]*|\b429\b[:\s]*)(?:rate limit(?:ed)?|too many requests)\b|^error from provider:.*\brate limit(?:ed)?\b/.test(
+    /\berror\b[:\s]*(?:rate limit(?:ed)?|too many requests)\b|^error from provider:.*\brate limit(?:ed)?\b/.test(
       lowered,
     ) ||
     (trimmed.length <= 600 &&
       Array.from(trimmed).length <= 300 &&
-      /(?:\b(?:exceeded|hit|reached)\s+(?:(?:your|its|the|call|api|request)\s+)*rate limit\b|\brate limited\b|^too many requests\b|^rate limit\b|\brate limit(?:ed)?\s+(?:exceeded|reached|hit)\b|\brate limit\s*:)/.test(
+      /(?:\b(?:exceeded|hit|reached)\s+(?:(?:your|its|the|call|api|request)\s+)*rate limit\b|\brate limited\b|^too many requests\b|^rate limit\b|\brate limit(?:ed)?\s+(?:exceeded|reached|hit)\b|\brate limit\s*:|\b429\b[:\s]*(?:rate limit(?:ed)?|too many requests)\b)/.test(
         lowered,
       )) ||
     /(?:^|\berror\b[:\s]*)permission denied\b/.test(lowered) ||

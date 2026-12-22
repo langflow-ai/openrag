@@ -66,7 +66,7 @@ _UNAUTHORIZED_PROVIDER_ERROR_CONTENT_RE = re.compile(
 # ``rate limit`` appears in ordinary prose ("rate limiting", "rate limits"),
 # so content needs an error-shaped use of the phrase.
 _RATE_LIMIT_PROVIDER_ERROR_CONTENT_RE = re.compile(
-    r"(?:\berror\b[:\s]*|\b429\b[:\s]*)(?:rate limit(?:ed)?|too many requests)\b"
+    r"\berror\b[:\s]*(?:rate limit(?:ed)?|too many requests)\b"
     r"|^error from provider:.*\brate limit(?:ed)?\b",
     re.IGNORECASE,
 )
@@ -76,7 +76,8 @@ _SHORT_RATE_LIMIT_PROVIDER_ERROR_CONTENT_RE = re.compile(
     r"|^too many requests\b"
     r"|^rate limit\b"
     r"|\brate limit(?:ed)?\s+(?:exceeded|reached|hit)\b"
-    r"|\brate limit\s*:",
+    r"|\brate limit\s*:"
+    r"|\b429\b[:\s]*(?:rate limit(?:ed)?|too many requests)\b",
     re.IGNORECASE,
 )
 

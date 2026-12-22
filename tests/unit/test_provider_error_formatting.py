@@ -113,7 +113,8 @@ def test_rate_limit_content_length_boundary():
     assert looks_like_provider_error_content(f"  {prefix}{'a' * (300 - len(prefix))}  ")
     assert not looks_like_provider_error_content(f"{prefix}{'a' * (301 - len(prefix))}")
     assert looks_like_provider_error_content(f"{prefix}{'😀' * (300 - len(prefix))}")
-    assert looks_like_provider_error_content(f"{'a' * 301} HTTP 429: rate limit")
+    assert not looks_like_provider_error_content(f"{'a' * 301} HTTP 429: rate limit")
+    assert looks_like_provider_error_content(f"{'a' * 301} Error: rate limit")
 
 
 def test_looks_like_provider_error_content():

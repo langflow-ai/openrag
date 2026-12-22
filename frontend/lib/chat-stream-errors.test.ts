@@ -94,6 +94,10 @@ describe("looksLikeProviderErrorContent", () => {
     );
     assert.equal(
       looksLikeProviderErrorContent(`${"a".repeat(301)} HTTP 429: rate limit`),
+      false,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(`${"a".repeat(301)} Error: rate limit`),
       true,
     );
   });
