@@ -1,0 +1,12 @@
+diff --git a/node_modules/domutils/dist/index.js b/node_modules/domutils/dist/index.js
+--- a/node_modules/domutils/dist/index.js
++++ b/node_modules/domutils/dist/index.js
+@@ -1,6 +1,8 @@
+ export * from "./feeds.js";
+ export * from "./helpers.js";
+ export * from "./legacy.js";
++// css-select 4/5 and cheerio-select 2 still expect isTag on the DOM adapter.
++export { isTag } from "domhandler";
+ export * from "./manipulation.js";
+ export * from "./querying.js";
+ export * from "./stringify.js";
