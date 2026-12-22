@@ -485,7 +485,9 @@ def _duplicates(files, non_duplicates=()):
     }
 
 
-async def _sync_selection(monkeypatch, duplicate_check, label, selected):
+async def _sync_selection(
+    monkeypatch, duplicate_check, label, selected, *, max_files=None, service=None
+):
     monkeypatch.setenv("OPENRAG_FILTER_COLLECTIONS_ENABLED", "true")
     monkeypatch.setattr(
         "services.collection_membership.validate_ingest_filter_ids",
@@ -498,10 +500,12 @@ async def _sync_selection(monkeypatch, duplicate_check, label, selected):
         AsyncMock(return_value=duplicate_check),
     )
     monkeypatch.setattr("api.documents._ensure_index_exists", AsyncMock())
-    service = _working_sync_service()
+    service = service or _working_sync_service()
     response = await connectors_api.connector_sync(
         "google_drive",
-        connectors_api.ConnectorSyncBody(selected_files=selected, filter_ids=["f1"]),
+        connectors_api.ConnectorSyncBody(
+            selected_files=selected, filter_ids=["f1"], max_files=max_files
+        ),
         request=MagicMock(),
         connector_service=service,
         session_manager=MagicMock(),
@@ -563,6 +567,85 @@ async def test_duplicates_are_labeled_when_other_files_still_start_a_task(monkey
 
 
 @pytest.mark.asyncio
+async def test_a_duplicate_and_a_folder_share_max_files(monkeypatch, quiet_sync):
+    """One duplicate is labeled and a folder of three files is expanded, with max_files 2.
+
+    The duplicate uses one file of the budget, so only one child of the folder
+    may be queued: two files in total.
+    """
+    from connectors.service import ConnectorService
+
+    children = [{"id": f"child-{i}", "name": f"{i}.pdf"} for i in (1, 2, 3)]
+    connector = MagicMock()
+    connector.authenticate = AsyncMock(return_value=True)
+    connector.is_authenticated = True
+    connector.CONNECTOR_TYPE = "google_drive"
+    connector.cfg = MagicMock()
+    connector.list_selected_files = AsyncMock(return_value={"files": children})
+    service = ConnectorService.__new__(ConnectorService)
+    service.session_manager = None
+    service.models_service = MagicMock()
+    service.task_service = MagicMock()
+    service.task_service.document_service = MagicMock()
+    service.task_service.create_custom_task = AsyncMock(return_value="task-1")
+    service.connection_manager = MagicMock()
+    service.connection_manager.list_connections = AsyncMock(
+        return_value=[SimpleNamespace(connection_id="c1", is_active=True)]
+    )
+    service.get_connector = AsyncMock(return_value=connector)
+    report = {"id": "file-1", "name": "Report.pdf"}
+    label = AsyncMock(return_value=_label_result(unchanged=["file-1"]))
+
+    response, _ = await _sync_selection(
+        monkeypatch,
+        _duplicates([report]),
+        label,
+        ["folder-1", report],
+        max_files=2,
+        service=service,
+    )
+
+    assert response.status_code == 201
+    assert label.await_args.kwargs["documents"] == [{"name": "Report.pdf", "id": "file-1"}]
+    queued = service.task_service.create_custom_task.await_args.args[1]
+    assert queued == ["child-1"]
+    assert len(label.await_args.kwargs["documents"]) + len(queued) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_folder_expands_fully_when_no_max_files_is_given(monkeypatch, quiet_sync):
+    from connectors.service import ConnectorService
+
+    children = [{"id": f"child-{i}", "name": f"{i}.pdf"} for i in (1, 2, 3)]
+    connector = MagicMock()
+    connector.authenticate = AsyncMock(return_value=True)
+    connector.is_authenticated = True
+    connector.CONNECTOR_TYPE = "google_drive"
+    connector.cfg = MagicMock()
+    connector.list_selected_files = AsyncMock(return_value={"files": children})
+    service = ConnectorService.__new__(ConnectorService)
+    service.session_manager = None
+    service.models_service = MagicMock()
+    service.task_service = MagicMock()
+    service.task_service.document_service = MagicMock()
+    service.task_service.create_custom_task = AsyncMock(return_value="task-1")
+    service.connection_manager = MagicMock()
+    service.connection_manager.list_connections = AsyncMock(
+        return_value=[SimpleNamespace(connection_id="c1", is_active=True)]
+    )
+    service.get_connector = AsyncMock(return_value=connector)
+    report = {"id": "file-1", "name": "Report.pdf"}
+    label = AsyncMock(return_value=_label_result(unchanged=["file-1"]))
+
+    response, _ = await _sync_selection(
+        monkeypatch, _duplicates([report]), label, ["folder-1", report], service=service
+    )
+
+    assert response.status_code == 201
+    queued = service.task_service.create_custom_task.await_args.args[1]
+    assert queued[:3] == ["child-1", "child-2", "child-3"]
+
+
 @pytest.mark.asyncio
 async def test_sync_all_forwards_replace_duplicates(monkeypatch, quiet_sync):
     service = _working_sync_service()

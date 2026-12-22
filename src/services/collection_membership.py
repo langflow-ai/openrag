@@ -38,7 +38,8 @@ _membership_locks: dict[str, asyncio.Lock] = {}
 
 def membership_lock(user_id: str | None) -> asyncio.Lock:
     """The lock that serializes membership writes for one owner."""
-    key = user_id or ""
+    # The anonymous aliases are one owner (see ``_owner_clause``): one lock.
+    key = "" if user_id in _ANONYMOUS_USER_IDS else str(user_id)
     with _membership_lock_guard:
         lock = _membership_locks.get(key)
         if lock is None:
@@ -589,8 +590,13 @@ async def _update_chunk_labels(
     script: str,
     labels: list[str],
     user_id: str | None = None,
+    *,
+    lock_held: bool = False,
 ) -> tuple[int, int]:
     """Run a labels script over the chunks ``query`` matches, retrying conflicts.
+
+    ``lock_held`` means the caller already holds ``membership_lock(user_id)``
+    (the lock is not reentrant).
 
     ``conflicts="proceed"`` lets OpenSearch finish the pass when a chunk changes
     under it, but those chunks are left unchanged; the scripts are idempotent,
@@ -602,6 +608,10 @@ async def _update_chunk_labels(
     matched: int | None = None
     changed = 0
     conflicts = 0
+    if lock_held:
+        return await _update_chunk_labels_locked(
+            os_client, index_name, query, script, labels, matched, changed, conflicts
+        )
     async with membership_lock(user_id):
         return await _update_chunk_labels_locked(
             os_client, index_name, query, script, labels, matched, changed, conflicts
@@ -671,6 +681,8 @@ async def _label_document_chunks(
     user_id: str | None,
     labels: list[str],
     ingest_run_id: str | None = None,
+    *,
+    lock_held: bool = False,
 ) -> None:
     """Add ``labels`` to the caller's chunks of a document, retrying conflicts.
 
@@ -685,6 +697,7 @@ async def _label_document_chunks(
         _ADD_LABELS_SCRIPT,
         labels,
         user_id,
+        lock_held=lock_held,
     )
     if not matched:
         # The content is indexed, but not as the caller's own document
@@ -721,9 +734,13 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
 
 
 async def apply_labels_to_files(
-    file_tasks: list[FileTask], user_id: str | None, task_id: str
+    file_tasks: list[FileTask], user_id: str | None, task_id: str, *, lock_held: bool = False
 ) -> None:
-    """The work of :func:`apply_collection_labels`, on a list of files."""
+    """The work of :func:`apply_collection_labels`, on a list of files.
+
+    ``lock_held``: the caller holds ``membership_lock(user_id)`` around the call,
+    so the label writes must not take it again.
+    """
     for file_task in file_tasks:
         if file_task.collection_carry_over_failed:
             _warn(file_task)
@@ -826,6 +843,7 @@ async def apply_labels_to_files(
                 user_id,
                 labels,
                 file_task.ingest_run_id,
+                lock_held=lock_held,
             )
         except Exception as e:
             logger.error(

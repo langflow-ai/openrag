@@ -38,6 +38,9 @@ logger = get_logger(__name__)
 _RECONCILE_IDLE = timedelta(seconds=60)
 _RETAIN_FINISHED = timedelta(days=7)
 _RECONCILE_BATCH = 500
+# Rows finished per hold of an owner's membership lock, so a long pass does not
+# keep that owner's ingests and removals waiting.
+_RECONCILE_LOCK_BATCH = 25
 _ANONYMOUS = "anonymous"
 
 
@@ -312,6 +315,88 @@ def _file_task_for(row: MembershipIntent) -> FileTask | None:
     return build(TaskStatus.SKIPPED, None, None)
 
 
+async def _reconcile_batch(
+    owner: str,
+    intent_ids: list[str],
+    live_task_ids: Collection[str],
+    summary: ReconcileSummary,
+) -> None:
+    """Finish one owner's rows, holding that owner's membership lock throughout."""
+    from config.settings import clients, get_membership_max_attempts
+    from services.collection_membership import apply_labels_to_files, membership_lock
+
+    budget = get_membership_max_attempts()
+    async with membership_lock(owner):
+        async with _session_factory()() as session:
+            rows = [
+                row
+                for row in await MembershipIntentRepo(session).list_pending_by_ids(intent_ids)
+                if row.task_id not in live_task_ids
+            ]
+
+        entries: list[tuple[MembershipIntent, FileTask]] = []
+        unidentifiable: list[str] = []
+        for row in rows:
+            file_task = _file_task_for(row)
+            if file_task is None:
+                unidentifiable.append(row.id)
+            else:
+                entries.append((row, file_task))
+
+        if entries:
+            try:
+                await apply_labels_to_files(
+                    [file_task for _, file_task in entries],
+                    owner,
+                    f"membership-reconcile:{owner}",
+                    lock_held=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "Reconciling knowledge filter membership failed",
+                    user_id=owner,
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                )
+                summary.errors.append(str(exc))
+
+        # A pass that failed because OpenSearch went away says nothing about the
+        # rows, so it must not spend their retry budget.
+        index_down = any(not ft.collection_labels_applied for _, ft in entries) and not (
+            await _reachable(clients.opensearch)
+        )
+        try:
+            async with _session_factory()() as session:
+                repo = MembershipIntentRepo(session)
+                for intent_id in unidentifiable:
+                    await repo.mark_abandoned(
+                        intent_id, "The ingest did not record which document it wrote"
+                    )
+                    summary.abandoned += 1
+                for row, file_task in entries:
+                    if file_task.collection_labels_applied:
+                        await repo.mark_applied(row.id)
+                        summary.applied += 1
+                    elif index_down or file_task.collection_index_unavailable:
+                        summary.retry_later += 1
+                    else:
+                        error = _warning(file_task)
+                        updated = await repo.record_attempt(row.id, error)
+                        if updated is not None and updated.attempt_count >= budget:
+                            await repo.mark_abandoned(row.id, error)
+                            summary.abandoned += 1
+                        else:
+                            summary.retry_later += 1
+                await session.commit()
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Could not record the outcome of reconciling knowledge filter membership",
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            summary.errors.append(str(exc))
+
+
 async def reconcile_pending(
     *,
     live_task_ids: Collection[str] = (),
@@ -326,7 +411,6 @@ async def reconcile_pending(
     the pass to one user's files.
     """
     from config.settings import clients
-    from services.collection_membership import apply_labels_to_files
 
     summary = ReconcileSummary()
     if clients.opensearch is None or not await _reachable(clients.opensearch):
@@ -342,75 +426,25 @@ async def reconcile_pending(
             limit=_RECONCILE_BATCH,
         )
 
-    by_user: dict[str, list[tuple[MembershipIntent, FileTask]]] = {}
-    unidentifiable: list[str] = []
+    # The read above only plans the pass. Each batch re-reads its rows after
+    # taking the owner's membership lock, the lock every removal's label write
+    # takes, so a removal that finished in between is seen and not undone.
+    by_owner: dict[str, list[str]] = {}
     for row in rows:
-        file_task = _file_task_for(row)
-        if file_task is None:
-            unidentifiable.append(row.id)
-        else:
-            by_user.setdefault(row.user_id, []).append((row, file_task))
-
-    results: list[tuple[str, bool, str | None, bool]] = []
-    for owner, entries in by_user.items():
-        try:
-            await apply_labels_to_files(
-                [file_task for _, file_task in entries], owner, f"membership-reconcile:{owner}"
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.error(
-                "Reconciling knowledge filter membership failed",
-                user_id=owner,
-                error_type=type(exc).__name__,
-                error=str(exc),
-            )
-            summary.errors.append(str(exc))
-        for row, file_task in entries:
-            applied = file_task.collection_labels_applied
-            results.append(
-                (
-                    row.id,
-                    applied,
-                    None if applied else _warning(file_task),
-                    file_task.collection_index_unavailable,
-                )
+        by_owner.setdefault(row.user_id, []).append(row.id)
+    for owner, intent_ids in by_owner.items():
+        for start in range(0, len(intent_ids), _RECONCILE_LOCK_BATCH):
+            await _reconcile_batch(
+                owner, intent_ids[start : start + _RECONCILE_LOCK_BATCH], live_task_ids, summary
             )
 
-    from config.settings import get_membership_max_attempts
-
-    budget = get_membership_max_attempts()
-    # A pass that failed because OpenSearch went away says nothing about the
-    # rows, so it must not spend their retry budget.
-    index_down = any(not applied for _, applied, _, _ in results) and not await _reachable(
-        clients.opensearch
-    )
     try:
         async with _session_factory()() as session:
-            repo = MembershipIntentRepo(session)
-            for intent_id in unidentifiable:
-                await repo.mark_abandoned(
-                    intent_id, "The ingest did not record which document it wrote"
-                )
-                summary.abandoned += 1
-            for intent_id, applied, error, unavailable in results:
-                if applied:
-                    await repo.mark_applied(intent_id)
-                    summary.applied += 1
-                    continue
-                if index_down or unavailable:
-                    summary.retry_later += 1
-                    continue
-                row = await repo.record_attempt(intent_id, error)
-                if row is not None and row.attempt_count >= budget:
-                    await repo.mark_abandoned(intent_id, error)
-                    summary.abandoned += 1
-                else:
-                    summary.retry_later += 1
-            summary.pruned = await repo.prune_finished(_RETAIN_FINISHED)
+            summary.pruned = await MembershipIntentRepo(session).prune_finished(_RETAIN_FINISHED)
             await session.commit()
     except Exception as exc:  # noqa: BLE001
         logger.error(
-            "Could not record the outcome of reconciling knowledge filter membership",
+            "Could not prune finished knowledge filter membership rows",
             error_type=type(exc).__name__,
             error=str(exc),
         )

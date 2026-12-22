@@ -232,6 +232,18 @@ class MembershipIntentRepo:
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
+    async def list_pending_by_ids(self, intent_ids: Collection[str]) -> list[MembershipIntent]:
+        """The rows among ``intent_ids`` that are still pending, as stored now."""
+        if not intent_ids:
+            return []
+        result = await self.session.execute(
+            select(MembershipIntent).where(
+                col(MembershipIntent.id).in_(list(intent_ids)),
+                col(MembershipIntent.state) == STATE_PENDING,
+            )
+        )
+        return list(result.scalars().all())
+
     async def list_for_task(self, task_id: str) -> list[MembershipIntent]:
         result = await self.session.execute(
             select(MembershipIntent).where(col(MembershipIntent.task_id) == task_id)

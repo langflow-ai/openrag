@@ -10,6 +10,7 @@ This repository ships with **agent skills** that any compliant agent can use to 
 | `openrag_sdk` | [`plugins/openrag/skills/sdk/SKILL.md`](plugins/openrag/skills/sdk/SKILL.md) | Guide SDK integration (Python, TypeScript, MCP) with code examples. |
 | `openrag_dev_stack` | [`plugins/openrag/skills/dev-stack/SKILL.md`](plugins/openrag/skills/dev-stack/SKILL.md) | Start, monitor, restart, or stop the local dev stack (Docker infra + host backend + host frontend). |
 | `cve-remediation` | [`plugins/openrag/skills/cve-remediation/SKILL.md`](plugins/openrag/skills/cve-remediation/SKILL.md) | Investigate and remediate CVEs in dependencies and container images. |
+| `pr-review` | [`plugins/openrag/skills/pr-review/SKILL.md`](plugins/openrag/skills/pr-review/SKILL.md) | Review a PR or diff and write comments in the standard six-part format (severity, issue, resources, reference implementation, suggested solution, prompt for AI). |
 
 ## How to use these skills
 
@@ -17,7 +18,7 @@ Pick the path that matches your agent runtime.
 
 ### Claude Code (this repo)
 
-`.claude/skills/` symlinks into the plugin, so after cloning the repo the skills are auto-discovered by Claude Code — invoke with `/install`, `/sdk`, `/dev-stack`, or `/cve-remediation`, or let Claude trigger them automatically based on the description fields.
+`.claude/skills/` symlinks into the plugin, so after cloning the repo the skills are auto-discovered by Claude Code — invoke with `/install`, `/sdk`, `/dev-stack`, `/cve-remediation`, or `/pr-review`, or let Claude trigger them automatically based on the description fields.
 
 ### Claude Code (install globally, any repo)
 

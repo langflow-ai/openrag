@@ -2475,3 +2475,132 @@ async def test_a_filter_that_cannot_be_read_during_an_outage_does_not_use_an_att
 
     row = (await _rows(membership_db, "t1"))["/a"]
     assert (row.state, row.attempt_count) == ("pending", 0)
+
+
+class _LabelStore(_FakeOpenSearch):
+    """Keeps each document's labels, so a test can see what a write left behind."""
+
+    def __init__(self, filters, documents):
+        super().__init__(filters)
+        self.labels = {doc: set() for doc in documents}
+        self.lock_held_during_adds: list[bool] = []
+
+    @staticmethod
+    def _document_ids(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("term", "terms") and "document_id" in value:
+                    ids = value["document_id"]
+                    yield from ids if isinstance(ids, list) else [ids]
+                else:
+                    yield from _LabelStore._document_ids(value)
+        elif isinstance(node, list):
+            for item in node:
+                yield from _LabelStore._document_ids(item)
+
+    async def update_by_query(self, index, body, **kwargs):
+        self.update_by_query_calls.append({"index": index, "body": body, **kwargs})
+        adding = "add(label)" in body["script"]["source"]
+        if adding:
+            self.lock_held_during_adds.append(
+                collection_membership.membership_lock("user-1").locked()
+            )
+        labels = set(body["script"]["params"]["labels"])
+        matched = [doc for doc in self._document_ids(body["query"]) if doc in self.labels]
+        for doc in matched:
+            self.labels[doc] = self.labels[doc] | labels if adding else self.labels[doc] - labels
+        return {
+            "total": len(matched),
+            "updated": len(matched),
+            "version_conflicts": 0,
+            "failures": [],
+        }
+
+
+@pytest.mark.asyncio
+async def test_a_removal_finished_while_recovery_was_paused_is_not_undone(
+    monkeypatch, membership_db
+):
+    """Recovery read its pending rows, then a removal completed, then recovery resumed."""
+    import asyncio
+    from datetime import timedelta
+
+    from db.repositories.membership_intent_repo import MembershipIntentRepo
+    from services import membership_ledger
+
+    fake = _LabelStore({"f1": {"query_data": _query_data()}}, ["doc-a", "doc-b"])
+    _install(monkeypatch, fake)
+    removed = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    unaffected = _queued("/b", status=TaskStatus.COMPLETED, document_id="doc-b")
+    for ft in (removed, unaffected):
+        await membership_ledger.record_intents("user-1", "t1", [ft])
+        await membership_ledger.checkpoint(ft, "user-1")
+
+    read_rows, resume = asyncio.Event(), asyncio.Event()
+    list_pending = MembershipIntentRepo.list_pending
+
+    async def paused_after_reading(self, **kwargs):
+        rows = await list_pending(self, **kwargs)
+        read_rows.set()
+        await resume.wait()
+        return rows
+
+    monkeypatch.setattr(MembershipIntentRepo, "list_pending", paused_after_reading)
+    recovery = asyncio.create_task(membership_ledger.reconcile_pending(idle_for=timedelta(0)))
+    await read_rows.wait()
+
+    result = await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
+    assert result["failed"] == []
+    resume.set()
+    summary = await recovery
+
+    rows = await _rows(membership_db, "t1")
+    assert fake.labels["doc-a"] == set()
+    assert fake.labels["doc-b"] == {"collection:f1"}
+    assert (rows["/a"].state, rows["/b"].state) == ("abandoned", "applied")
+    assert summary.applied == 1
+    # Every recovery write was made under the owner's lock, the one removals take.
+    assert fake.lock_held_during_adds == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_removal_waits_for_the_recovery_write_in_progress(monkeypatch, membership_db):
+    """A removal that starts during a recovery write ends after it, so it wins."""
+    import asyncio
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _LabelStore({"f1": {"query_data": _query_data()}}, ["doc-a"])
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    writing, finish = asyncio.Event(), asyncio.Event()
+    write = fake.update_by_query
+
+    async def slow_write(index, body, **kwargs):
+        if "add(label)" in body["script"]["source"]:
+            writing.set()
+            await finish.wait()
+        return await write(index, body, **kwargs)
+
+    fake.update_by_query = slow_write
+    recovery = asyncio.create_task(membership_ledger.reconcile_pending(idle_for=timedelta(0)))
+    await writing.wait()
+    removal = asyncio.create_task(update_filter_documents("f1", "remove", ["doc-a"], "user-1"))
+    await asyncio.sleep(0.05)
+    assert not removal.done()
+    finish.set()
+    await recovery
+    await removal
+
+    assert fake.labels["doc-a"] == set()
+
+
+def test_the_anonymous_aliases_share_one_membership_lock():
+    lock = collection_membership.membership_lock(None)
+    assert collection_membership.membership_lock("") is lock
+    assert collection_membership.membership_lock("anonymous") is lock
+    assert collection_membership.membership_lock("user-1") is not lock

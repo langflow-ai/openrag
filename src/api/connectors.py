@@ -2363,6 +2363,10 @@ async def connector_sync(
                         )
 
             await _ensure_index_exists(jwt_token)
+            # What is left after labeling. A selected folder expands into its
+            # children inside the sync, so the cap must travel with the request
+            # instead of counting the folder as one file.
+            ingest_budget = file_budget
             if file_budget is not None:
                 selected_files, _file_budget = _take_file_budget(selected_files, file_budget)
                 kept = set(selected_files)
@@ -2383,7 +2387,7 @@ async def connector_sync(
                 selected_files,
                 jwt_token=jwt_token,
                 file_infos=file_infos,
-                max_files=body.max_files,
+                max_files=ingest_budget,
                 ingest_settings=body.settings,
                 replace_duplicates=body.replace_duplicates,
                 preview_mode=preview_mode,
