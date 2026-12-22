@@ -13,6 +13,7 @@ from config.settings import (
     DLS_PRINCIPAL_INDEX_NAME,
     IBM_AUTH_ENABLED,
     INDEX_BODY,
+    METADATA_DYNAMIC_TEMPLATES,
     OPENRAG_SKIP_OS_SECURITY_SETUP,
     OPENSEARCH_NUMBER_OF_REPLICAS,
     OPENSEARCH_NUMBER_OF_SHARDS,
@@ -113,6 +114,57 @@ async def _ensure_field_mappings(
             "Failed to ensure OpenSearch field mappings",
             index_name=index_name,
             fields=list(field_mappings),
+            error=str(e),
+        )
+
+
+async def _ensure_dynamic_templates(
+    os_client,
+    index_name: str,
+    templates: list[dict],
+) -> None:
+    """Add missing dynamic templates to an existing index, matched by name.
+
+    put_mapping replaces the whole dynamic_templates list, so the index's
+    current templates are sent back with the missing ones in front of them.
+    OpenSearch applies the first template that matches a new field, so an
+    existing rule that also matches (all strings as text, say) can't override
+    the added ones. Templates only shape fields the index has not mapped yet;
+    fields it already has keep their mapping until the index is reindexed.
+
+    If index_name is an alias, the response is keyed by the concrete index.
+    An alias over several indexes is skipped: their templates can differ, and
+    one merged list would overwrite the others.
+    """
+    try:
+        current_mapping = await os_client.indices.get_mapping(index=index_name)
+        if len(current_mapping) != 1:
+            logger.warning(
+                "Skipped adding OpenSearch dynamic templates: expected one index",
+                index_name=index_name,
+                indexes=list(current_mapping),
+            )
+            return
+        ((_, index_mapping),) = current_mapping.items()
+        mappings = index_mapping.get("mappings", {})
+        current = list(mappings.get("dynamic_templates", []))
+        present = {name for entry in current for name in entry}
+        missing = [entry for entry in templates if not present.intersection(entry)]
+
+        if missing:
+            await os_client.indices.put_mapping(
+                index=index_name,
+                body={"dynamic_templates": [*missing, *current]},
+            )
+            logger.info(
+                "Added OpenSearch dynamic templates",
+                index_name=index_name,
+                templates=[name for entry in missing for name in entry],
+            )
+    except Exception as e:
+        logger.warning(
+            "Failed to ensure OpenSearch dynamic templates",
+            index_name=index_name,
             error=str(e),
         )
 
@@ -243,6 +295,9 @@ async def _ensure_opensearch_index():
                 index_name,
                 {"allowed_principal_labels": ACL_PRINCIPAL_LABELS_MAPPING},
             )
+            await _ensure_dynamic_templates(
+                clients.opensearch, index_name, METADATA_DYNAMIC_TEMPLATES
+            )
             await _ensure_index_replicas(clients.opensearch, index_name)
             return
 
@@ -331,6 +386,7 @@ async def init_index(opensearch_client=None, admin_username: str = None):
                 index_name,
                 {"allowed_principal_labels": ACL_PRINCIPAL_LABELS_MAPPING},
             )
+            await _ensure_dynamic_templates(os_client, index_name, METADATA_DYNAMIC_TEMPLATES)
             await _ensure_index_replicas(os_client, index_name)
             await TelemetryClient.send_event(
                 Category.OPENSEARCH_INDEX, MessageId.ORB_OS_INDEX_EXISTS
