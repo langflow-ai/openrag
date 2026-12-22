@@ -1,0 +1,388 @@
+"""Keep filter membership intent outside the process that ingests the file.
+
+Membership is written only after OpenSearch has indexed a file, by the backend
+that owns the task in memory. If that process is lost first, the task and its
+remaining filter intent go with it, while indexed content and any partial
+labels stay behind. This module persists the intent when the task is created,
+keeps it current as the document becomes known, and records the outcome. A
+reconciler finishes what a lost process left (:func:`reconcile_pending`).
+
+Lifecycle of a row (``db.models.membership_intent``):
+
+* ``pending``   — recorded when the task is created. Stays pending until every
+  requested filter has been written, or until it is given up on.
+* ``applied``   — every requested filter was written to the file's chunks.
+* ``abandoned`` — nothing left to finish: the file failed or was cancelled, no
+  document could be identified, or the retry budget is spent.
+
+:func:`record_intents` fails the request when the intent cannot be saved: a
+request for membership that nothing remembers must not be accepted. The other
+writes are best effort, because by then the intent exists and recovery can
+still resolve the file from what is stored.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Collection, Iterable
+from dataclasses import dataclass, field
+from datetime import timedelta
+
+from db.models.membership_intent import MembershipIntent
+from db.repositories.membership_intent_repo import MembershipIntentRepo, load_filter_ids
+from models.tasks import FileTask, TaskStatus, UploadTask
+from utils.logging_config import get_logger
+
+logger = get_logger(__name__)
+
+DEFAULT_MAX_ATTEMPTS = 5
+# A row touched this recently is left alone: its task may be about to register.
+_RECONCILE_IDLE = timedelta(seconds=60)
+_RETAIN_FINISHED = timedelta(days=7)
+_RECONCILE_BATCH = 500
+_ANONYMOUS = "anonymous"
+
+
+class MembershipIntentError(RuntimeError):
+    """The filter intent of an ingest could not be saved, so the ingest was not started."""
+
+
+def max_attempts() -> int:
+    """Passes allowed before a row is abandoned (``OPENRAG_MEMBERSHIP_MAX_ATTEMPTS``)."""
+    raw = os.getenv("OPENRAG_MEMBERSHIP_MAX_ATTEMPTS")
+    try:
+        value = int(raw) if raw else DEFAULT_MAX_ATTEMPTS
+    except ValueError:
+        return DEFAULT_MAX_ATTEMPTS
+    return value if value > 0 else DEFAULT_MAX_ATTEMPTS
+
+
+def _session_factory():
+    from db import engine as db_engine
+
+    if db_engine.SessionLocal is None:
+        db_engine.init_engine()
+    return db_engine.SessionLocal
+
+
+async def record_intents(user_id: str, task_id: str, file_tasks: Iterable[FileTask]) -> None:
+    """Save the filter intent of every file that asked for filters.
+
+    Raises :class:`MembershipIntentError` when it cannot be saved. Nothing has
+    been started yet at that point, so the caller can fail the request cleanly.
+    """
+    requested = [ft for ft in file_tasks if ft.filter_ids]
+    if not requested:
+        return
+    try:
+        async with _session_factory()() as session:
+            repo = MembershipIntentRepo(session)
+            rows = [
+                (
+                    ft,
+                    await repo.record(
+                        user_id,
+                        task_id,
+                        ft.file_path,
+                        ft.filter_ids,
+                        filename=ft.filename,
+                        connector_type=ft.connector_type,
+                        connector_file_id=ft.connector_file_id,
+                    ),
+                )
+                for ft in requested
+            ]
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "Could not save knowledge filter membership intent",
+            task_id=task_id,
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+        raise MembershipIntentError(
+            "The request to add documents to knowledge filters could not be saved"
+        ) from exc
+    for ft, row in rows:
+        ft.membership_intent_id = row.id
+
+
+async def checkpoint(file_task: FileTask, user_id: str | None = None) -> bool:
+    """Persist what is now known about a file: its filters and the document.
+
+    Called when a replace has merged in earlier memberships and when a file
+    finishes, so the stored row names the document whose chunks the task wrote.
+    A file whose filters only arose from a replace has no row yet; one is
+    created here, which needs the file's ``task_id``.
+
+    Returns False when the write failed or could not be made (logged, never
+    raised).
+    """
+    try:
+        async with _session_factory()() as session:
+            repo = MembershipIntentRepo(session)
+            if not file_task.membership_intent_id:
+                if not file_task.filter_ids:
+                    return True
+                if not file_task.task_id:
+                    # Not part of a task, so no finalizer exists that could be lost.
+                    return True
+                row = await repo.record(
+                    user_id or _ANONYMOUS,
+                    file_task.task_id,
+                    file_task.file_path,
+                    file_task.filter_ids,
+                    filename=file_task.filename,
+                    connector_type=file_task.connector_type,
+                    connector_file_id=file_task.connector_file_id,
+                )
+                file_task.membership_intent_id = row.id
+            row = await repo.update(
+                file_task.membership_intent_id,
+                filter_ids=list(file_task.filter_ids),
+                connector_type=file_task.connector_type,
+                connector_file_id=file_task.connector_file_id,
+                document_id=file_task.document_id,
+                ingest_run_id=file_task.ingest_run_id,
+                filename=file_task.filename,
+            )
+            if file_task.status == TaskStatus.FAILED:
+                # Failed, or cut short by a cancel or shutdown: not ingested
+                # whole, so there is nothing to label. A retry reopens the row.
+                await repo.mark_abandoned(
+                    file_task.membership_intent_id, file_task.error or "The file was not ingested"
+                )
+            await session.commit()
+        return row is not None
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "Could not update knowledge filter membership intent",
+            intent_id=file_task.membership_intent_id,
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+        return False
+
+
+def _deleted_at_source(file_task: FileTask) -> bool:
+    result = file_task.result if isinstance(file_task.result, dict) else {}
+    return result.get("reason") == "deleted_at_source"
+
+
+def _warning(file_task: FileTask) -> str:
+    result = file_task.result if isinstance(file_task.result, dict) else {}
+    return str(result.get("collection_warning") or "Filter membership was not written")
+
+
+async def record_outcomes(upload_task: UploadTask) -> None:
+    """Record, per file, how the task's membership pass ended.
+
+    A file that is still in flight (another batch appended to the task) is left
+    alone. Never raises; a row that is not updated stays pending, so the
+    reconciler will look at it again.
+    """
+    files = [ft for ft in upload_task.file_tasks.values() if ft.membership_intent_id]
+    if not files:
+        return
+    try:
+        async with _session_factory()() as session:
+            repo = MembershipIntentRepo(session)
+            for ft in files:
+                intent_id = ft.membership_intent_id
+                assert intent_id is not None
+                if ft.collection_labels_applied:
+                    await repo.mark_applied(intent_id)
+                elif ft.status in (TaskStatus.FAILED, TaskStatus.CANCELLED):
+                    await repo.mark_abandoned(intent_id, ft.error or "The file was not ingested")
+                elif _deleted_at_source(ft):
+                    # Removed from the index because it vanished at the source:
+                    # no document exists to label.
+                    await repo.mark_abandoned(intent_id, "The file no longer exists at the source")
+                elif ft.status in (TaskStatus.COMPLETED, TaskStatus.SKIPPED):
+                    await repo.record_attempt(intent_id, _warning(ft))
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "Could not record knowledge filter membership outcomes",
+            task_id=upload_task.task_id,
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+
+
+async def reopen(file_tasks: Iterable[FileTask]) -> None:
+    """Take files back up for a retry: their intent is owed again."""
+    ids = [ft.membership_intent_id for ft in file_tasks if ft.membership_intent_id]
+    if not ids:
+        return
+    try:
+        async with _session_factory()() as session:
+            repo = MembershipIntentRepo(session)
+            for intent_id in ids:
+                await repo.reopen(intent_id)
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "Could not reopen knowledge filter membership intent for a retry",
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+
+
+async def abandon(file_tasks: Iterable[FileTask], reason: str) -> None:
+    """Give up on files the user cancelled; nothing is left to label."""
+    ids = [ft.membership_intent_id for ft in file_tasks if ft.membership_intent_id]
+    if not ids:
+        return
+    try:
+        async with _session_factory()() as session:
+            repo = MembershipIntentRepo(session)
+            for intent_id in ids:
+                await repo.mark_abandoned(intent_id, reason)
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "Could not abandon knowledge filter membership intent",
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+
+
+@dataclass
+class ReconcileSummary:
+    applied: int = 0
+    retry_later: int = 0
+    abandoned: int = 0
+    pruned: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def examined(self) -> int:
+        return self.applied + self.retry_later + self.abandoned
+
+
+def _file_task_for(row: MembershipIntent) -> FileTask | None:
+    """A file task describing what the row owes, or None when nothing can be done.
+
+    With a document id the chunks are addressed directly (and only the stored
+    generation, when one was recorded). Otherwise a connector file is looked up
+    by its source id. A plain upload that never got a document id has no stable
+    identity, and a filename can belong to a different document, so it is not
+    guessed at.
+    """
+    common = dict(
+        file_path=row.file_key,
+        filename=row.filename,
+        filter_ids=tuple(load_filter_ids(row)),
+        connector_file_id=row.connector_file_id,
+        connector_type=row.connector_type,
+        membership_intent_id=row.id,
+    )
+    if row.document_id:
+        return FileTask(
+            status=TaskStatus.COMPLETED,
+            document_id=row.document_id,
+            ingest_run_id=row.ingest_run_id,
+            **common,
+        )
+    if row.connector_file_id:
+        return FileTask(status=TaskStatus.SKIPPED, **common)
+    return None
+
+
+async def reconcile_pending(
+    *,
+    live_task_ids: Collection[str] = (),
+    user_id: str | None = None,
+    idle_for: timedelta = _RECONCILE_IDLE,
+) -> ReconcileSummary:
+    """Finish membership that a lost process left undone.
+
+    Writes are the ones the task finalizer makes and are idempotent, so running
+    this again, or alongside a late finalizer, is safe. ``live_task_ids`` names
+    tasks this process still owns; they finish themselves. ``user_id`` limits
+    the pass to one user's files.
+    """
+    from config.settings import clients
+    from services.collection_membership import apply_labels_to_files
+
+    summary = ReconcileSummary()
+    if clients.opensearch is None:
+        # Not a failed attempt: the index is not reachable yet.
+        return summary
+
+    async with _session_factory()() as session:
+        repo = MembershipIntentRepo(session)
+        rows = await repo.list_pending(
+            exclude_task_ids=live_task_ids,
+            user_id=user_id,
+            idle_for=idle_for,
+            limit=_RECONCILE_BATCH,
+        )
+
+    by_user: dict[str, list[tuple[MembershipIntent, FileTask]]] = {}
+    unidentifiable: list[str] = []
+    for row in rows:
+        file_task = _file_task_for(row)
+        if file_task is None:
+            unidentifiable.append(row.id)
+        else:
+            by_user.setdefault(row.user_id, []).append((row, file_task))
+
+    results: list[tuple[str, bool, str | None]] = []
+    for owner, entries in by_user.items():
+        try:
+            await apply_labels_to_files(
+                [file_task for _, file_task in entries], owner, f"membership-reconcile:{owner}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Reconciling knowledge filter membership failed",
+                user_id=owner,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            summary.errors.append(str(exc))
+        for row, file_task in entries:
+            applied = file_task.collection_labels_applied
+            results.append((row.id, applied, None if applied else _warning(file_task)))
+
+    budget = max_attempts()
+    try:
+        async with _session_factory()() as session:
+            repo = MembershipIntentRepo(session)
+            for intent_id in unidentifiable:
+                await repo.mark_abandoned(
+                    intent_id, "The ingest did not record which document it wrote"
+                )
+                summary.abandoned += 1
+            for intent_id, applied, error in results:
+                if applied:
+                    await repo.mark_applied(intent_id)
+                    summary.applied += 1
+                    continue
+                row = await repo.record_attempt(intent_id, error)
+                if row is not None and row.attempt_count >= budget:
+                    await repo.mark_abandoned(intent_id, error)
+                    summary.abandoned += 1
+                else:
+                    summary.retry_later += 1
+            summary.pruned = await repo.prune_finished(_RETAIN_FINISHED)
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "Could not record the outcome of reconciling knowledge filter membership",
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+        summary.errors.append(str(exc))
+
+    if summary.examined or summary.errors:
+        logger.info(
+            "Reconciled knowledge filter membership",
+            applied=summary.applied,
+            retry_later=summary.retry_later,
+            abandoned=summary.abandoned,
+            pruned=summary.pruned,
+        )
+    return summary

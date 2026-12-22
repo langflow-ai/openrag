@@ -29,6 +29,11 @@ USER = User(user_id="user-1", email="u@example.com", name="User", jwt_token="Bea
 # --- access check -----------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _ledger(membership_db):
+    """Filter intent is saved to the ledger; give every test here a real one."""
+
+
 class _FilterService:
     def __init__(self, visible: set[str], query_data: dict[str, str] | None = None):
         self.visible = visible
@@ -1706,3 +1711,505 @@ async def test_label_id_lookup_failure_marks_the_batch_failed(monkeypatch):
     assert result["not_found"] == []
     assert fake.update_by_query_calls == []
     assert fake.filter_updates == []
+
+
+# --- durable intent: a lost worker does not lose the membership ---------------
+
+
+async def _rows(factory, task_id=None):
+    from db.repositories.membership_intent_repo import MembershipIntentRepo
+
+    async with factory() as session:
+        repo = MembershipIntentRepo(session)
+        if task_id is not None:
+            return {row.file_key: row for row in await repo.list_for_task(task_id)}
+        return {row.file_key: row for row in await repo.list_pending(limit=100)}
+
+
+def _queued(path, **fields):
+    return FileTask(
+        file_path=path,
+        filename=fields.pop("filename", path),
+        filter_ids=fields.pop("filter_ids", ("f1",)),
+        task_id=fields.pop("task_id", "t1"),
+        **fields,
+    )
+
+
+async def _lose_worker_during_labeling(monkeypatch, fake, upload_task):
+    """The process dies once indexing is done and labeling has begun."""
+    import asyncio
+
+    real = fake.update_by_query
+    fake.update_by_query = AsyncMock(side_effect=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await apply_collection_labels(upload_task, "user-1")
+    fake.update_by_query = real
+
+
+@pytest.mark.asyncio
+async def test_create_custom_task_saves_the_filter_intent_before_starting(
+    monkeypatch, membership_db
+):
+    from services.task_service import TaskService
+
+    service = TaskService(document_service=Mock(), ingestion_timeout=2)
+    monkeypatch.setattr(service, "background_custom_processor", AsyncMock())
+
+    task_id = await service.create_custom_task(
+        "user-1", ["/a", "/b"], processor=Mock(), filter_ids=["f1", "f2"]
+    )
+
+    rows = await _rows(membership_db, task_id)
+    assert set(rows) == {"/a", "/b"}
+    for row in rows.values():
+        assert (row.user_id, row.state) == ("user-1", "pending")
+        assert json.loads(row.filter_ids) == ["f1", "f2"]
+    task = service.task_store["user-1"][task_id]
+    assert {ft.membership_intent_id for ft in task.file_tasks.values()} == {
+        row.id for row in rows.values()
+    }
+
+
+@pytest.mark.asyncio
+async def test_connector_task_saves_each_file_under_its_source_id(monkeypatch, membership_db):
+    from models.processors import ConnectorFileProcessor
+    from services.task_service import TaskService
+
+    service = TaskService(document_service=Mock(), ingestion_timeout=2)
+    monkeypatch.setattr(service, "background_custom_processor", AsyncMock())
+    processor = Mock(spec=ConnectorFileProcessor)
+    processor.connector_type = "aws_s3"
+
+    task_id = await service.create_custom_task(
+        "user-1", ["b::folder-b/report.pdf"], processor=processor, filter_ids=["f1"]
+    )
+
+    row = (await _rows(membership_db, task_id))["b::folder-b/report.pdf"]
+    assert (row.connector_file_id, row.connector_type) == ("b::folder-b/report.pdf", "aws_s3")
+
+
+@pytest.mark.asyncio
+async def test_unsaved_intent_fails_the_request_and_starts_nothing(monkeypatch):
+    from services import membership_ledger
+    from services.task_service import TaskService
+
+    def broken():
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(membership_ledger, "_session_factory", broken)
+    service = TaskService(document_service=Mock(), ingestion_timeout=2)
+    background = AsyncMock()
+    monkeypatch.setattr(service, "background_custom_processor", background)
+
+    with pytest.raises(membership_ledger.MembershipIntentError):
+        await service.create_custom_task("user-1", ["/a"], processor=Mock(), filter_ids=["f1"])
+
+    background.assert_not_called()
+    assert service.task_store == {}
+
+
+@pytest.mark.asyncio
+async def test_a_task_without_filters_writes_no_intent(monkeypatch, membership_db):
+    from services.task_service import TaskService
+
+    service = TaskService(document_service=Mock(), ingestion_timeout=2)
+    monkeypatch.setattr(service, "background_custom_processor", AsyncMock())
+
+    await service.create_custom_task("user-1", ["/a"], processor=Mock())
+
+    assert await _rows(membership_db) == {}
+
+
+@pytest.mark.asyncio
+async def test_reconciler_finishes_membership_a_lost_worker_left_half_done(
+    monkeypatch, membership_db
+):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a", ingest_run_id="run-1")
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    # The file finished indexing and was checkpointed, then the worker died.
+    await membership_ledger.checkpoint(ft, "user-1")
+    await _lose_worker_during_labeling(monkeypatch, fake, _task(ft))
+    assert (await _rows(membership_db, "t1"))["/a"].state == "pending"
+
+    summary = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    assert summary.applied == 1
+    assert _stamped_document_ids(fake) == ["doc-a"]
+    # Only the generation the lost task wrote.
+    assert {"term": {"ingest_run_id": "run-1"}} in (
+        fake.update_by_query_calls[0]["body"]["query"]["bool"]["filter"]
+    )
+    assert (await _rows(membership_db, "t1"))["/a"].state == "applied"
+    assert [fid for fid, _ in fake.filter_updates] == ["f1"]
+
+
+@pytest.mark.asyncio
+async def test_reconciler_leaves_tasks_a_live_process_still_owns(monkeypatch, membership_db):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    summary = await membership_ledger.reconcile_pending(live_task_ids={"t1"}, idle_for=timedelta(0))
+
+    assert summary.examined == 0
+    assert fake.update_by_query_calls == []
+    assert (await _rows(membership_db, "t1"))["/a"].state == "pending"
+
+
+@pytest.mark.asyncio
+async def test_reconciler_ignores_rows_written_a_moment_ago(monkeypatch, membership_db):
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    assert (await membership_ledger.reconcile_pending()).examined == 0
+
+
+@pytest.mark.asyncio
+async def test_task_service_reconcile_skips_its_own_running_tasks(monkeypatch, membership_db):
+    from datetime import timedelta
+
+    from services import membership_ledger
+    from services.task_service import TaskService
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    service = TaskService(document_service=Mock(), ingestion_timeout=2)
+    live = _queued("/live", task_id="live", status=TaskStatus.COMPLETED, document_id="doc-l")
+    lost = _queued("/lost", task_id="lost", status=TaskStatus.COMPLETED, document_id="doc-x")
+    for ft in (live, lost):
+        await membership_ledger.record_intents("user-1", ft.task_id, [ft])
+        await membership_ledger.checkpoint(ft, "user-1")
+    service.task_store["user-1"] = {
+        "live": UploadTask(task_id="live", total_files=1, status=TaskStatus.RUNNING)
+    }
+    assert service.live_task_ids() == {"live"}
+
+    summary = await membership_ledger.reconcile_pending(
+        live_task_ids=service.live_task_ids(), idle_for=timedelta(0)
+    )
+
+    assert summary.applied == 1
+    assert _stamped_document_ids(fake) == ["doc-x"]
+
+
+@pytest.mark.asyncio
+async def test_reconciler_finds_a_connector_file_by_source_id_not_filename(
+    monkeypatch, membership_db
+):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _same_name_documents(
+        fake,
+        [
+            {"document_id": "doc-1", "connector_file_id": "folder-a/r.pdf", "filename": "r.pdf"},
+            {"document_id": "doc-2", "connector_file_id": "folder-b/r.pdf", "filename": "r.pdf"},
+        ],
+    )
+    _install(monkeypatch, fake)
+    # The worker died before the file's document id was ever checkpointed.
+    ft = _queued(
+        "folder-b/r.pdf",
+        filename="r.pdf",
+        connector_file_id="folder-b/r.pdf",
+        connector_type="aws_s3",
+    )
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+
+    summary = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    assert summary.applied == 1
+    assert _stamped_document_ids(fake) == ["doc-2"]
+
+
+@pytest.mark.asyncio
+async def test_reconciler_does_not_guess_a_document_for_an_upload_by_filename(
+    monkeypatch, membership_db
+):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.owned["report.pdf"] = {"document_id": "someone-elses-doc", "labels": []}
+    _install(monkeypatch, fake)
+    ft = _queued("/tmp/x", filename="report.pdf")
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+
+    summary = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    assert summary.abandoned == 1
+    assert fake.update_by_query_calls == []
+    assert (await _rows(membership_db, "t1"))["/tmp/x"].state == "abandoned"
+
+
+@pytest.mark.asyncio
+async def test_reconciler_retries_a_failed_write_then_gives_up(monkeypatch, membership_db):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    monkeypatch.setenv("OPENRAG_MEMBERSHIP_MAX_ATTEMPTS", "2")
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.update_by_query = AsyncMock(side_effect=RuntimeError("boom"))
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    first = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+    row = (await _rows(membership_db, "t1"))["/a"]
+    assert (first.retry_later, row.state, row.attempt_count) == (1, "pending", 1)
+    assert row.last_error
+
+    second = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+    assert second.abandoned == 1
+    assert (await _rows(membership_db, "t1"))["/a"].state == "abandoned"
+
+
+@pytest.mark.asyncio
+async def test_reconciler_waits_while_opensearch_is_unavailable(monkeypatch, membership_db):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+    monkeypatch.setattr("config.settings.clients", SimpleNamespace(opensearch=None))
+
+    await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    row = (await _rows(membership_db, "t1"))["/a"]
+    assert (row.state, row.attempt_count) == ("pending", 0)
+
+
+@pytest.mark.asyncio
+async def test_finalizer_records_each_files_outcome(monkeypatch, membership_db):
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    ok = _queued("/ok", status=TaskStatus.COMPLETED, document_id="doc-ok")
+    failed = _queued("/failed", status=TaskStatus.FAILED, error="corrupt file")
+    unlucky = _queued("/unlucky", status=TaskStatus.COMPLETED, document_id="doc-u")
+    task = _task(ok, failed, unlucky)
+    await membership_ledger.record_intents("user-1", "t1", [ok, failed, unlucky])
+    fake.ubq_responses = [
+        {"total": 1, "updated": 1, "version_conflicts": 0, "failures": []},
+        {"total": 1, "updated": 0, "version_conflicts": 1, "failures": []},
+    ] + [{"total": 1, "updated": 0, "version_conflicts": 1, "failures": []}] * 3
+
+    await apply_collection_labels(task, "user-1")
+    await membership_ledger.record_outcomes(task)
+
+    rows = await _rows(membership_db, "t1")
+    assert rows["/ok"].state == "applied"
+    assert rows["/failed"].state == "abandoned"
+    assert rows["/failed"].last_error == "corrupt file"
+    assert (rows["/unlucky"].state, rows["/unlucky"].attempt_count) == ("pending", 1)
+    assert rows["/unlucky"].last_error
+
+
+@pytest.mark.asyncio
+async def test_memberships_carried_over_by_a_replace_survive_a_lost_worker(
+    monkeypatch, membership_db
+):
+    fake = _FakeOpenSearch(
+        {"f1": {"query_data": _query_data()}, "f2": {"query_data": _query_data()}}
+    )
+    fake.owned["report.pdf"] = {"document_id": "doc-old", "labels": ["collection:f2"]}
+    _install(monkeypatch, fake)
+    # Uploaded without filters; the replace is what finds the old memberships.
+    ft = _queued("/tmp/x", filename="report.pdf", filter_ids=())
+
+    await collection_membership.carry_over_memberships(ft, "report.pdf", "user-1")
+
+    assert ft.filter_ids == ("f2",)
+    rows = await _rows(membership_db, "t1")
+    assert json.loads(rows["/tmp/x"].filter_ids) == ["f2"]
+    assert ft.membership_intent_id == rows["/tmp/x"].id
+
+
+@pytest.mark.asyncio
+async def test_unsaved_carried_over_memberships_are_reported(monkeypatch):
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.owned["report.pdf"] = {"document_id": "doc-old", "labels": ["collection:f1"]}
+    _install(monkeypatch, fake)
+    monkeypatch.setattr(
+        membership_ledger, "_session_factory", Mock(side_effect=RuntimeError("database is down"))
+    )
+    ft = _queued("/tmp/x", filename="report.pdf", filter_ids=())
+
+    await collection_membership.carry_over_memberships(ft, "report.pdf", "user-1")
+
+    assert ft.collection_carry_over_failed
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_file_abandons_its_intent(monkeypatch, membership_db):
+    from services import membership_ledger
+    from services.task_service import TaskService
+
+    service = TaskService(document_service=Mock(), ingestion_timeout=2)
+    ft = _queued("/a", status=TaskStatus.RUNNING)
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    service.task_store["user-1"] = {
+        "t1": UploadTask(task_id="t1", total_files=1, file_tasks={"/a": ft})
+    }
+
+    assert await service.cancel_file("user-1", "t1", "/a")
+
+    row = (await _rows(membership_db, "t1"))["/a"]
+    assert (row.state, row.last_error) == ("abandoned", "File cancelled by user")
+
+
+@pytest.mark.asyncio
+async def test_task_finalizer_checkpoints_the_document_then_records_the_outcome(
+    monkeypatch, membership_db
+):
+    from services import membership_ledger
+    from services.task_service import TaskService
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.indices = SimpleNamespace(refresh=AsyncMock())
+    _install(monkeypatch, fake)
+
+    class _Processor:
+        async def process_item(self, upload_task, item, file_task):
+            file_task.status = TaskStatus.COMPLETED
+            file_task.document_id = "doc-a"
+            file_task.ingest_run_id = "run-9"
+            upload_task.successful_files += 1
+
+    service = TaskService(document_service=Mock(), ingestion_timeout=2)
+    ft = _queued("/a", filename="a")
+    await membership_ledger.record_intents("user1", "t1", [ft])
+    task = UploadTask(task_id="t1", total_files=1, file_tasks={"/a": ft}, processor=_Processor())
+    service.task_store.setdefault("user1", {})["t1"] = task
+
+    await service.background_custom_processor("user1", "t1", ["/a"])
+
+    row = (await _rows(membership_db, "t1"))["/a"]
+    assert (row.document_id, row.ingest_run_id, row.state) == ("doc-a", "run-9", "applied")
+    assert _stamped_document_ids(fake) == ["doc-a"]
+
+
+@pytest.mark.asyncio
+async def test_a_file_cut_short_is_abandoned_not_labeled_after_a_restart(
+    monkeypatch, membership_db
+):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    # Shutdown cancelled the file mid-ingest; it already knows its document id.
+    ft = _queued(
+        "/a",
+        status=TaskStatus.FAILED,
+        error="File processing task cancelled.",
+        document_id="doc-partial",
+    )
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    summary = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    assert summary.examined == 0
+    assert fake.update_by_query_calls == []
+    assert (await _rows(membership_db, "t1"))["/a"].state == "abandoned"
+
+
+@pytest.mark.asyncio
+async def test_retrying_a_failed_file_reopens_its_intent(monkeypatch, membership_db):
+    from services import membership_ledger
+    from services.task_service import TaskService
+
+    service = TaskService(document_service=Mock(), ingestion_timeout=2)
+    monkeypatch.setattr(service, "background_custom_processor", AsyncMock())
+    ft = _queued(
+        "folder/a.pdf", status=TaskStatus.FAILED, error="Ingestion service connection was lost."
+    )
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+    assert (await _rows(membership_db, "t1"))["folder/a.pdf"].state == "abandoned"
+    upload_task = UploadTask(
+        task_id="t1",
+        total_files=1,
+        processed_files=1,
+        failed_files=1,
+        file_tasks={"folder/a.pdf": ft},
+        status=TaskStatus.COMPLETED,
+        processor=Mock(),
+    )
+    service.task_store["user-1"] = {"t1": upload_task}
+
+    result = await service.retry_failed_files("user-1", "t1", retryable_only=False)
+
+    assert result["retried"] == 1
+    assert (await _rows(membership_db, "t1"))["folder/a.pdf"].state == "pending"
+
+
+@pytest.mark.asyncio
+async def test_reconciling_does_not_use_up_task_sequence_numbers(monkeypatch, membership_db):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+    before = UploadTask(task_id="x", total_files=0).sequence_number
+
+    await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    assert UploadTask(task_id="y", total_files=0).sequence_number == before + 1
+
+
+@pytest.mark.asyncio
+async def test_a_file_deleted_at_the_source_is_closed_not_retried(monkeypatch, membership_db):
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    ft = _queued(
+        "b::gone.pdf",
+        status=TaskStatus.COMPLETED,
+        result={"status": "completed", "reason": "deleted_at_source"},
+        connector_file_id="b::gone.pdf",
+    )
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    task = _task(ft)
+
+    await apply_collection_labels(task, "user-1")
+    await membership_ledger.record_outcomes(task)
+
+    assert (await _rows(membership_db, "t1"))["b::gone.pdf"].state == "abandoned"

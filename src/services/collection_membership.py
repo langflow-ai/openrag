@@ -363,6 +363,12 @@ async def carry_over_memberships(file_task: FileTask, filename: str, user_id: st
     ]
     if previous:
         file_task.filter_ids = tuple(dict.fromkeys([*file_task.filter_ids, *previous]))
+        # The old chunks, the only other place these memberships live, are about
+        # to be deleted. Save them first so a lost worker cannot drop them.
+        from services import membership_ledger
+
+        if not await membership_ledger.checkpoint(file_task, user_id):
+            file_task.collection_carry_over_failed = True
 
 
 async def _find_own_document_id(
@@ -681,18 +687,26 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
     to label, a filter that could not be loaded, a failed label write
     (including chunks still conflicted after retries), or a failed condition
     write. The file stays COMPLETED (or SKIPPED), because its chunks were
-    indexed, and is not marked labeled. Nothing retries it automatically: only
-    a later finalizer of the same task (files appended with
-    ``existing_task_id``) runs this again, and a success there clears the
-    warning. Every write is idempotent, so running again is safe.
+    indexed, and is not marked labeled. It is retried by a later finalizer of
+    the same task (files appended with ``existing_task_id``) or by the
+    reconciler, and a success there clears the warning. Every write is idempotent, so running again is safe.
+
+    A file that is still unlabeled when the task finishes, or whose worker is
+    lost first, is finished later by ``membership_ledger.reconcile_pending``
+    from the intent saved when the task was created.
     """
-    for file_task in upload_task.file_tasks.values():
+    await apply_labels_to_files(list(upload_task.file_tasks.values()), user_id, upload_task.task_id)
+
+
+async def apply_labels_to_files(
+    file_tasks: list[FileTask], user_id: str | None, task_id: str
+) -> None:
+    """The work of :func:`apply_collection_labels`, on a list of files."""
+    for file_task in file_tasks:
         if file_task.collection_carry_over_failed:
             _warn(file_task)
 
-    candidates = [
-        ft for ft in upload_task.file_tasks.values() if _labelable(ft) or _skipped_by_filename(ft)
-    ]
+    candidates = [ft for ft in file_tasks if _labelable(ft) or _skipped_by_filename(ft)]
     if not candidates:
         return
 
@@ -723,7 +737,7 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
         except Exception as e:
             logger.error(
                 "Failed to look up the document a duplicate file was skipped for",
-                task_id=upload_task.task_id,
+                task_id=task_id,
                 filename=file_task.filename,
                 error=str(e),
             )
@@ -756,7 +770,7 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
             logger.warning(
                 "Knowledge filter no longer exists; skipping collection label",
                 filter_id=filter_id,
-                task_id=upload_task.task_id,
+                task_id=task_id,
             )
 
     # Files whose chunks were labeled, with the live filters they belong to. A
@@ -784,7 +798,7 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
         except Exception as e:
             logger.error(
                 "Failed to apply collection labels",
-                task_id=upload_task.task_id,
+                task_id=task_id,
                 document_id=file_task.document_id,
                 filter_ids=live_ids,
                 error=str(e),

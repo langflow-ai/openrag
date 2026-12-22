@@ -84,6 +84,11 @@ class FileTask:
     # resolved through this id instead of the name.
     connector_file_id: str | None = None
     connector_type: str | None = None
+    # Row in collection_membership_intent holding this file's filter intent
+    # outside the process (services.membership_ledger).
+    membership_intent_id: str | None = None
+    # Task this file belongs to; the intent row is keyed by (task_id, file_path).
+    task_id: str | None = None
 
     @property
     def duration_seconds(self) -> float:
