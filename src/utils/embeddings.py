@@ -19,6 +19,7 @@ async def create_index_body(
     from config.embedding_constants import get_declared_default_embedding_model
     from config.settings import (
         ACL_PRINCIPAL_LABELS_MAPPING,
+        METADATA_DYNAMIC_TEMPLATES,
         OPENSEARCH_NUMBER_OF_REPLICAS,
         OPENSEARCH_NUMBER_OF_SHARDS,
         VECTOR_DIM,
@@ -90,5 +91,8 @@ async def create_index_body(
             "number_of_shards": OPENSEARCH_NUMBER_OF_SHARDS,
             "number_of_replicas": OPENSEARCH_NUMBER_OF_REPLICAS,
         },
-        "mappings": {"properties": properties},
+        "mappings": {
+            "dynamic_templates": METADATA_DYNAMIC_TEMPLATES,
+            "properties": properties,
+        },
     }
