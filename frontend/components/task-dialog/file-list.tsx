@@ -10,12 +10,14 @@ import {
   getDeletedAtSourceMessage,
   getTaskFileDialogStatusLabel,
   getTaskFileName,
+  getTaskFileWarningMessage,
   isTaskFileFailed,
   isTaskFileRetryable,
   type TaskFileNameSort,
 } from "@/lib/task-utils";
 import { cn } from "@/lib/utils";
 import { TaskDialogFileErrorDetails } from "./file-error-details";
+import { TaskDialogFileWarningDetails } from "./file-warning-details";
 
 type TaskDialogFileListTab = "task-ingestions" | "retry-ingestions";
 
@@ -139,6 +141,13 @@ export function TaskDialogFileList({
     listEntries.map(([filePath, fileInfo]) => {
       const fileName = getTaskFileName(filePath, fileInfo);
       const failed = isTaskFileFailed(fileInfo);
+      // A skipped file's reason (e.g. an overwrite that was refused) expands
+      // like a failure's details; without one there is nothing to show.
+      const warningMessage = failed
+        ? undefined
+        : getTaskFileWarningMessage(fileInfo);
+      const expandable = failed || warningMessage !== undefined;
+      const detailsLabel = failed ? "error" : "warning";
       const analysis = analysisByPath.get(filePath);
       const rowStatusLabel = failed
         ? (analysis?.rowStatusLabel ?? "Failed")
@@ -185,10 +194,14 @@ export function TaskDialogFileList({
             ) : (
               <span className="h-4 w-4 shrink-0" aria-hidden />
             )}
-            {failed ? (
+            {expandable ? (
               <button
                 type="button"
-                aria-label={isExpanded ? "Collapse error" : "Expand error"}
+                aria-label={
+                  isExpanded
+                    ? `Collapse ${detailsLabel}`
+                    : `Expand ${detailsLabel}`
+                }
                 aria-expanded={isExpanded}
                 onClick={() =>
                   onExpandedPathChange(isExpanded ? null : filePath)
@@ -209,13 +222,13 @@ export function TaskDialogFileList({
               type="button"
               className={cn(
                 "flex min-w-0 items-center gap-2 text-left",
-                failed && "cursor-pointer",
+                expandable && "cursor-pointer",
               )}
               onClick={() => {
-                if (!failed) return;
+                if (!expandable) return;
                 onExpandedPathChange(isExpanded ? null : filePath);
               }}
-              disabled={!failed}
+              disabled={!expandable}
             >
               <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
               <span
@@ -263,6 +276,9 @@ export function TaskDialogFileList({
               taskError={task.error}
               analysis={analysis}
             />
+          )}
+          {warningMessage !== undefined && isExpanded && (
+            <TaskDialogFileWarningDetails message={warningMessage} />
           )}
         </div>
       );

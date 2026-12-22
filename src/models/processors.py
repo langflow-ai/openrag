@@ -3,7 +3,7 @@ import mimetypes
 import os
 import time
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from config.settings import clients, get_embedding_model, get_index_name, get_openrag_config
 from observability.spans import trace_root, trace_span
@@ -66,7 +66,21 @@ def _prompt_tokens(response: Any) -> int:
 # duplicate warning — but only "skip" means a document with this name is
 # actually indexed. "skip_in_flight" means another file in this batch is still
 # writing it, which is a different fact about the index.
-DUPLICATE_SKIP_ACTIONS = ("skip", "skip_in_flight")
+#
+# "skip_not_replaceable" finishes the same way too, but means the caller asked
+# for a replace and the indexed document is outside what this user may delete:
+# another user owns it (it is visible here only through the source's ACL), or
+# it is shared and the user lacks knowledge:delete:anonymous. It gets its own
+# reason, so the user is told why the update did not apply instead of "already
+# exists".
+DuplicateSkipAction = Literal["skip", "skip_in_flight", "skip_not_replaceable"]
+DuplicateAction = Literal["proceed", "replaced", DuplicateSkipAction]
+# Derived from the type, so the runtime check and the type cannot drift apart.
+DUPLICATE_SKIP_ACTIONS: tuple[DuplicateSkipAction, ...] = get_args(DuplicateSkipAction)
+DUPLICATE_NOT_REPLACEABLE_WARNING = (
+    "A document with this name already exists and could not be replaced. "
+    "You may not have permission to replace it."
+)
 DUPLICATE_CONTENT_WARNING = (
     "Identical content already exists in the knowledge base under a different filename."
 )
@@ -223,10 +237,21 @@ class TaskProcessor:
         opensearch_client,
         *,
         wait_for_visibility: bool = False,
+        on_error: Literal["assume_missing", "assume_exists"] = "assume_missing",
     ) -> bool:
         """
         Check if a document with the given filename already exists in OpenSearch.
         Returns True if any chunks with this filename exist.
+
+        ``on_error`` picks the answer when OpenSearch stays unreachable after
+        retries, or keeps answering from only some shards (a partial result
+        with no match raises ``IncompleteFilenameLookupError`` and is retried
+        like any other failure; one whose responding shards confirmed a match
+        answers True, see ``filename_exists``), as on ``check_document_exists``:
+          * ``"assume_missing"`` (duplicate gate): safer to reprocess than skip.
+          * ``"assume_exists"`` (the re-check after a replace deleted nothing):
+            "missing" would ingest the file next to a document the user may
+            not replace, so an inconclusive answer must keep the skip.
 
         When ``wait_for_visibility`` is True, an empty result is retried a few
         times with backoff before concluding the document is absent. This is for
@@ -235,22 +260,21 @@ class TaskProcessor:
         (default ~1s), and the user-scoped client cannot force an
         ``indices:admin/refresh`` (it lacks the privilege).
         """
-        from utils.opensearch_filenames import find_existing_filenames
+        from utils.opensearch_filenames import filename_exists
 
         max_retries = 3
         retry_delay = 1.0
 
-        candidate_filenames = get_filename_aliases(filename)
-        if not candidate_filenames:
+        if not get_filename_aliases(filename):
             return False
 
         for attempt in range(max_retries):
             try:
                 # One bulk existence check covering every alias — the shared
-                # query semantic used by all duplicate-detection altitudes.
-                if await find_existing_filenames(
-                    candidate_filenames, opensearch_client, get_index_name()
-                ):
+                # query semantic used by all duplicate-detection altitudes, and
+                # the same single-filename rule as the UI pre-check (a partial
+                # lookup that confirmed a match counts as existing).
+                if await filename_exists(filename, opensearch_client, get_index_name()):
                     return True
                 # No alias exists. For post-ingest verification, the document
                 # may not be visible yet within the near-real-time refresh
@@ -269,7 +293,14 @@ class TaskProcessor:
                         error=str(e),
                         attempt=attempt + 1,
                     )
-                    # On final failure, assume document doesn't exist (safer to reprocess than skip)
+                    if on_error == "assume_exists":
+                        logger.warning(
+                            "Filename check inconclusive after retries; "
+                            "assuming the filename exists",
+                            filename=filename,
+                        )
+                        return True
+                    # Safer to reprocess than skip for the duplicate gate.
                     logger.warning(
                         "Assuming filename doesn't exist due to connection issues",
                         filename=filename,
@@ -298,13 +329,15 @@ class TaskProcessor:
         shared: bool = False,
         claim_holder: str | None = None,
         file_task: FileTask | None = None,
-    ) -> Literal["proceed", "skip", "skip_in_flight", "replaced"]:
+    ) -> DuplicateAction:
         """Single duplicate-filename policy shared by every processor.
 
         Checks whether a document with this filename (or one of its aliases)
         is already indexed and applies the caller's replace decision:
 
-          * ``"proceed"``  — no duplicate; continue ingestion.
+          * ``"proceed"``  — no duplicate; continue ingestion. Also returned
+                             when a replace deleted nothing because the
+                             document disappeared in the meantime.
           * ``"skip"``     — a document with this name is indexed and
                              ``replace`` is False; the caller should finish via
                              ``mark_duplicate_skipped``.
@@ -313,6 +346,12 @@ class TaskProcessor:
                              but nothing is indexed under the name *yet*, so a
                              caller must not treat it as a statement about what
                              is in the index (see ``_reconcile_shared_owner``).
+          * ``"skip_not_replaceable"`` — duplicate and ``replace`` is True,
+                             but the delete matched none of its chunks and the
+                             document is still there: it belongs to another
+                             user, or is shared and ``allow_anonymous_delete``
+                             is False. Finishes via
+                             ``mark_duplicate_skipped`` with its own reason.
           * ``"replaced"`` — duplicate and ``replace`` is True; the existing
                              chunks were deleted and the index refreshed, so
                              ingestion can continue.
@@ -356,11 +395,36 @@ class TaskProcessor:
             allow_anonymous_delete=allow_anonymous_delete,
         )
         if deleted == 0:
+            # Zero has two causes. The document can vanish between the existence
+            # check and the delete (a concurrent DELETE /documents takes no
+            # filename claim); then there is nothing left to replace, and
+            # ingesting it as new is the replace the user asked for. Otherwise
+            # it is still there and outside what this user may delete: the
+            # existence check is owner-agnostic (it sees whatever DLS shows),
+            # the delete is not.
+            if not await self.check_filename_exists(
+                filename, opensearch_client, on_error="assume_exists"
+            ):
+                logger.info(
+                    "Existing document disappeared before it could be replaced; "
+                    "ingesting the file as new",
+                    filename=filename,
+                )
+                return "proceed"
+            # "Still indexed" can also mean the re-check was inconclusive and fell
+            # back to assume_exists, so the log does not claim a permission denial.
             logger.warning(
-                "Replacement requested but deletion removed no chunks",
+                "Failed to replace the existing document. Error: it is still indexed "
+                "and the delete matched none of its chunks (outside the user's replace "
+                "scope: owned by another user, shared without "
+                "knowledge:delete:anonymous, or no owner id to scope by; or the "
+                "existence re-check was inconclusive); skipping the file.",
                 filename=filename,
+                owner_user_id=owner_user_id,
+                shared=shared,
+                allow_anonymous_delete=allow_anonymous_delete,
             )
-            return "skip"
+            return "skip_not_replaceable"
         # Refresh so the delete is visible before re-ingest. refresh is
         # index-wide (indices:admin/refresh) and cannot be DLS-scoped, so it
         # must run under the admin/service client, not the user client.
@@ -378,16 +442,29 @@ class TaskProcessor:
         """Identity of this file's run, for the in-flight filename claim."""
         return claim_holder(upload_task.task_id, file_task.file_path)
 
-    def mark_duplicate_skipped(self, upload_task: UploadTask, file_task: FileTask) -> None:
+    def mark_duplicate_skipped(
+        self,
+        upload_task: UploadTask,
+        file_task: FileTask,
+        action: DuplicateSkipAction,
+    ) -> None:
         """Uniform terminal state for a duplicate that was not replaced:
         SKIPPED, counted toward successful files, with a warning the task view
-        surfaces. A declined replacement is a chosen outcome, not an error."""
+        surfaces. A declined replacement is a chosen outcome, not an error.
+
+        ``action`` is what ``resolve_duplicate_filename`` returned. A replace
+        that was not allowed (``"skip_not_replaceable"``) says so; every other
+        skip reports a plain duplicate filename."""
+        if action == "skip_not_replaceable":
+            reason, warning = "duplicate_not_replaceable", DUPLICATE_NOT_REPLACEABLE_WARNING
+        else:
+            reason, warning = "duplicate_filename", DUPLICATE_FILENAME_WARNING
         file_task.status = TaskStatus.SKIPPED
         file_task.error = None
         file_task.result = {
             "status": "skipped",
-            "reason": "duplicate_filename",
-            "warning": DUPLICATE_FILENAME_WARNING,
+            "reason": reason,
+            "warning": warning,
         }
         file_task.updated_at = time.time()
         upload_task.successful_files += 1
@@ -1064,7 +1141,7 @@ class DocumentFileProcessor(TaskProcessor):
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
-                self.mark_duplicate_skipped(upload_task, file_task)
+                self.mark_duplicate_skipped(upload_task, file_task, duplicate_action)
                 return
 
             # Compute hash
@@ -1542,7 +1619,7 @@ class ConnectorFileProcessor(TaskProcessor):
                 # would stamp this file's answer onto another file's chunks.
                 if duplicate_action == "skip":
                     await self._reconcile_shared_owner(file_task.filename, shared)
-                self.mark_duplicate_skipped(upload_task, file_task)
+                self.mark_duplicate_skipped(upload_task, file_task, duplicate_action)
                 return
 
             # Rename cleanup: a connector file keeps a stable id across renames,
@@ -1875,7 +1952,7 @@ class S3FileProcessor(TaskProcessor):
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
-                self.mark_duplicate_skipped(upload_task, file_task)
+                self.mark_duplicate_skipped(upload_task, file_task, duplicate_action)
                 return
 
             suffix = os.path.splitext(item)[1]
@@ -1989,7 +2066,7 @@ class LangflowFileProcessor(TaskProcessor):
                 file_task=file_task,
             )
             if duplicate_action in DUPLICATE_SKIP_ACTIONS:
-                self.mark_duplicate_skipped(upload_task, file_task)
+                self.mark_duplicate_skipped(upload_task, file_task, duplicate_action)
                 return
 
             # Compute the content hash early — before reading file bytes into
