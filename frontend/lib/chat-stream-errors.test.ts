@@ -173,6 +173,12 @@ describe("looksLikeProviderErrorContent", () => {
       ),
       true,
     );
+    assert.equal(
+      looksLikeProviderErrorContent(
+        "Error from provider: You have exceeded your rate limit. Please try again later. Check your plan and billing details for more information about your current usage quota, per-minute token limits, and request concurrency caps. Retry after waiting for the reset window to elapse, or contact your workspace administrator to request a higher allocation for this deployment.",
+      ),
+      true,
+    );
   });
 
   it("recognizes error-shaped unauthorized messages", () => {

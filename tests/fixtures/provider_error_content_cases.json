@@ -10,6 +10,8 @@
   {"text": "OpenAI rate limit reached.", "expected": true},
   {"text": "rate limit: too many requests", "expected": true},
   {"text": "Error from provider: You have exceeded your rate limit. Please try again later.", "expected": true},
+  {"text": "Error from provider: You have exceeded your rate limit. Please try again later. Check your plan and billing details for more information about your current usage quota, per-minute token limits, and request concurrency caps. Retry after waiting for the reset window to elapse, or contact your workspace administrator to request a higher allocation for this deployment.", "expected": true},
+  {"text": "To avoid too many requests, batch calls like {\"items\":[1,2,3]}.", "expected": false},
   {"text": "Unauthorized", "expected": true},
   {"text": "HTTP 401: Unauthorized", "expected": true},
   {"text": "Error: unauthorized", "expected": true},
