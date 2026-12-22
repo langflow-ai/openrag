@@ -34,33 +34,29 @@ RUN chmod -R g=u /usr/share/opensearch
 
 
 ########################################
-# Stage 2: UBI10 runtime image
-########################################
-FROM registry.access.redhat.com/ubi10/ubi:latest
+# Use the Micro RPM database to resolve dependencies without shipping DNF.
+FROM registry.access.redhat.com/ubi10/ubi-micro:latest AS micro
+FROM registry.access.redhat.com/ubi10/ubi:latest AS packages
+COPY --from=micro / /rootfs/
+RUN dnf --installroot=/rootfs --releasever=10 -y \
+    --setopt=install_weak_deps=False --setopt=tsflags=nodocs \
+    install ca-certificates less procps-ng findutils sudo curl-minimal tar gzip which grep sed gawk \
+    && rm -rf /rootfs/var/cache/dnf
 
-USER root
-
-# Update packages and install required tools
-# TODO bring back iostat somehow? sysstat isn't in ubi
-# TODO bring back 'perf' package, but what did we need it for?
-RUN dnf update -y && \
-    dnf install -y --allowerasing \
-      less procps-ng findutils sudo curl tar gzip shadow-utils which && \
-    dnf clean all
-
-# Create opensearch user and group
 ARG UID=1000
 ARG GID=1000
 ARG OPENSEARCH_HOME=/usr/share/opensearch
 
+RUN groupadd --prefix /rootfs -g $GID opensearch \
+    && useradd --prefix /rootfs -u $UID -g $GID -G wheel -M -d $OPENSEARCH_HOME opensearch \
+    && echo "opensearch ALL=(ALL) NOPASSWD:ALL" >> /rootfs/etc/sudoers
+
+FROM registry.access.redhat.com/ubi10/ubi-micro:latest AS runtime
+COPY --from=packages /rootfs/ /
+
+ARG UID=1000
+ARG OPENSEARCH_HOME=/usr/share/opensearch
 WORKDIR $OPENSEARCH_HOME
-
-RUN groupadd -g $GID opensearch && \
-    adduser -u $UID -g $GID -d $OPENSEARCH_HOME opensearch
-
-# Grant the opensearch user sudo privileges (passwordless sudo)
-RUN usermod -aG wheel opensearch && \
-    echo "opensearch ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 
 # Copy OpenSearch from the upstream stage
 COPY --from=upstream_opensearch --chown=$UID:0 $OPENSEARCH_HOME $OPENSEARCH_HOME

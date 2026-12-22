@@ -70,30 +70,23 @@ COPY alembic/ ./alembic/
 COPY openrag-documents/ ./openrag-documents/
 
 # -----------------------------------------------------------------------------
-# Stage: runtime (minimal image)
-# -----------------------------------------------------------------------------
-FROM registry.access.redhat.com/ubi10/python-314-minimal AS runtime
+# Use the Micro RPM database to resolve dependencies without shipping DNF.
+FROM registry.access.redhat.com/ubi10/ubi-micro:latest AS micro
+FROM registry.access.redhat.com/ubi10/ubi:latest AS packages
+COPY --from=micro / /rootfs/
+RUN dnf --installroot=/rootfs --releasever=10 -y \
+    --setopt=install_weak_deps=False --setopt=tsflags=nodocs \
+    install python3.14 ca-certificates openssl curl-minimal util-linux libstdc++ libgomp \
+    && rm -rf /rootfs/var/cache/dnf
 
-# Install runtime dependencies
-USER 0
+# Match the UID/GID used by Podman :U mounts.
+RUN groupadd --prefix /rootfs --gid 1000 appuser \
+    && useradd --prefix /rootfs --uid 1000 --gid 1000 --no-create-home appuser
 
-RUN microdnf update -y \
-    && microdnf install -y \
-    ca-certificates \
-    openssl \
-    shadow-utils \
-    util-linux \
-    && microdnf clean all \
-    && rm -rf /var/cache/yum \
-    && python -m ensurepip --upgrade \
-    && python -m pip install --no-cache-dir --upgrade "pip>=26.1.2" "setuptools>=78.1.1"
+FROM registry.access.redhat.com/ubi10/ubi-micro:latest AS runtime
+COPY --from=packages /rootfs/ /
 
-# Create a non-root user/group.
-# UID/GID 1000 is the conventional first non-root account and
-# matches what Podman's :U volume flag maps to.
-RUN groupadd --gid 1000 appuser \
-    && useradd --uid 1000 --gid 1000 --no-create-home appuser
-
+ENV PYTHONUNBUFFERED=1 PYTHONIOENCODING=UTF-8
 WORKDIR /app
 
 # Copy files directly with non-root ownership to avoid layer duplication via chown -R

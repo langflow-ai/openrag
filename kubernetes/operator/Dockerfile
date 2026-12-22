@@ -13,14 +13,12 @@ COPY internal/ internal/
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o manager cmd/main.go
 
-FROM registry.access.redhat.com/ubi10/ubi-minimal:latest
+# The static manager only needs a trust bundle for outbound HTTPS.
+FROM registry.access.redhat.com/ubi10/ubi:latest AS certs
+RUN dnf upgrade -y ca-certificates
 
-# Refresh base packages to pick up security fixes (e.g. RHSA-2026:42739 / acl)
-# and install CA certificates for HTTPS connections.
-RUN microdnf update -y && \
-    microdnf install -y ca-certificates && \
-    microdnf clean all && \
-    rm -rf /var/cache/yum
+FROM registry.access.redhat.com/ubi10/ubi-micro:latest
+COPY --from=certs /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/certs/ca-certificates.crt
 
 # CWE-426 fix: explicitly set PATH so system-owned directories are always resolved first.
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -28,7 +26,7 @@ ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WORKDIR /
 COPY --from=builder /workspace/manager .
 
-# Use non-root user (default ubi-minimal user)
+# Use non-root user
 USER 65532:65532
 
 ENTRYPOINT ["/manager"]
