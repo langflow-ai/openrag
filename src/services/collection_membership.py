@@ -259,7 +259,10 @@ def filter_scope(filter_doc: dict, own_label: str | None = None) -> list[str]:
 
 
 def build_own_document_chunks_query(
-    document_id: str, user_id: str | None, ingest_run_id: str | None = None
+    document_id: str,
+    user_id: str | None,
+    ingest_run_id: str | None = None,
+    connector_type: str | None = None,
 ) -> dict:
     """Chunks of ``document_id`` that belong to ``user_id``.
 
@@ -271,8 +274,15 @@ def build_own_document_chunks_query(
     ``ingest_run_id`` limits the match to the generation this task wrote.
     Langflow keeps the same document id across content versions, so a task
     that finishes after a later sync must not label the successor.
+
+    ``connector_type`` keeps an id that two connectors share (``bucket::key``,
+    and the hash of that key used as ``document_id``) from labeling the other
+    connector's document. The lookup that found the document already scopes
+    by connector type; the write has to keep that constraint, because a
+    skipped or recovered file often has no ``ingest_run_id`` to tell the two
+    documents apart.
     """
-    query = _ids_query([document_id], user_id)
+    query = _ids_query([document_id], user_id, connector_type)
     if ingest_run_id:
         query["bool"]["filter"].append({"term": {"ingest_run_id": ingest_run_id}})
     return query
@@ -682,18 +692,20 @@ async def _label_document_chunks(
     labels: list[str],
     ingest_run_id: str | None = None,
     *,
+    connector_type: str | None = None,
     lock_held: bool = False,
 ) -> None:
     """Add ``labels`` to the caller's chunks of a document, retrying conflicts.
 
     Raises if any chunk is still unlabeled after the last attempt, or if the
     caller owns no chunks of the document. ``ingest_run_id`` keeps the write
-    on the generation this task indexed.
+    on the generation this task indexed. ``connector_type`` keeps a shared
+    bucket key from labeling another connector's document.
     """
     matched, _ = await _update_chunk_labels(
         os_client,
         index_name,
-        build_own_document_chunks_query(document_id, user_id, ingest_run_id),
+        build_own_document_chunks_query(document_id, user_id, ingest_run_id, connector_type),
         _ADD_LABELS_SCRIPT,
         labels,
         user_id,
@@ -843,6 +855,7 @@ async def apply_labels_to_files(
                 user_id,
                 labels,
                 file_task.ingest_run_id,
+                connector_type=file_task.connector_type,
                 lock_held=lock_held,
             )
         except Exception as e:

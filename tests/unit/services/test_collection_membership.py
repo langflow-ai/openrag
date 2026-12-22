@@ -585,6 +585,80 @@ async def test_filename_duplicate_joins_through_the_callers_existing_document(mo
     assert ft.collection_labels_applied
 
 
+def _clause_matches(clause, chunk) -> bool:
+    """Whether one OpenSearch clause matches a stored chunk."""
+    if "term" in clause:
+        field, value = next(iter(clause["term"].items()))
+        return chunk.get(field) == value
+    if "terms" in clause:
+        field, values = next(iter(clause["terms"].items()))
+        return chunk.get(field.removesuffix(".keyword")) in values
+    body = clause.get("bool") or {}
+    if not all(_clause_matches(part, chunk) for part in body.get("filter") or []):
+        return False
+    should = body.get("should") or []
+    if should:
+        hits = sum(1 for part in should if _clause_matches(part, chunk))
+        if hits < body.get("minimum_should_match", 1):
+            return False
+    return True
+
+
+def _shared_bucket_key_chunks(fake, chunks):
+    """Index whose chunks are filtered by the query the membership code sends.
+
+    Two connectors can store the same ``bucket::key`` and the same hash of that
+    key as ``document_id``. The fake applies the write query, so a missing
+    connector-type constraint shows up as the other provider receiving the label.
+    """
+    fake.chunks = chunks
+
+    async def search(index, body):
+        fake.search_calls.append(body)
+        matches = [chunk for chunk in fake.chunks if _clause_matches(body["query"], chunk)]
+        aggs = body.get("aggs") or {}
+        if "connector_ids" in aggs or "document_ids" in aggs:
+            asked = set((aggs.get("connector_ids") or {}).get("terms", {}).get("include") or [])
+            asked.update((aggs.get("document_ids") or {}).get("terms", {}).get("include") or [])
+            connector_ids = []
+            document_ids = []
+            for chunk in matches:
+                if chunk.get("connector_file_id") in asked:
+                    connector_ids.append(chunk["connector_file_id"])
+                if chunk.get("document_id") in asked:
+                    document_ids.append(chunk["document_id"])
+            return {
+                "aggregations": {
+                    "connector_ids": {
+                        "buckets": [{"key": key} for key in dict.fromkeys(connector_ids)]
+                    },
+                    "document_ids": {
+                        "buckets": [{"key": key} for key in dict.fromkeys(document_ids)]
+                    },
+                }
+            }
+        hits = [{"_source": {"document_id": chunk["document_id"]}} for chunk in matches[:1]]
+        return {"hits": {"hits": hits}}
+
+    async def update_by_query(index, body, **kwargs):
+        fake.update_by_query_calls.append({"index": index, "body": body, **kwargs})
+        labels = body["script"]["params"]["labels"]
+        matched = 0
+        updated = 0
+        for chunk in fake.chunks:
+            if not _clause_matches(body["query"], chunk):
+                continue
+            matched += 1
+            before = list(chunk.get("labels") or [])
+            chunk["labels"] = list(dict.fromkeys([*before, *labels]))
+            if chunk["labels"] != before:
+                updated += 1
+        return {"total": matched, "updated": updated, "version_conflicts": 0, "failures": []}
+
+    fake.search = search
+    fake.update_by_query = update_by_query
+
+
 def _same_name_documents(fake, documents):
     """Search over several documents that share a filename.
 
@@ -686,6 +760,108 @@ async def test_queued_connector_id_never_falls_back_to_a_same_name_document(monk
     assert ft.document_id is None
     assert not ft.collection_labels_applied
     assert "collection_warning" in ft.result
+
+
+@pytest.mark.asyncio
+async def test_completion_labels_only_the_selected_connector_when_bucket_keys_collide(
+    monkeypatch,
+):
+    # aws_s3 and ibm_cos both store "docs::report.pdf". Hashing that key gives
+    # both documents the same document_id, and a skipped file has no
+    # ingest_run_id to tell the two generations apart.
+    bucket_key = "docs::report.pdf"
+    hashed = "hashed-docs-report"
+    chunks = [
+        {
+            "document_id": hashed,
+            "connector_file_id": bucket_key,
+            "connector_type": "aws_s3",
+            "owner": "user-1",
+            "filename": "report.pdf",
+            "labels": [],
+        },
+        {
+            "document_id": hashed,
+            "connector_file_id": bucket_key,
+            "connector_type": "ibm_cos",
+            "owner": "user-1",
+            "filename": "report.pdf",
+            "labels": [],
+        },
+    ]
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _shared_bucket_key_chunks(fake, chunks)
+    _install(monkeypatch, fake)
+    ft = FileTask(
+        file_path=bucket_key,
+        filename="report.pdf",
+        status=TaskStatus.SKIPPED,
+        filter_ids=("f1",),
+        connector_file_id=bucket_key,
+        connector_type="aws_s3",
+    )
+
+    await apply_collection_labels(_task(ft), "user-1")
+
+    assert ft.document_id == hashed
+    assert chunks[0]["labels"] == ["collection:f1"]
+    assert chunks[1]["labels"] == []
+    assert ft.collection_labels_applied
+    query = fake.update_by_query_calls[0]["body"]["query"]
+    assert {"term": {"connector_type": "aws_s3"}} in query["bool"]["filter"]
+
+
+@pytest.mark.asyncio
+async def test_recovery_labels_only_the_selected_connector_when_bucket_keys_collide(
+    monkeypatch, membership_db
+):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    bucket_key = "docs::report.pdf"
+    hashed = "hashed-docs-report"
+    chunks = [
+        {
+            "document_id": hashed,
+            "connector_file_id": bucket_key,
+            "connector_type": "aws_s3",
+            "owner": "user-1",
+            "filename": "report.pdf",
+            "labels": [],
+        },
+        {
+            "document_id": hashed,
+            "connector_file_id": bucket_key,
+            "connector_type": "ibm_cos",
+            "owner": "user-1",
+            "filename": "report.pdf",
+            "labels": [],
+        },
+    ]
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _shared_bucket_key_chunks(fake, chunks)
+    _install(monkeypatch, fake)
+    # A skipped duplicate has no ingest_run_id. After the worker is lost, recovery
+    # writes by the stored document id, which both providers share.
+    ft = _queued(
+        bucket_key,
+        filename="report.pdf",
+        status=TaskStatus.SKIPPED,
+        document_id=hashed,
+        connector_file_id=bucket_key,
+        connector_type="aws_s3",
+    )
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    summary = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    assert summary.applied == 1
+    assert chunks[0]["labels"] == ["collection:f1"]
+    assert chunks[1]["labels"] == []
+    query = fake.update_by_query_calls[0]["body"]["query"]
+    assert {"term": {"connector_type": "aws_s3"}} in query["bool"]["filter"]
 
 
 @pytest.mark.asyncio
@@ -813,6 +989,8 @@ def test_id_lookup_can_be_limited_to_one_connector_type():
     assert {"terms": {"filename": ["report.pdf"]}} in should
     id_clause = next(clause for clause in should if "terms" not in clause)
     assert {"term": {"connector_type": "aws_s3"}} in id_clause["bool"]["filter"]
+    write = build_own_document_chunks_query("hashed-bucket-key", "user-1", connector_type="aws_s3")
+    assert {"term": {"connector_type": "aws_s3"}} in write["bool"]["filter"]
 
 
 def test_label_query_can_be_limited_to_the_indexed_generation():
@@ -1532,6 +1710,47 @@ async def test_label_indexed_documents_fails_only_the_target_that_disappeared(mo
     assert result["updated"] == ["file-2"]
     assert result["failed"] == ["file-1"]
     assert result["not_found"] == []
+
+
+@pytest.mark.asyncio
+async def test_label_indexed_documents_keeps_a_shared_bucket_key_on_one_connector(
+    monkeypatch,
+):
+    bucket_key = "docs::report.pdf"
+    hashed = "hashed-docs-report"
+    chunks = [
+        {
+            "document_id": hashed,
+            "connector_file_id": bucket_key,
+            "connector_type": "aws_s3",
+            "owner": "user-1",
+            "labels": [],
+        },
+        {
+            "document_id": hashed,
+            "connector_file_id": bucket_key,
+            "connector_type": "ibm_cos",
+            "owner": "user-1",
+            "labels": [],
+        },
+    ]
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _shared_bucket_key_chunks(fake, chunks)
+    _install(monkeypatch, fake)
+
+    result = await collection_membership.label_indexed_documents(
+        ["f1"],
+        "user-1",
+        connector_file_ids=[bucket_key],
+        connector_type="aws_s3",
+    )
+
+    assert result["updated"] == [bucket_key]
+    assert result["failed"] == []
+    assert chunks[0]["labels"] == ["collection:f1"]
+    assert chunks[1]["labels"] == []
+    query = fake.update_by_query_calls[0]["body"]["query"]
+    assert {"term": {"connector_type": "aws_s3"}} in query["bool"]["filter"]
 
 
 @pytest.mark.asyncio
