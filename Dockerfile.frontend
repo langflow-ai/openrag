@@ -39,21 +39,22 @@ RUN npm run build \
     && npm prune --omit=dev
 
 # -----------------------------------------------------------------------------
-# Stage: runtime
-# -----------------------------------------------------------------------------
-FROM registry.access.redhat.com/ubi10/nodejs-24-minimal AS runtime
+# Use the Micro RPM database to resolve dependencies without shipping DNF.
+FROM registry.access.redhat.com/ubi10/ubi-micro:latest AS micro
+FROM registry.access.redhat.com/ubi10/ubi:latest AS packages
+COPY --from=micro / /rootfs/
+RUN dnf --installroot=/rootfs --releasever=10 -y \
+    --setopt=install_weak_deps=False --setopt=tsflags=nodocs \
+    install nodejs24 ca-certificates findutils sed \
+    && rm -rf /rootfs/var/cache/dnf
+# The versioned Node.js RPM omits the unversioned command and npm.
+RUN ln -s node-24 /rootfs/usr/bin/node
+
+FROM registry.access.redhat.com/ubi10/ubi-micro:latest AS runtime
+COPY --from=packages /rootfs/ /
 
 WORKDIR /opt/app-root/src
-USER 0
-
-# The npm CLI is only needed to install and build, so the runtime stage drops
-# it. Its bundled dependencies (e.g. undici via node-gyp) otherwise ship in the
-# image and get flagged by scanners (CVE-2026-15157, CVE-2026-16728,
-# CVE-2026-16729).
-RUN microdnf update -y \
-    && microdnf remove -y nodejs24-npm \
-    && microdnf clean all && rm -rf /var/cache/yum
-
+ENV HOME=/opt/app-root/src
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1
 
