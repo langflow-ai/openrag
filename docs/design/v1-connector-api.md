@@ -142,8 +142,8 @@ POST /v1/connectors/sharepoint_onprem/connections
 - `config` holds the type's fields, secrets included; the field list is the type's `config_fields` (the same descriptors the UI form renders).
 - Validation is the UI's Test/Save path (`plugin_test` / `plugin_configure`): unknown or missing fields `422`, failed sign-in `400` with a client-safe reason, encryption key missing `503`.
 - One connection per type and user, as in the UI: a second `POST` returns `409` with the existing `connection_id`; change it with `PATCH`. A `connection_id` in the `POST` body is `400`.
-- `PATCH .../connections/{id}` takes the same body; omitted or empty secret fields keep their stored value, and a credential pair (such as username and password) must change together (`422` otherwise). Another user's connection is `404`.
-- `POST .../connections/test` validates and signs in without saving; with a `connection_id`, the stored values fill the fields the body leaves out.
+- `PATCH .../connections/{id}` takes the same body; omitted or empty secret fields keep their stored value, and a credential pair (such as username and password) must change together (`422` otherwise). Changing the server URL needs the credentials again (`422` otherwise), so stored secrets are never sent to a new host. Another user's connection is `404`.
+- `POST .../connections/test` validates and signs in without saving; with a `connection_id`, the stored values fill the fields the body leaves out, except secrets when the server URL differs (`422`).
 - `GET /v1/connectors` lists `config_fields` for types with `connection_api: true`, so a client can build the `config` without the UI.
 - Secrets are write-only: no response, list or error includes them.
 - Only types with `capabilities.connection_api: true` accept these routes; others return `404`.

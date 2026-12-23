@@ -1426,6 +1426,19 @@ class TaskService:
 
                 retry_candidates.append((file_path, file_task))
 
+            # A failed file's intent was closed with it. The retry owes it again.
+            # Before any state changes, so a failure here leaves nothing retrying.
+            from services import membership_ledger
+
+            try:
+                await membership_ledger.reopen([file_task for _, file_task in retry_candidates])
+            except membership_ledger.MembershipIntentError as exc:
+                return {
+                    "error": "membership_not_saved",
+                    "message": str(exc),
+                    "task_id": task_id,
+                }
+
             now = time.time()
             for file_path, file_task in retry_candidates:
                 if upload_task.failed_files > 0:
@@ -1438,6 +1451,8 @@ class TaskService:
                 file_task.result = None
                 file_task.retry_count += 1
                 file_task.docling_task_id = None
+                file_task.ingest_run_id = None
+                file_task.reserved_run_id = None
                 # Connector tasks use remote IDs as file_path and ingest via Langflow.
                 if os.path.isabs(file_path):
                     file_task.docling_status = DoclingPhaseStatus.PENDING
@@ -1460,18 +1475,6 @@ class TaskService:
                 "status": "no_op",
                 "message": "No retryable files with available source data",
             }
-
-        # A failed file's intent was closed with it. The retry owes it again,
-        # and must be recoverable if this worker is lost too.
-        from services import membership_ledger
-
-        await membership_ledger.reopen(
-            [
-                upload_task.file_tasks[path]
-                for path in paths_to_retry
-                if path in upload_task.file_tasks
-            ]
-        )
 
         background_task = asyncio.create_task(
             self.background_custom_processor(store_user_id, task_id, paths_to_retry, processor)

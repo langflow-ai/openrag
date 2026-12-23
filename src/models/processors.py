@@ -331,7 +331,13 @@ class TaskProcessor:
         On replace, the filters the old chunks belonged to are merged into
         ``file_task.filter_ids`` before they are deleted, so the replacement
         keeps its memberships.
+
+        Unless the file is skipped, its filters and the generation it will be
+        indexed under are saved before this returns and before anything is
+        deleted. Raises if they cannot be saved, leaving the old chunks alone.
         """
+        from services import membership_ledger
+
         if claim_holder is not None and not filename_claims.claim(
             claim_holder, filename, owner_user_id=owner_user_id, shared=shared
         ):
@@ -340,6 +346,8 @@ class TaskProcessor:
             return "skip_in_flight"
 
         if not await self.check_filename_exists(filename, opensearch_client):
+            if file_task is not None:
+                await membership_ledger.reserve_generation(file_task, owner_user_id)
             return "proceed"
         if not replace:
             return "skip"
@@ -353,6 +361,7 @@ class TaskProcessor:
         async with membership_lock(owner_user_id):
             if file_task is not None:
                 await carry_over_memberships(file_task, filename, owner_user_id)
+                await membership_ledger.reserve_generation(file_task, owner_user_id)
             deleted = await self.delete_document_by_filename(
                 filename,
                 opensearch_client,
@@ -883,6 +892,11 @@ class TaskProcessor:
                 allowed_principal_labels = []
 
             filename = original_filename if original_filename else slim_doc["filename"]
+            if file_task is not None and not file_task.reserved_run_id:
+                # Paths without a duplicate check (a single web page).
+                from services import membership_ledger
+
+                await membership_ledger.reserve_generation(file_task, owner_user_id)
             index_context = DocumentIndexContext(
                 document_id=stable_document_id,
                 filename=filename,
@@ -906,21 +920,17 @@ class TaskProcessor:
                 allowed_principals=allowed_principals,
                 allowed_principal_labels=allowed_principal_labels,
                 is_sample_data=is_sample_data,
-                ingest_run_id=f"{stable_document_id}-{uuid.uuid4().hex}",
+                ingest_run_id=(file_task.reserved_run_id if file_task is not None else None)
+                or f"{stable_document_id}-{uuid.uuid4().hex}",
             )
-            # Bind the generation before chunks are published. Recovery that
-            # only knows the source id would otherwise label a later version.
-            if file_task is not None and index_context.ingest_run_id:
+            if file_task is not None and file_task.reserved_run_id:
+                # The generation is already saved. Adding the document id is best
+                # effort: the old chunks may be gone, so this must not stop here.
+                from services import membership_ledger
+
                 file_task.ingest_run_id = index_context.ingest_run_id
                 file_task.document_id = file_task.document_id or stable_document_id
-                if file_task.filter_ids:
-                    from services import membership_ledger
-
-                    if not await membership_ledger.checkpoint(file_task, owner_user_id):
-                        return {
-                            "status": "error",
-                            "error": "The filter membership generation could not be saved",
-                        }
+                await membership_ledger.checkpoint(file_task, owner_user_id)
             parser_name = slim_doc.get("parser")
             if not parser_name:
                 if file_ext in (".txt", ".md"):

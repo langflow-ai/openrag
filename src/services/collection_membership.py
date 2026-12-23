@@ -304,100 +304,87 @@ def _own_filename_query(filename: str, user_id: str | None) -> dict:
     return {"bool": {"filter": [{"terms": {"filename": names}}, _owner_clause(user_id)]}}
 
 
-async def identities_for_removal(identifiers: list[str], user_id: str | None) -> list[str]:
-    """Document id, connector file id, and filename for each removed document.
-
-    A pending intent may know only the connector source id. A removal names the
-    hashed document id or the filename. Expanding the removal's identifiers
-    lets that pending add be retired.
-    """
+async def stable_ids_for(identifier: str, user_id: str | None) -> set[str]:
+    """Document and connector file ids of the chunks a removal of ``identifier`` changes."""
     from config.settings import clients, get_index_name
 
-    os_client = clients.opensearch
-    if os_client is None:
-        raise RuntimeError("OpenSearch client unavailable")
-    found = list(dict.fromkeys(identifiers))
-    for identifier in identifiers:
-        query = _own_document_or_filename_query(identifier, user_id)
-        should = query["bool"]["filter"][0]["bool"]["should"]
-        should.append({"term": {"connector_file_id": identifier}})
-        should.append({"term": {"connector_file_id.keyword": identifier}})
+    async def search(connector_field: str):
+        return await clients.opensearch.search(
+            index=get_index_name(),
+            body={
+                "size": 0,
+                "query": _own_document_or_filename_query(identifier, user_id),
+                "aggs": {
+                    "document_id": {"terms": {"field": "document_id", "size": 1000}},
+                    "connector_file_id": {"terms": {"field": connector_field, "size": 1000}},
+                },
+            },
+        )
 
-        aggs = {
-            "document_id": {"terms": {"field": "document_id", "size": 100}},
-            "connector_file_id": {"terms": {"field": "connector_file_id", "size": 100}},
-            "filename": {"terms": {"field": "filename", "size": 100}},
-        }
-        try:
-            response = await os_client.search(
-                index=get_index_name(), body={"size": 0, "query": query, "aggs": aggs}
-            )
-        except Exception as error:
-            if not _is_text_field_agg_error(error):
-                raise
-            aggs["connector_file_id"] = {
-                "terms": {"field": "connector_file_id.keyword", "size": 100}
-            }
-            response = await os_client.search(
-                index=get_index_name(), body={"size": 0, "query": query, "aggs": aggs}
-            )
-        response = _require_complete_search(response)
-        aggregations = response.get("aggregations") or {}
-        for name in ("document_id", "connector_file_id", "filename"):
-            for bucket in (aggregations.get(name) or {}).get("buckets") or []:
-                key = bucket.get("key")
-                if isinstance(key, str) and key and key not in found:
-                    found.append(key)
-    return found
+    try:
+        response = await search("connector_file_id")
+    except Exception as error:
+        if not _is_text_field_agg_error(error):
+            raise
+        response = await search("connector_file_id.keyword")
+    aggregations = _require_complete_search(response).get("aggregations") or {}
+    return {
+        bucket["key"]
+        for name in ("document_id", "connector_file_id")
+        for bucket in (aggregations.get(name) or {}).get("buckets") or []
+    }
 
 
-async def connector_ids_missing_filters(
-    user_id: str | None,
+async def split_by_membership(
     connector_file_ids: list[str],
     filter_ids: list[str],
+    user_id: str | None,
     connector_type: str | None = None,
-) -> list[str]:
-    """Connector ids whose chunks do not already carry every requested filter.
+) -> tuple[set[str], set[str]]:
+    """``(members, not_owned)``: the ids that need no labeling, and why.
 
-    Files that already have the labels must not consume ``max_files``, or a
-    repeated capped sync keeps re-labeling them and never ingests the rest.
-    When OpenSearch cannot be asked, every id is treated as still needing work.
+    A member already carries every requested label on all its chunks, in filters
+    whose ``labels`` condition is in place (written here if it was missing). An
+    id in neither set needs labeling. When any of this cannot be established,
+    ids are left out of both, so the normal labeling path handles and reports it.
     """
-    if not connector_file_ids or not filter_ids:
-        return list(connector_file_ids)
     from config.settings import clients, get_index_name
 
     os_client = clients.opensearch
-    if os_client is None:
-        return list(connector_file_ids)
+    ids = list(dict.fromkeys(connector_file_ids))
+    if os_client is None or not ids:
+        return set(), set()
     labels = [collection_label(filter_id) for filter_id in filter_ids]
-    missing: list[str] = []
     index_name = get_index_name()
-
-    def total_hits(response) -> int:
-        total = ((response or {}).get("hits") or {}).get("total") or 0
-        if isinstance(total, dict):
-            return int(total.get("value") or 0)
-        return int(total or 0)
-
-    for file_id in connector_file_ids:
-        base = _ids_query([file_id], user_id, connector_type)
-        labeled = {"bool": {"filter": [*base["bool"]["filter"]]}}
-        for label in labels:
-            labeled["bool"]["filter"].append({"term": {"labels": label}})
+    owned: set[str] = set()
+    lacking: set[str] = set()
+    try:
+        for start in range(0, len(ids), _LABEL_ID_BATCH):
+            batch = ids[start : start + _LABEL_ID_BATCH]
+            owned |= await _owned_ids(os_client, index_name, batch, user_id, connector_type)
+            lacking |= await _owned_ids(
+                os_client, index_name, batch, user_id, connector_type, lacking_labels=labels
+            )
+    except Exception as error:
+        logger.warning(
+            "Could not check which documents are already in their filters", error=str(error)
+        )
+        return set(), set()
+    not_owned = set(ids) - owned
+    members = owned - lacking
+    if members:
         try:
-            chunks = total_hits(
-                await os_client.search(index=index_name, body={"size": 0, "query": base})
-            )
-            with_labels = total_hits(
-                await os_client.search(index=index_name, body={"size": 0, "query": labeled})
-            )
-        except Exception:  # noqa: BLE001
-            missing.append(file_id)
-            continue
-        if chunks == 0 or with_labels < chunks:
-            missing.append(file_id)
-    return missing
+            conditions = [await _ensure_filter_condition(os_client, fid) for fid in filter_ids]
+        except Exception as error:
+            logger.warning("Could not check a filter's collection condition", error=str(error))
+            return set(), not_owned
+        if "written" in conditions:
+            from services.search_cache import invalidate_corpus_caches
+
+            invalidate_corpus_caches()
+        if not {"present", "written"}.issuperset(conditions):
+            return set(), not_owned
+    return members, not_owned
 
 
 def _own_document_or_filename_query(identifier: str, user_id: str | None) -> dict:
@@ -427,7 +414,8 @@ async def carry_over_memberships(file_task: FileTask, filename: str, user_id: st
     """Before a replace deletes a file's chunks, keep the filters they belonged to.
 
     The new chunks are labeled when the task completes, from
-    ``file_task.filter_ids``, so the old memberships are merged in there.
+    ``file_task.filter_ids``, so the old memberships are merged in there. The
+    caller saves them (``membership_ledger.reserve_generation``) before deleting.
     """
     from config.settings import clients, get_index_name
 
@@ -470,12 +458,6 @@ async def carry_over_memberships(file_task: FileTask, filename: str, user_id: st
     ]
     if previous:
         file_task.filter_ids = tuple(dict.fromkeys([*file_task.filter_ids, *previous]))
-        # The old chunks, the only other place these memberships live, are about
-        # to be deleted. Save them first so a lost worker cannot drop them.
-        from services import membership_ledger
-
-        if not await membership_ledger.checkpoint(file_task, user_id):
-            file_task.collection_carry_over_failed = True
 
 
 async def _find_own_document_id(
@@ -558,12 +540,15 @@ def task_filters_applied(upload_task: UploadTask) -> bool | None:
 
     Task status stays ``completed`` when the bytes were indexed. Callers that
     treat completion as membership have to read this: it is true only when
-    each file that asked for filters was marked labeled.
+    each file that asked for filters was marked labeled, in filters that all
+    still exist.
     """
     requested = [file_task for file_task in upload_task.file_tasks.values() if file_task.filter_ids]
     if not requested:
         return None
-    return all(file_task.collection_labels_applied for file_task in requested)
+    return all(
+        ft.collection_labels_applied and not ft.collection_filter_missing for ft in requested
+    )
 
 
 def _is_version_conflict(error: Exception) -> bool:
@@ -838,7 +823,14 @@ async def apply_collection_labels(upload_task: UploadTask, user_id: str | None) 
     lost first, is finished later by ``membership_ledger.reconcile_pending``
     from the intent saved when the task was created.
     """
-    await apply_labels_to_files(list(upload_task.file_tasks.values()), user_id, upload_task.task_id)
+    from services import membership_ledger
+
+    files = list(upload_task.file_tasks.values())
+    # Under the lock removals take, so one made while the task ran is seen here
+    # and one made from now on runs after the labels are on.
+    async with membership_lock(user_id):
+        await membership_ledger.forget_removed_filters(ft for ft in files if _wants_membership(ft))
+        await apply_labels_to_files(files, user_id, upload_task.task_id, lock_held=True)
 
 
 async def apply_labels_to_files(
@@ -933,6 +925,9 @@ async def apply_labels_to_files(
     labeled_filters: set[str] = set()
     for file_task in pending:
         live_ids = [fid for fid in file_task.filter_ids if filter_docs.get(fid) is not None]
+        file_task.collection_filter_missing = any(
+            filter_docs.get(fid) is None and fid not in unavailable for fid in file_task.filter_ids
+        )
         if not live_ids:
             if unavailable.intersection(file_task.filter_ids):
                 file_task.collection_index_unavailable = bool(
@@ -969,10 +964,14 @@ async def apply_labels_to_files(
         labeled_filters.update(live_ids)
 
     failed_conditions: set[str] = set()
+    deleted_filters: set[str] = set()
     for filter_id in labeled_filters:
         try:
-            if await _ensure_filter_condition(os_client, filter_id) == "scoped":
+            condition = await _ensure_filter_condition(os_client, filter_id)
+            if condition == "scoped":
                 failed_conditions.add(filter_id)
+            elif condition == "missing":
+                deleted_filters.add(filter_id)
         except Exception as e:
             failed_conditions.add(filter_id)
             if _is_unavailable(e):
@@ -984,6 +983,8 @@ async def apply_labels_to_files(
             )
 
     for file_task, live_ids in labeled_files:
+        if deleted_filters.intersection(live_ids):
+            file_task.collection_filter_missing = True
         if failed_conditions.intersection(live_ids) or unavailable.intersection(
             file_task.filter_ids
         ):
@@ -1105,17 +1106,26 @@ async def _owned_ids(
     ids: list[str],
     user_id: str | None,
     connector_type: str | None = None,
+    *,
+    lacking_labels: list[str] | None = None,
 ) -> set[str]:
     """Which of ``ids`` have a chunk matching :func:`_ids_query`.
+
+    With ``lacking_labels``, only chunks missing at least one of those count.
 
     The aggregations are limited to the requested values with ``include``, so
     other ids on the same chunks can't crowd them out of the buckets.
     """
 
+    query = _ids_query(ids, user_id, connector_type)
+    if lacking_labels:
+        lacks = [{"bool": {"must_not": {"term": {LABELS_FIELD: x}}}} for x in lacking_labels]
+        query["bool"]["filter"].append({"bool": {"should": lacks, "minimum_should_match": 1}})
+
     def body(connector_field: str) -> dict:
         return {
             "size": 0,
-            "query": _ids_query(ids, user_id, connector_type),
+            "query": query,
             "aggs": {
                 "connector_ids": {
                     "terms": {"field": connector_field, "size": len(ids), "include": ids}
@@ -1566,25 +1576,37 @@ async def update_filter_documents(
 
     result: dict[str, list[str]] = {"updated": [], "unchanged": [], "not_found": [], "failed": []}
     identifiers = normalize_filter_ids(list(documents))
-    if action == "remove":
-        # Before the write, so recovery cannot replay an older add after it.
+
+    async def write(identifier: str, *, lock_held: bool = False) -> tuple[int, int]:
+        return await _update_chunk_labels(
+            os_client,
+            index_name,
+            _own_document_or_filename_query(identifier, user_id),
+            script,
+            labels,
+            user_id,
+            lock_held=lock_held,
+        )
+
+    async def remove(identifier: str) -> tuple[int, int]:
+        # An add still owed for this document is retired only once its label is
+        # off, so a removal that fails or is cut short leaves the add owed.
+        # Recovery takes the same lock, so it cannot replay the add in between.
         from services import membership_ledger
 
-        await membership_ledger.drop_filter(user_id, filter_id, identifiers)
+        async with membership_lock(user_id):
+            owed = await membership_ledger.pending_adds(user_id, filter_id, identifier)
+            counts = await write(identifier, lock_held=True)
+            await membership_ledger.retire_adds(filter_id, owed)
+        return counts
+
     # Whether any chunk carries the label now (so the filter needs its
     # condition), and whether any chunk may have changed (so caches are stale).
     joined = False
     wrote = False
     for identifier in identifiers:
         try:
-            matched, changed = await _update_chunk_labels(
-                os_client,
-                index_name,
-                _own_document_or_filename_query(identifier, user_id),
-                script,
-                labels,
-                user_id,
-            )
+            matched, changed = await (write if action == "add" else remove)(identifier)
         except Exception as e:
             logger.error(
                 "Failed to update filter membership",

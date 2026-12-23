@@ -4,6 +4,7 @@ from unittest.mock import ANY
 import pytest
 
 from models.processors import TaskProcessor
+from models.tasks import FileTask
 from services.document_index_writer import DocumentIndexWriter
 
 
@@ -113,13 +114,14 @@ async def test_standard_processor_uses_shared_writer_for_embedding_mapping_and_w
         original_filename="doc.md",
         jwt_token="Bearer user-token",
         embedding_model="text-embedding-3-small",
+        file_task=FileTask(file_path=str(file_path), reserved_run_id="reserved"),
     )
 
     assert result == {
         "status": "indexed",
         "id": "file-1",
         "chunk_count": 1,
-        "ingest_run_id": ANY,
+        "ingest_run_id": "reserved",
     }
     assert mapping_clients == [admin_client]
     assert user_client.search_calls[0] == {

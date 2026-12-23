@@ -10,7 +10,6 @@ This repository ships with **agent skills** that any compliant agent can use to 
 | `openrag_sdk` | [`plugins/openrag/skills/sdk/SKILL.md`](plugins/openrag/skills/sdk/SKILL.md) | Guide SDK integration (Python, TypeScript, MCP) with code examples. |
 | `openrag_dev_stack` | [`plugins/openrag/skills/dev-stack/SKILL.md`](plugins/openrag/skills/dev-stack/SKILL.md) | Start, monitor, restart, or stop the local dev stack (Docker infra + host backend + host frontend). |
 | `cve-remediation` | [`plugins/openrag/skills/cve-remediation/SKILL.md`](plugins/openrag/skills/cve-remediation/SKILL.md) | Investigate and remediate CVEs in dependencies and container images. |
-| `pr-review` | [`plugins/openrag/skills/pr-review/SKILL.md`](plugins/openrag/skills/pr-review/SKILL.md) | Review a PR or diff and write comments in the standard six-part format (severity, issue, resources, reference implementation, suggested solution, prompt for AI). |
 
 ## How to use these skills
 
@@ -18,7 +17,7 @@ Pick the path that matches your agent runtime.
 
 ### Claude Code (this repo)
 
-`.claude/skills/` symlinks into the plugin, so after cloning the repo the skills are auto-discovered by Claude Code — invoke with `/install`, `/sdk`, `/dev-stack`, `/cve-remediation`, or `/pr-review`, or let Claude trigger them automatically based on the description fields.
+`.claude/skills/` symlinks into the plugin, so after cloning the repo the skills are auto-discovered by Claude Code — invoke with `/install`, `/sdk`, `/dev-stack`, or `/cve-remediation`, or let Claude trigger them automatically based on the description fields.
 
 ### Claude Code (install globally, any repo)
 
@@ -112,7 +111,7 @@ The frontend uses `next-intl` with no URL locale prefix; the locale comes from t
 
 **Single-worker only (until Redis cache lands).** The RBAC permission cache and OAuth-subject→DB-id cache are both per-process (`cachetools.TTLCache`). Running with multiple uvicorn workers or multiple helm replicas means a role grant or revoke takes effect in only one process; the others serve stale permissions for up to `OPENRAG_PERM_CACHE_TTL` seconds (default 60). The startup event in `src/main.py` enforces `UVICORN_WORKERS<=1` and `CACHE_BACKEND=memory` and hard-fails otherwise. To horizontally scale, swap the cache to Redis first.
 
-**Filter membership survives a lost worker.** Ingests that carry `filter_ids` (or replace a document that was in a filter) save their intent in the `collection_membership_intent` table before the task starts; the request fails if it cannot be saved. The ingest process records the document it wrote as each file finishes, and the outcome after labeling (`applied`, or `abandoned` for failed/cancelled files). `TaskService` runs `services.membership_ledger.reconcile_pending` 60s after startup and every 10 minutes, finishing rows that no live task owns; its writes are idempotent. Rows are abandoned after `OPENRAG_MEMBERSHIP_MAX_ATTEMPTS` (default 5) failed passes, and a plain upload that never recorded a document id is abandoned rather than matched by filename.
+**Filter membership survives a lost worker.** Ingests that carry `filter_ids` save their intent in the `collection_membership_intent` table before the task starts; the request fails if it cannot be saved. A replace finds the old document's filters only while the file is processed, and saves them, with the generation it will index, before it deletes the old chunks; if that fails, the file fails and the old chunks stay. The ingest process records the document it wrote as each file finishes, and the outcome after labeling (`applied`, or `abandoned` for failed/cancelled files). `TaskService` runs `services.membership_ledger.reconcile_pending` 60s after startup and every 10 minutes, finishing rows that no live task owns; its writes are idempotent. Rows are abandoned after `OPENRAG_MEMBERSHIP_MAX_ATTEMPTS` (default 5) failed passes, and a plain upload that never recorded a document id is abandoned rather than matched by filename.
 
 **RBAC is opt-in.** `OPENRAG_RBAC_ENFORCE` defaults to `false`, which makes OpenRAG behave like the pre-RBAC release: every authenticated user has full access; API-key role overrides are also bypassed. To turn the permissions system on (admin/developer/user/viewer roles, `require_permission` gates, audit denials), set `OPENRAG_RBAC_ENFORCE=true`. Available in all `OPENRAG_RUN_MODE` values — operators own the trade-off. The startup event logs the enforcement state on every boot.
 

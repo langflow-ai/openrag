@@ -27,6 +27,7 @@ from services.collection_membership import (
     label_indexed_documents,
     normalize_filter_ids,
     reject_ingest_filter_ids,
+    split_by_membership,
 )
 from services.connector_access_service import (
     CONNECTOR_TYPES,
@@ -1106,19 +1107,9 @@ async def _sync_existing_connector_files(
                     listed = set(listed_unchanged)
                     unchanged_ids = [fid for fid in ids_to_sync if fid in listed]
                 if unchanged_ids:
-                    from services.collection_membership import connector_ids_missing_filters
-
-                    unchanged_ids = await connector_ids_missing_filters(
-                        user_id, unchanged_ids, filter_ids, connector_type
+                    labeled, remaining = await _label_within_budget(
+                        filter_ids, user_id, unchanged_ids, max_files, connector_type
                     )
-                    to_label, remaining = _take_file_budget(unchanged_ids, max_files)
-                    if to_label:
-                        labeled = await _label_indexed_filters(
-                            filter_ids,
-                            user_id,
-                            connector_file_ids=to_label,
-                            connector_type=connector_type,
-                        )
                     if labeled.error is not None:
                         return {"outcome": "filter_error", "response": labeled.error}
             changed_ids, _remaining = _take_file_budget(changed_ids, remaining)
@@ -2064,6 +2055,44 @@ async def _label_indexed_filters(
     return _FilterLabelOutcome(applied=joined, skipped=skipped)
 
 
+async def _label_within_budget(
+    filter_ids: list[str],
+    user_id: str,
+    targets: list[Any],
+    max_files: int | None,
+    connector_type: str,
+) -> tuple[_FilterLabelOutcome, int | None]:
+    """Label indexed files, and return what is left of ``max_files``.
+
+    ``targets`` are connector file ids, or ``{"name", "id"}`` documents. Under a
+    cap, files that need no labeling do not count: otherwise every capped sync
+    would spend its budget on the same files and never reach the ones to ingest.
+    """
+    members: set[str] = set()
+    not_owned: set[str] = set()
+    if max_files is not None:
+        ids = [t if isinstance(t, str) else t["id"] for t in targets]
+        members, not_owned = await split_by_membership(
+            [file_id for file_id in ids if file_id], filter_ids, user_id, connector_type
+        )
+        settled = members | not_owned
+        targets = [t for t, file_id in zip(targets, ids, strict=True) if file_id not in settled]
+    to_label, remaining = _take_file_budget(targets, max_files)
+    labeled = _FilterLabelOutcome()
+    if to_label:
+        kind = "connector_file_ids" if isinstance(to_label[0], str) else "documents"
+        labeled = await _label_indexed_filters(
+            filter_ids, user_id, connector_type=connector_type, **{kind: to_label}
+        )
+    return (
+        labeled._replace(
+            applied=labeled.applied or bool(members),
+            skipped=labeled.skipped + len(not_owned),
+        ),
+        remaining,
+    )
+
+
 def _with_applied_filters(
     body: dict[str, Any],
     filter_ids: list[str] | None,
@@ -2333,33 +2362,16 @@ async def connector_sync(
                     # cannot add them to filter_ids. Add them here, whether or
                     # not other selected files still start a task.
                     if filter_ids:
-                        documents = _duplicate_documents_to_label(
-                            duplicate_check, duplicate_connector
+                        labeled, file_budget = await _label_within_budget(
+                            filter_ids,
+                            user.user_id,
+                            _duplicate_documents_to_label(duplicate_check, duplicate_connector),
+                            body.max_files,
+                            connector_type,
                         )
-                        from services.collection_membership import connector_ids_missing_filters
-
-                        needed = set(
-                            await connector_ids_missing_filters(
-                                user.user_id,
-                                [doc["id"] for doc in documents if doc.get("id")],
-                                filter_ids,
-                                connector_type,
-                            )
-                        )
-                        documents = [
-                            doc for doc in documents if not doc.get("id") or doc["id"] in needed
-                        ]
-                        to_label, file_budget = _take_file_budget(documents, body.max_files)
-                        if to_label:
-                            labeled = await _label_indexed_filters(
-                                filter_ids,
-                                user.user_id,
-                                documents=to_label,
-                                connector_type=connector_type,
-                            )
-                            if labeled.error is not None:
-                                return labeled.error
-                            filters_skipped = labeled.skipped
+                        if labeled.error is not None:
+                            return labeled.error
+                        filters_skipped = labeled.skipped
                     if not selected_files:
                         return JSONResponse(
                             _with_applied_filters(
@@ -2577,19 +2589,9 @@ async def connector_sync(
                 # Labeling and the ingest below draw on one max_files budget.
                 file_budget = body.max_files
                 if filter_ids and unchanged_ids:
-                    from services.collection_membership import connector_ids_missing_filters
-
-                    unchanged_ids = await connector_ids_missing_filters(
-                        user.user_id, unchanged_ids, filter_ids, connector_type
+                    labeled, file_budget = await _label_within_budget(
+                        filter_ids, user.user_id, unchanged_ids, body.max_files, connector_type
                     )
-                    to_label, file_budget = _take_file_budget(unchanged_ids, body.max_files)
-                    if to_label:
-                        labeled = await _label_indexed_filters(
-                            filter_ids,
-                            user.user_id,
-                            connector_file_ids=to_label,
-                            connector_type=connector_type,
-                        )
                     if labeled.error is not None:
                         return labeled.error
                     filters_skipped = labeled.skipped

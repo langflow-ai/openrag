@@ -230,8 +230,8 @@ const conn = await client.connectors.createConnection("sharepoint_onprem", {
 
 * Creating returns `201` with the `connection_id`.
 * You can have one connection per plugin connector type. If you already have one, creating returns `409` with its `connection_id`; update it instead.
-* `PATCH .../connections/{connection_id}` takes the same body. Fields that you leave out, and secret fields sent empty, keep their stored value. Fields that sign in together, such as a username and password, must be changed together.
-* `POST .../connections/test` with a `connection_id` fills the fields you leave out from that connection, so you can re-check a stored connection without resending its secrets.
+* `PATCH .../connections/{connection_id}` takes the same body. Fields that you leave out, and secret fields sent empty, keep their stored value. Fields that sign in together, such as a username and password, must be changed together. If you change the server URL, send the credentials again; otherwise the request returns `422`.
+* `POST .../connections/test` with a `connection_id` fills the fields you leave out from that connection, so you can re-check a stored connection without resending its secrets. Testing a different server URL needs the credentials in the request.
 
 ## Keep an on-prem source in sync {#schedule}
 

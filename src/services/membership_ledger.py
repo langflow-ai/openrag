@@ -23,12 +23,17 @@ still resolve the file from what is stored.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import timedelta
 
 from db.models.membership_intent import MembershipIntent
-from db.repositories.membership_intent_repo import MembershipIntentRepo, load_filter_ids
+from db.repositories.membership_intent_repo import (
+    MembershipIntentRepo,
+    load_filter_ids,
+    load_removed_filter_ids,
+)
 from models.tasks import FileTask, TaskStatus, UploadTask
 from utils.logging_config import get_logger
 
@@ -109,6 +114,8 @@ async def checkpoint(file_task: FileTask, user_id: str | None = None) -> bool:
     Returns False when the write failed or could not be made (logged, never
     raised).
     """
+    indexed = file_task.status in (TaskStatus.COMPLETED, TaskStatus.SKIPPED)
+    run_id = file_task.ingest_run_id or (None if indexed else file_task.reserved_run_id)
     try:
         async with _session_factory()() as session:
             repo = MembershipIntentRepo(session)
@@ -134,9 +141,13 @@ async def checkpoint(file_task: FileTask, user_id: str | None = None) -> bool:
                 connector_type=file_task.connector_type,
                 connector_file_id=file_task.connector_file_id,
                 document_id=file_task.document_id,
-                ingest_run_id=file_task.ingest_run_id,
+                ingest_run_id=run_id,
                 filename=file_task.filename,
             )
+            if row is not None and indexed and run_id is None:
+                # Finished without publishing the reserved generation (skipped or
+                # unchanged): the document that is indexed is the one to label.
+                row.ingest_run_id = None
             if file_task.status == TaskStatus.FAILED:
                 # Failed, or cut short by a cancel or shutdown: not ingested
                 # whole, so there is nothing to label. A retry reopens the row.
@@ -153,6 +164,23 @@ async def checkpoint(file_task: FileTask, user_id: str | None = None) -> bool:
             error=str(exc),
         )
         return False
+
+
+async def reserve_generation(file_task: FileTask, user_id: str | None) -> None:
+    """Save the file's filters and the generation it is about to be indexed under.
+
+    Called before the file's old chunks are deleted, so nothing after the delete
+    depends on the database, and recovery never labels a later generation.
+    Raises :class:`MembershipIntentError` when it cannot be saved.
+    """
+    if not file_task.filter_ids:
+        return
+    file_task.reserved_run_id = uuid.uuid4().hex
+    if not await checkpoint(file_task, user_id):
+        file_task.reserved_run_id = None
+        raise MembershipIntentError(
+            "The file's knowledge filters could not be saved, so it was not ingested"
+        )
 
 
 def _deleted_at_source(file_task: FileTask) -> bool:
@@ -205,8 +233,35 @@ async def record_outcomes(upload_task: UploadTask) -> None:
         )
 
 
+async def forget_removed_filters(file_tasks: Iterable[FileTask]) -> None:
+    """Drop the filters a removal took these files out of while their task ran.
+
+    The caller holds the owner's membership lock. A failed read is logged, not
+    raised: labeling the task's files must not depend on it.
+    """
+    files = [ft for ft in file_tasks if ft.membership_intent_id]
+    if not files:
+        return
+    try:
+        async with _session_factory()() as session:
+            for ft in files:
+                row = await session.get(MembershipIntent, ft.membership_intent_id)
+                removed = load_removed_filter_ids(row) if row is not None else []
+                if removed:
+                    ft.filter_ids = tuple(fid for fid in ft.filter_ids if fid not in removed)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "Could not read removals made while a task ran",
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+
+
 async def reopen(file_tasks: Iterable[FileTask]) -> None:
-    """Take files back up for a retry: their intent is owed again."""
+    """Take files back up for a retry: their intent is owed again.
+
+    Raises :class:`MembershipIntentError` when that cannot be saved.
+    """
     ids = [ft.membership_intent_id for ft in file_tasks if ft.membership_intent_id]
     if not ids:
         return
@@ -222,35 +277,43 @@ async def reopen(file_tasks: Iterable[FileTask]) -> None:
             error_type=type(exc).__name__,
             error=str(exc),
         )
-
-
-async def drop_filter(user_id: str | None, filter_id: str, identifiers: Iterable[str]) -> None:
-    """A removal from a filter supersedes any add still owed for the same documents.
-
-    Without this the reconciler would later replay the older add and undo the
-    removal. Raises when the pending rows cannot be retired, so the caller
-    does not remove labels while recovery can still put them back.
-    """
-    names = [name for name in identifiers if name]
-    if not names:
-        return
-    from services.collection_membership import identities_for_removal
-
-    try:
-        names = await identities_for_removal(names, user_id)
-        async with _session_factory()() as session:
-            await MembershipIntentRepo(session).drop_filter(user_id or _ANONYMOUS, filter_id, names)
-            await session.commit()
-    except Exception as exc:  # noqa: BLE001
-        logger.error(
-            "Could not retire pending knowledge filter membership after a removal",
-            filter_id=filter_id,
-            error_type=type(exc).__name__,
-            error=str(exc),
-        )
         raise MembershipIntentError(
-            "The pending filter membership could not be retired before the removal"
+            "The files' knowledge filters could not be saved, so they were not retried"
         ) from exc
+
+
+async def pending_adds(user_id: str | None, filter_id: str, identifier: str) -> list[str]:
+    """Rows still owing ``filter_id`` to the document a removal names.
+
+    ``identifier`` is a document id or a filename. A row may know the document
+    only by its source id, so the ids are looked up in the index. A filename is
+    matched only when the removal named it: another document can share it.
+    """
+    from services.collection_membership import stable_ids_for
+    from utils.file_utils import get_filename_aliases
+
+    async with _session_factory()() as session:
+        rows = await MembershipIntentRepo(session).list_pending_adds(
+            user_id or _ANONYMOUS, filter_id
+        )
+    if not rows:
+        return []
+    ids = {identifier, *await stable_ids_for(identifier, user_id)}
+    names = {identifier, *get_filename_aliases(identifier)}
+    return [
+        row.id
+        for row in rows
+        if row.document_id in ids or row.connector_file_id in ids or row.filename in names
+    ]
+
+
+async def retire_adds(filter_id: str, intent_ids: Collection[str]) -> None:
+    """A completed removal supersedes these adds, so recovery must not replay them."""
+    if not intent_ids:
+        return
+    async with _session_factory()() as session:
+        await MembershipIntentRepo(session).drop_filter(intent_ids, filter_id)
+        await session.commit()
 
 
 async def abandon(file_tasks: Iterable[FileTask], reason: str) -> None:

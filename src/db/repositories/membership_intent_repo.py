@@ -6,7 +6,7 @@ from collections.abc import Collection, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
-from sqlalchemy import CursorResult, delete, or_, select
+from sqlalchemy import CursorResult, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
@@ -165,32 +165,23 @@ class MembershipIntentRepo:
         self.session.add(row)
         await self.session.flush()
 
-    async def drop_filter(self, user_id: str, filter_id: str, identifiers: Collection[str]) -> int:
-        """Take ``filter_id`` out of the user's pending rows for these documents.
-
-        A row left with no filters is abandoned. Returns the rows changed.
-        ``identifiers`` are what a removal names: a document id, a connector file
-        id or a filename.
-        """
-        if not identifiers:
-            return 0
-        ids = list(identifiers)
+    async def list_pending_adds(self, user_id: str, filter_id: str) -> list[MembershipIntent]:
+        """The user's pending rows that still owe a file to ``filter_id``."""
         result = await self.session.execute(
             select(MembershipIntent).where(
                 col(MembershipIntent.state) == STATE_PENDING,
                 col(MembershipIntent.user_id) == user_id,
-                or_(
-                    col(MembershipIntent.document_id).in_(ids),
-                    col(MembershipIntent.connector_file_id).in_(ids),
-                    col(MembershipIntent.filename).in_(ids),
-                ),
             )
         )
-        changed = 0
-        for row in result.scalars().all():
+        return [row for row in result.scalars().all() if filter_id in load_filter_ids(row)]
+
+    async def drop_filter(self, intent_ids: Collection[str], filter_id: str) -> None:
+        """Take ``filter_id`` out of these pending rows.
+
+        A row left with no filters is abandoned.
+        """
+        for row in await self.list_pending_by_ids(intent_ids):
             remaining = [fid for fid in load_filter_ids(row) if fid != filter_id]
-            if len(remaining) == len(load_filter_ids(row)):
-                continue
             row.filter_ids = _dump_filter_ids(remaining)
             row.removed_filter_ids = _dump_filter_ids([*load_removed_filter_ids(row), filter_id])
             if not remaining:
@@ -198,9 +189,7 @@ class MembershipIntentRepo:
                 row.last_error = "Removed from the filter before it was added"
             row.updated_at = datetime.now(UTC)
             self.session.add(row)
-            changed += 1
         await self.session.flush()
-        return changed
 
     async def mark_abandoned(self, intent_id: str, reason: str | None = None) -> None:
         row = await self.session.get(MembershipIntent, intent_id)

@@ -34,8 +34,12 @@ class TestConnectors:
             if connector.capabilities.sync_scopes:
                 assert connector.capabilities.sync_modes == ["full"]
             assert (connector.config_fields is not None) == (connector.capabilities.connection_api)
-            for connection in connector.connections:
-                assert "config" not in connection.model_dump()
+
+        # The raw body: the SDK model drops fields it does not declare.
+        response = await client._request("GET", "/api/v1/connectors")
+        for connector in response.json()["connectors"]:
+            for connection in connector["connections"]:
+                assert "config" not in connection
 
     @pytest.mark.asyncio
     async def test_sync_unknown_type_raises_not_found(self, client):

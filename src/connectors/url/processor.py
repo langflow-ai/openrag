@@ -302,7 +302,6 @@ class WebsiteSourceProcessor(TaskProcessor):
                         root_source_url=source["starting_url"],
                         canonical_url=outcome.canonical_url,
                         before_index_write=self._source_is_active,
-                        file_task=file_task,
                     )
                 except Exception as exc:
                     page_errors.append(str(exc) or "Website page ingestion failed")

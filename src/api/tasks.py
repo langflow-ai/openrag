@@ -96,6 +96,9 @@ async def retry_task(
     if result.get("error") == "no_processor":
         return JSONResponse(result, status_code=400)
 
+    if result.get("error") == "membership_not_saved":
+        return JSONResponse(result, status_code=503)
+
     if result.get("status") == "no_op":
         return JSONResponse(result, status_code=400)
 

@@ -1,5 +1,6 @@
 """Filter membership on ingest: the access check, the stamp, and scoped search."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -1982,6 +1983,23 @@ def _queued(path, **fields):
     )
 
 
+async def _replace(monkeypatch, file_task, delete):
+    from models.processors import TaskProcessor
+
+    monkeypatch.setattr("models.processors.clients", SimpleNamespace(opensearch=AsyncMock()))
+    processor = TaskProcessor()
+    processor.check_filename_exists = AsyncMock(return_value=True)
+    processor.delete_document_by_filename = delete
+    return await processor.resolve_duplicate_filename(
+        file_task.filename,
+        AsyncMock(),
+        replace=True,
+        owner_user_id="user-1",
+        allow_anonymous_delete=False,
+        file_task=file_task,
+    )
+
+
 async def _lose_worker_during_labeling(monkeypatch, fake, upload_task):
     """The process dies once indexing is done and labeling has begun."""
     import asyncio
@@ -2291,7 +2309,7 @@ async def test_memberships_carried_over_by_a_replace_survive_a_lost_worker(
     # Uploaded without filters; the replace is what finds the old memberships.
     ft = _queued("/tmp/x", filename="report.pdf", filter_ids=())
 
-    await collection_membership.carry_over_memberships(ft, "report.pdf", "user-1")
+    await _replace(monkeypatch, ft, AsyncMock(return_value=1))
 
     assert ft.filter_ids == ("f2",)
     rows = await _rows(membership_db, "t1")
@@ -2300,7 +2318,10 @@ async def test_memberships_carried_over_by_a_replace_survive_a_lost_worker(
 
 
 @pytest.mark.asyncio
-async def test_unsaved_carried_over_memberships_are_reported(monkeypatch):
+@pytest.mark.parametrize("requested", [(), ("f1",)])
+async def test_a_replace_deletes_nothing_when_the_generation_cannot_be_saved(
+    monkeypatch, requested
+):
     from services import membership_ledger
 
     fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
@@ -2309,11 +2330,52 @@ async def test_unsaved_carried_over_memberships_are_reported(monkeypatch):
     monkeypatch.setattr(
         membership_ledger, "_session_factory", Mock(side_effect=RuntimeError("database is down"))
     )
+    delete = AsyncMock(return_value=1)
+    ft = _queued("/tmp/x", filename="report.pdf", filter_ids=requested)
+
+    with pytest.raises(membership_ledger.MembershipIntentError):
+        await _replace(monkeypatch, ft, delete)
+
+    delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_the_generation_is_saved_before_the_old_chunks_are_deleted(
+    monkeypatch, membership_db
+):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.owned["report.pdf"] = {"document_id": "doc-old", "labels": ["collection:f1"]}
+    _install(monkeypatch, fake)
     ft = _queued("/tmp/x", filename="report.pdf", filter_ids=())
+    saved = []
 
-    await collection_membership.carry_over_memberships(ft, "report.pdf", "user-1")
+    async def delete(*_args, **_kwargs):
+        saved.append((await _rows(membership_db, "t1"))["/tmp/x"].ingest_run_id)
+        return 1
 
-    assert ft.collection_carry_over_failed
+    assert await _replace(monkeypatch, ft, delete) == "replaced"
+
+    assert saved == [ft.reserved_run_id]
+    assert ft.reserved_run_id
+
+
+@pytest.mark.asyncio
+async def test_a_reserved_generation_that_was_never_published_is_forgotten(
+    monkeypatch, membership_db
+):
+    from services import membership_ledger
+
+    ft = _queued("/tmp/x", filename="report.pdf")
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.reserve_generation(ft, "user-1")
+    # Unchanged content: the document already indexed is the one to label.
+    ft.status = TaskStatus.COMPLETED
+    ft.document_id = "doc-a"
+
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    row = (await _rows(membership_db, "t1"))["/tmp/x"]
+    assert (row.document_id, row.ingest_run_id) == ("doc-a", None)
 
 
 @pytest.mark.asyncio
@@ -2420,6 +2482,30 @@ async def test_retrying_a_failed_file_reopens_its_intent(monkeypatch, membership
 
     assert result["retried"] == 1
     assert (await _rows(membership_db, "t1"))["folder/a.pdf"].state == "pending"
+
+
+@pytest.mark.asyncio
+async def test_a_retry_whose_intent_cannot_be_saved_does_not_start(monkeypatch):
+    from services import membership_ledger
+    from services.task_service import TaskService
+
+    monkeypatch.setattr(
+        membership_ledger, "_session_factory", Mock(side_effect=RuntimeError("database is down"))
+    )
+    service = TaskService(document_service=Mock(), ingestion_timeout=2)
+    background = AsyncMock()
+    monkeypatch.setattr(service, "background_custom_processor", background)
+    ft = _queued("a.pdf", status=TaskStatus.FAILED, membership_intent_id="row-1")
+    upload_task = _task(ft)
+    upload_task.status = TaskStatus.COMPLETED
+    upload_task.processor = Mock()
+    service.task_store["user-1"] = {"t1": upload_task}
+
+    result = await service.retry_failed_files("user-1", "t1", retryable_only=False)
+
+    assert result["error"] == "membership_not_saved"
+    assert (upload_task.status, ft.status) == (TaskStatus.COMPLETED, TaskStatus.FAILED)
+    background.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2583,7 +2669,7 @@ async def test_removal_only_retires_the_callers_pending_adds(monkeypatch, member
         await repo.mark_applied((await repo.list_for_task("t3"))[0].id)
         await session.commit()
 
-    await membership_ledger.drop_filter("user-1", "f1", ["doc-a"])
+    await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
 
     states = {
         task: (await _rows(membership_db, task))[path].state
@@ -2865,7 +2951,7 @@ async def test_checkpoint_does_not_restore_a_filter_removed_after_the_task_start
     await membership_ledger.record_intents("user-1", "t1", [ft])
     await membership_ledger.checkpoint(ft, "user-1")
 
-    await membership_ledger.drop_filter("user-1", "f1", ["doc-a"])
+    await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
     # The in-memory task still lists the filter the removal just dropped.
     await membership_ledger.checkpoint(ft, "user-1")
 
@@ -2899,7 +2985,7 @@ async def test_removal_retires_a_source_only_pending_add(monkeypatch, membership
     )
     await membership_ledger.record_intents("user-1", "t1", [ft])
 
-    await membership_ledger.drop_filter("user-1", "f1", [identifier])
+    await update_filter_documents("f1", "remove", [identifier], "user-1")
 
     row = (await _rows(membership_db, "t1"))["folder/report.pdf"]
     assert row.state == "abandoned"
@@ -2942,7 +3028,7 @@ async def test_removal_leaves_an_unrelated_pending_add(monkeypatch, membership_d
     await membership_ledger.record_intents("user-1", "t1", [removed, kept])
     await membership_ledger.checkpoint(kept, "user-1")
 
-    await membership_ledger.drop_filter("user-1", "f1", ["hashed-report"])
+    await update_filter_documents("f1", "remove", ["hashed-report"], "user-1")
     await membership_ledger.reconcile_pending(idle_for=timedelta(0))
 
     rows = await _rows(membership_db, "t1")
@@ -2950,23 +3036,165 @@ async def test_removal_leaves_an_unrelated_pending_add(monkeypatch, membership_d
     assert rows["folder/other.pdf"].state == "applied"
 
 
-@pytest.mark.asyncio
-async def test_failed_retirement_does_not_remove_labels(monkeypatch, membership_db):
+async def _pending_add(membership_db, path, document_id, **fields):
     from services import membership_ledger
 
+    ft = _queued(path, status=TaskStatus.COMPLETED, document_id=document_id, **fields)
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+    return ft
+
+
+@pytest.mark.asyncio
+async def test_a_removal_that_cannot_look_up_the_document_changes_nothing(
+    monkeypatch, membership_db
+):
     fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
-    fake.owned["a.pdf"] = {"document_id": "doc-a", "labels": ["collection:f1"]}
+    fake.search = AsyncMock(side_effect=RuntimeError("lookup failed"))
+    _install(monkeypatch, fake)
+    await _pending_add(membership_db, "/a", "doc-a")
+
+    result = await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
+
+    assert result["failed"] == ["doc-a"]
+    assert fake.update_by_query_calls == []
+    assert (await _rows(membership_db, "t1"))["/a"].state == "pending"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("write failed"), asyncio.CancelledError()])
+async def test_a_removal_that_does_not_finish_leaves_the_add_owed(
+    monkeypatch, membership_db, error
+):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    await _pending_add(membership_db, "/a", "doc-a")
+    fake.update_by_query = AsyncMock(side_effect=error)
+
+    if isinstance(error, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
+    else:
+        result = await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
+        assert result["failed"] == ["doc-a"]
+
+    row = (await _rows(membership_db, "t1"))["/a"]
+    assert (row.state, json.loads(row.filter_ids)) == ("pending", ["f1"])
+
+
+@pytest.mark.asyncio
+async def test_removing_by_id_keeps_the_pending_add_of_a_same_named_document(
+    monkeypatch, membership_db
+):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.owned["report.pdf"] = {
+        "document_id": "doc-a",
+        "connector_file_id": "a/report.pdf",
+        "labels": [],
+    }
+    _install(monkeypatch, fake)
+    await _pending_add(membership_db, "a/report.pdf", "doc-a", filename="report.pdf")
+    await _pending_add(membership_db, "b/report.pdf", "doc-b", filename="report.pdf")
+
+    await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
+
+    rows = await _rows(membership_db, "t1")
+    assert rows["a/report.pdf"].state == "abandoned"
+    assert rows["b/report.pdf"].state == "pending"
+
+
+@pytest.mark.asyncio
+async def test_a_running_task_does_not_undo_a_removal(monkeypatch, membership_db):
+    fake = _FakeOpenSearch(
+        {"f1": {"query_data": _query_data()}, "f2": {"query_data": _query_data()}}
+    )
+    _install(monkeypatch, fake)
+    ft = await _pending_add(membership_db, "/a", "doc-a", filter_ids=("f1", "f2"))
+    await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
+    fake.update_by_query_calls.clear()
+
+    await apply_collection_labels(_task(ft), "user-1")
+
+    labels = [call["body"]["script"]["params"]["labels"] for call in fake.update_by_query_calls]
+    assert labels == [["collection:f2"]]
+
+
+@pytest.mark.asyncio
+async def test_a_filter_deleted_during_the_task_is_not_reported_as_applied(monkeypatch):
+    _install(monkeypatch, _FakeOpenSearch({"f1": {"query_data": _query_data()}}))
+    task = _task(_file("/a", TaskStatus.COMPLETED, filter_ids=("f1", "deleted")))
+
+    await apply_collection_labels(task, "user-1")
+
+    assert task.file_tasks["/a"].collection_labels_applied
+    assert collection_membership.task_filters_applied(task) is False
+
+
+def _membership_index(chunks, fail=False):
+    """Answers the ``_owned_ids`` aggregations over ``chunks`` (id -> labels)."""
+
+    async def search(index, body):
+        if fail:
+            raise RuntimeError("search failed")
+        wanted = body["aggs"]["connector_ids"]["terms"]["include"]
+        lacking = [
+            clause["bool"]["should"]
+            for clause in body["query"]["bool"]["filter"]
+            if "should" in clause.get("bool", {})
+            and "must_not" in clause["bool"]["should"][0].get("bool", {})
+        ]
+        labels = [c["bool"]["must_not"]["term"]["labels"] for c in lacking[0]] if lacking else []
+        keys = [
+            file_id
+            for file_id, has in chunks
+            if file_id in wanted and (not labels or any(label not in has for label in labels))
+        ]
+        return {"aggregations": {"connector_ids": {"buckets": [{"key": key} for key in keys]}}}
+
+    return search
+
+
+@pytest.mark.asyncio
+async def test_split_by_membership_repairs_the_condition_and_sorts_the_ids(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    both = ["collection:f1"]
+    fake.search = _membership_index([("in", both), ("partly", both), ("partly", []), ("out", [])])
     _install(monkeypatch, fake)
 
-    async def broken_search(*_args, **_kwargs):
-        raise RuntimeError("lookup failed")
+    members, not_owned = await collection_membership.split_by_membership(
+        ["in", "partly", "out", "elsewhere"], ["f1"], "user-1", "aws_s3"
+    )
 
-    fake.search = broken_search
+    assert (members, not_owned) == ({"in"}, {"elsewhere"})
+    assert [filter_id for filter_id, _ in fake.filter_updates] == ["f1"]
 
-    with pytest.raises(membership_ledger.MembershipIntentError):
-        await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
 
-    assert fake.update_by_query_calls == []
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filters, fail", [({}, False), ({"f1": {}}, True)])
+async def test_split_by_membership_leaves_doubtful_files_to_be_labeled(monkeypatch, filters, fail):
+    fake = _FakeOpenSearch(filters)
+    fake.search = _membership_index([("in", ["collection:f1"])], fail=fail)
+    _install(monkeypatch, fake)
+
+    assert await collection_membership.split_by_membership(["in"], ["f1"], "user-1") == (
+        set(),
+        set(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_split_by_membership_looks_ids_up_in_batches(monkeypatch):
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    ids = [f"k{n}" for n in range(1001)]
+    fake.search = AsyncMock(
+        side_effect=_membership_index([(file_id, ["collection:f1"]) for file_id in ids])
+    )
+    _install(monkeypatch, fake)
+
+    members, _ = await collection_membership.split_by_membership(ids, ["f1"], "user-1")
+
+    assert members == set(ids)
+    assert fake.search.await_count == 6
 
 
 @pytest.mark.asyncio

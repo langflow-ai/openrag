@@ -72,6 +72,9 @@ class FileTask:
     # generation, so a later sync of the same connector file is not stamped
     # with this task's filters.
     ingest_run_id: str | None = None
+    # Generation saved to the ledger before the old chunks are deleted, for the
+    # ingest to publish under (services.membership_ledger.reserve_generation).
+    reserved_run_id: str | None = None
     # Saved knowledge filters this file joins once its task completes
     # (services.collection_membership).
     filter_ids: tuple[str, ...] = ()
@@ -83,6 +86,9 @@ class FileTask:
     # A replace could not read the filters the old chunks belonged to, so the
     # file may have left them. Reported as collection_warning at completion.
     collection_carry_over_failed: bool = False
+    # A requested filter was deleted before the file could join it. Nothing is
+    # left to retry, but the file did not land in every filter asked for.
+    collection_filter_missing: bool = False
     # Source identity of a connector file. A filename is not unique across
     # sources, so membership for a file skipped as a filename duplicate is
     # resolved through this id instead of the name.
