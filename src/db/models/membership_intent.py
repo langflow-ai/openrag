@@ -36,6 +36,11 @@ class MembershipIntent(SQLModel, table=True):
     file_key: str = Field(max_length=1100)
     # JSON list of the saved knowledge filter ids the file is to join.
     filter_ids: str = Field(sa_column=Column("filter_ids", Text, nullable=False))
+    # JSON list of filter ids removed after this row was created. A later
+    # checkpoint must not put them back from the in-memory file task.
+    removed_filter_ids: str = Field(
+        default="[]", sa_column=Column("removed_filter_ids", Text, nullable=False)
+    )
     state: str = Field(default=STATE_PENDING, max_length=16, index=True)
     # Identity of the document, filled in as it becomes known. A connector file
     # is identified by its source id; a plain upload only by ``document_id``.

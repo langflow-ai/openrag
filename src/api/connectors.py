@@ -1106,6 +1106,11 @@ async def _sync_existing_connector_files(
                     listed = set(listed_unchanged)
                     unchanged_ids = [fid for fid in ids_to_sync if fid in listed]
                 if unchanged_ids:
+                    from services.collection_membership import connector_ids_missing_filters
+
+                    unchanged_ids = await connector_ids_missing_filters(
+                        user_id, unchanged_ids, filter_ids, connector_type
+                    )
                     to_label, remaining = _take_file_budget(unchanged_ids, max_files)
                     if to_label:
                         labeled = await _label_indexed_filters(
@@ -2328,10 +2333,23 @@ async def connector_sync(
                     # cannot add them to filter_ids. Add them here, whether or
                     # not other selected files still start a task.
                     if filter_ids:
-                        to_label, file_budget = _take_file_budget(
-                            _duplicate_documents_to_label(duplicate_check, duplicate_connector),
-                            body.max_files,
+                        documents = _duplicate_documents_to_label(
+                            duplicate_check, duplicate_connector
                         )
+                        from services.collection_membership import connector_ids_missing_filters
+
+                        needed = set(
+                            await connector_ids_missing_filters(
+                                user.user_id,
+                                [doc["id"] for doc in documents if doc.get("id")],
+                                filter_ids,
+                                connector_type,
+                            )
+                        )
+                        documents = [
+                            doc for doc in documents if not doc.get("id") or doc["id"] in needed
+                        ]
+                        to_label, file_budget = _take_file_budget(documents, body.max_files)
                         if to_label:
                             labeled = await _label_indexed_filters(
                                 filter_ids,
@@ -2559,6 +2577,11 @@ async def connector_sync(
                 # Labeling and the ingest below draw on one max_files budget.
                 file_budget = body.max_files
                 if filter_ids and unchanged_ids:
+                    from services.collection_membership import connector_ids_missing_filters
+
+                    unchanged_ids = await connector_ids_missing_filters(
+                        user.user_id, unchanged_ids, filter_ids, connector_type
+                    )
                     to_label, file_budget = _take_file_budget(unchanged_ids, body.max_files)
                     if to_label:
                         labeled = await _label_indexed_filters(

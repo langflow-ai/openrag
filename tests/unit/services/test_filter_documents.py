@@ -15,6 +15,11 @@ from services.collection_membership import (
 LABEL = collection_label("f1")
 
 
+@pytest.fixture(autouse=True)
+def _ledger(membership_db):
+    """Removals retire pending filter adds; give every test a real ledger."""
+
+
 def _matches(query: dict, chunk: dict) -> bool:
     """Enough of the OpenSearch query DSL for the queries the module builds."""
     if "bool" in query:
@@ -53,6 +58,27 @@ class _FakeOpenSearch:
         self.filter_updates: list[tuple[str, dict]] = []
         # Responses to return instead of running the script, in order.
         self.forced: list[dict | Exception] = []
+
+    async def search(self, index, body):
+        matches = [chunk for chunk in self.chunks if _matches(body.get("query") or {}, chunk)]
+        aggs = body.get("aggs") or {}
+        if aggs:
+            aggregations = {}
+            for name, spec in aggs.items():
+                field = spec["terms"]["field"].removesuffix(".keyword")
+                keys = []
+                for chunk in matches:
+                    value = chunk.get(field)
+                    if isinstance(value, str) and value not in keys:
+                        keys.append(value)
+                aggregations[name] = {"buckets": [{"key": key} for key in keys]}
+            return {"aggregations": aggregations}
+        return {
+            "hits": {
+                "total": {"value": len(matches)},
+                "hits": [{"_source": chunk} for chunk in matches],
+            }
+        }
 
     async def update_by_query(self, index, body, **kwargs):
         self.ubq_calls.append({"index": index, "body": body, **kwargs})

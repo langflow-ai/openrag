@@ -89,6 +89,7 @@ class UrlProcessor(TaskProcessor):
                 connector_type=self.connector_type,
                 is_sample_data=self.is_sample_data,
                 source_url=self.docs_url,
+                file_task=file_task,
             )
 
             if result.get("status") == "error":

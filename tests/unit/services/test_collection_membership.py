@@ -385,6 +385,29 @@ class _FakeOpenSearch:
 
     async def search(self, index, body):
         self.search_calls.append(body)
+        aggs = body.get("aggs") or {}
+        if any(name in aggs for name in ("document_id", "connector_file_id", "filename")):
+            owned = []
+            for filename, doc in self.owned.items():
+                owned.append(
+                    {
+                        "filename": filename,
+                        "document_id": doc.get("document_id"),
+                        "connector_file_id": doc.get("connector_file_id"),
+                        "owner": "user-1",
+                    }
+                )
+            matches = [chunk for chunk in owned if _clause_matches(body["query"], chunk)]
+            aggregations = {}
+            for name, spec in aggs.items():
+                field = spec["terms"]["field"].removesuffix(".keyword")
+                keys = []
+                for chunk in matches:
+                    value = chunk.get(field)
+                    if isinstance(value, str) and value not in keys:
+                        keys.append(value)
+                aggregations[name] = {"buckets": [{"key": key} for key in keys]}
+            return {"aggregations": aggregations}
         name_clause, owner_clause = body["query"]["bool"]["filter"]
         owner = owner_clause.get("term", {}).get("owner")
         doc = next(
@@ -2540,10 +2563,11 @@ async def test_reopening_for_a_retry_forgets_the_failed_generation(membership_db
 
 
 @pytest.mark.asyncio
-async def test_removal_only_retires_the_callers_pending_adds(membership_db):
+async def test_removal_only_retires_the_callers_pending_adds(monkeypatch, membership_db):
     from db.repositories.membership_intent_repo import MembershipIntentRepo
     from services import membership_ledger
 
+    _install(monkeypatch, _FakeOpenSearch({}))
     mine = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
     theirs = _queued("/a2", status=TaskStatus.COMPLETED, document_id="doc-a")
     done = _queued("/a3", status=TaskStatus.COMPLETED, document_id="doc-a")
@@ -2823,3 +2847,165 @@ def test_the_anonymous_aliases_share_one_membership_lock():
     assert collection_membership.membership_lock("") is lock
     assert collection_membership.membership_lock("anonymous") is lock
     assert collection_membership.membership_lock("user-1") is not lock
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_does_not_restore_a_filter_removed_after_the_task_started(
+    monkeypatch, membership_db
+):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch(
+        {"f1": {"query_data": _query_data()}, "f2": {"query_data": _query_data()}}
+    )
+    _install(monkeypatch, fake)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a", filter_ids=("f1", "f2"))
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    await membership_ledger.drop_filter("user-1", "f1", ["doc-a"])
+    # The in-memory task still lists the filter the removal just dropped.
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    row = (await _rows(membership_db, "t1"))["/a"]
+    assert json.loads(row.filter_ids) == ["f2"]
+    fake.update_by_query_calls.clear()
+    await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+    labels = [call["body"]["script"]["params"]["labels"][0] for call in fake.update_by_query_calls]
+    assert labels == ["collection:f2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identifier", ["hashed-report", "report.pdf"])
+async def test_removal_retires_a_source_only_pending_add(monkeypatch, membership_db, identifier):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.owned["report.pdf"] = {
+        "document_id": "hashed-report",
+        "connector_file_id": "folder/report.pdf",
+        "labels": [],
+    }
+    _install(monkeypatch, fake)
+    ft = _queued(
+        "folder/report.pdf",
+        filename="report.pdf",
+        connector_file_id="folder/report.pdf",
+        connector_type="aws_s3",
+    )
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+
+    await membership_ledger.drop_filter("user-1", "f1", [identifier])
+
+    row = (await _rows(membership_db, "t1"))["folder/report.pdf"]
+    assert row.state == "abandoned"
+    fake.update_by_query_calls.clear()
+    summary = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+    assert summary.applied == 0
+    assert fake.update_by_query_calls == []
+
+
+@pytest.mark.asyncio
+async def test_removal_leaves_an_unrelated_pending_add(monkeypatch, membership_db):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.owned["report.pdf"] = {
+        "document_id": "hashed-report",
+        "connector_file_id": "folder/report.pdf",
+        "labels": [],
+    }
+    fake.owned["other.pdf"] = {
+        "document_id": "hashed-other",
+        "connector_file_id": "folder/other.pdf",
+        "labels": [],
+    }
+    _install(monkeypatch, fake)
+    removed = _queued(
+        "folder/report.pdf",
+        filename="report.pdf",
+        connector_file_id="folder/report.pdf",
+    )
+    kept = _queued(
+        "folder/other.pdf",
+        filename="other.pdf",
+        status=TaskStatus.COMPLETED,
+        document_id="hashed-other",
+        connector_file_id="folder/other.pdf",
+    )
+    await membership_ledger.record_intents("user-1", "t1", [removed, kept])
+    await membership_ledger.checkpoint(kept, "user-1")
+
+    await membership_ledger.drop_filter("user-1", "f1", ["hashed-report"])
+    await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    rows = await _rows(membership_db, "t1")
+    assert rows["folder/report.pdf"].state == "abandoned"
+    assert rows["folder/other.pdf"].state == "applied"
+
+
+@pytest.mark.asyncio
+async def test_failed_retirement_does_not_remove_labels(monkeypatch, membership_db):
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.owned["a.pdf"] = {"document_id": "doc-a", "labels": ["collection:f1"]}
+    _install(monkeypatch, fake)
+
+    async def broken_search(*_args, **_kwargs):
+        raise RuntimeError("lookup failed")
+
+    fake.search = broken_search
+
+    with pytest.raises(membership_ledger.MembershipIntentError):
+        await update_filter_documents("f1", "remove", ["doc-a"], "user-1")
+
+    assert fake.update_by_query_calls == []
+
+
+@pytest.mark.asyncio
+async def test_recovery_with_a_stored_generation_does_not_label_the_successor(
+    monkeypatch, membership_db
+):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    chunks = [
+        {
+            "document_id": "hashed-report",
+            "connector_file_id": "folder/report.pdf",
+            "connector_type": "aws_s3",
+            "owner": "user-1",
+            "filename": "report.pdf",
+            "ingest_run_id": "run-new",
+            "labels": [],
+        }
+    ]
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _shared_bucket_key_chunks(fake, chunks)
+    _install(monkeypatch, fake)
+    # The worker stored this generation, then died. A later ingest replaced the
+    # document. Recovery must not stamp the successor.
+    ft = _queued(
+        "folder/report.pdf",
+        filename="report.pdf",
+        connector_file_id="folder/report.pdf",
+        connector_type="aws_s3",
+        ingest_run_id="run-old",
+    )
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+
+    await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    assert chunks[0]["labels"] == []
+    if fake.update_by_query_calls:
+        query = fake.update_by_query_calls[0]["body"]["query"]
+        assert {"term": {"ingest_run_id": "run-old"}} in query["bool"]["filter"]

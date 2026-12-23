@@ -581,6 +581,7 @@ class TaskProcessor:
         picture_descriptions: bool | None = None,
         shared: bool = False,
         document_id: str | None = None,
+        file_task: FileTask | None = None,
         replace_existing: bool = False,
         reconcile_source_url: bool = False,
         source_url: str | None = None,
@@ -907,6 +908,19 @@ class TaskProcessor:
                 is_sample_data=is_sample_data,
                 ingest_run_id=f"{stable_document_id}-{uuid.uuid4().hex}",
             )
+            # Bind the generation before chunks are published. Recovery that
+            # only knows the source id would otherwise label a later version.
+            if file_task is not None and index_context.ingest_run_id:
+                file_task.ingest_run_id = index_context.ingest_run_id
+                file_task.document_id = file_task.document_id or stable_document_id
+                if file_task.filter_ids:
+                    from services import membership_ledger
+
+                    if not await membership_ledger.checkpoint(file_task, owner_user_id):
+                        return {
+                            "status": "error",
+                            "error": "The filter membership generation could not be saved",
+                        }
             parser_name = slim_doc.get("parser")
             if not parser_name:
                 if file_ext in (".txt", ".md"):
@@ -1142,6 +1156,7 @@ class DocumentFileProcessor(TaskProcessor):
                 connector_type=self.connector_type,
                 is_sample_data=self.is_sample_data,
                 acl=acl,
+                file_task=file_task,
                 **standard_kwargs,
             )
 
@@ -1802,6 +1817,7 @@ class ConnectorFileProcessor(TaskProcessor):
                         acl=document.acl,
                         connector_file_id=document.id,
                         shared=shared,
+                        file_task=file_task,
                         **standard_kwargs,
                     )
 
@@ -1934,6 +1950,7 @@ class S3FileProcessor(TaskProcessor):
                     owner_email=self.owner_email,
                     file_size=file_size,
                     connector_type="s3",
+                    file_task=file_task,
                 )
 
                 result["path"] = f"s3://{self.bucket}/{item}"

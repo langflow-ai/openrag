@@ -407,3 +407,45 @@ async def test_uncapped_mixed_sync_labels_and_ingests_everything(monkeypatch):
 
     assert label.await_args.kwargs["connector_file_ids"] == ["k1"]
     assert connector_service.sync_specific_files.await_args.args[2] == ["k2", "k3"]
+
+
+@pytest.mark.asyncio
+async def test_capped_sync_does_not_spend_the_budget_on_an_already_labeled_file(monkeypatch):
+    from types import SimpleNamespace
+
+    label = _up_to_date(monkeypatch, _label_result(updated=["k1"]))
+    monkeypatch.setattr(
+        connectors_api, "bucket_changed_file_ids", AsyncMock(return_value=(["k2"], ["k1"]))
+    )
+
+    class _LabeledIndex:
+        async def search(self, index, body):
+            query = body["query"]["bool"]["filter"]
+            wants_label = any("labels" in (clause.get("term") or {}) for clause in query)
+            # k1 already carries the filter. k2 is not in this lookup.
+            asked = []
+            for clause in query:
+                for field_values in (clause.get("bool") or {}).get("should") or []:
+                    terms = field_values.get("terms") or {}
+                    asked.extend(terms.get("connector_file_id") or [])
+            labeled = "k1" in asked and wants_label
+            present = "k1" in asked
+            total = 1 if (labeled or (present and not wants_label)) else 0
+            return {"hits": {"total": {"value": total}}}
+
+    monkeypatch.setattr("config.settings.clients", SimpleNamespace(opensearch=_LabeledIndex()))
+    monkeypatch.setattr("config.settings.get_index_name", lambda: "documents")
+    connector_service, working_connection = _make_services()
+
+    await _run(
+        connector_service,
+        working_connection,
+        connector_type="aws_s3",
+        existing_file_ids=["k1", "k2"],
+        filter_ids=["f1"],
+        reconcile=False,
+        max_files=1,
+    )
+
+    label.assert_not_awaited()
+    assert connector_service.sync_specific_files.await_args.args[2] == ["k2"]

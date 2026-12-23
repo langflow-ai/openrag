@@ -567,6 +567,13 @@ class LangflowFileService:
         # only this generation: the document id stays stable across versions.
         if file_task is not None and ingest_run_id:
             file_task.ingest_run_id = ingest_run_id
+            # Persist the generation before Langflow publishes chunks. Recovery
+            # that only knows the source id would otherwise label a later version.
+            if file_task.filter_ids:
+                from services import membership_ledger
+
+                if not await membership_ledger.checkpoint(file_task, owner):
+                    raise Exception("The filter membership generation could not be saved")
         headers.update(
             self._ingest_callback_global_var_headers(
                 ingest_token=ingest_token,

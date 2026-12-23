@@ -41,6 +41,14 @@ def load_filter_ids(row: MembershipIntent) -> list[str]:
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
 
+def load_removed_filter_ids(row: MembershipIntent) -> list[str]:
+    try:
+        value = json.loads(row.removed_filter_ids or "[]")
+    except ValueError:
+        return []
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
 class MembershipIntentRepo:
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -80,6 +88,7 @@ class MembershipIntentRepo:
                 task_id=task_id,
                 file_key=file_key,
                 filter_ids=_dump_filter_ids(filter_ids),
+                removed_filter_ids="[]",
                 state=STATE_PENDING,
                 filename=filename,
                 connector_type=connector_type,
@@ -90,7 +99,12 @@ class MembershipIntentRepo:
             self.session.add(row)
             await self.session.flush()
             return row
-        existing.filter_ids = _dump_filter_ids([*load_filter_ids(existing), *filter_ids])
+        requested = list(filter_ids)
+        removed = [fid for fid in load_removed_filter_ids(existing) if fid not in requested]
+        existing.removed_filter_ids = _dump_filter_ids(removed)
+        existing.filter_ids = _dump_filter_ids(
+            [fid for fid in [*load_filter_ids(existing), *requested] if fid not in removed]
+        )
         existing.state = STATE_PENDING
         existing.attempt_count = 0
         existing.last_error = None
@@ -114,7 +128,10 @@ class MembershipIntentRepo:
             if value is None:
                 continue
             if name == "filter_ids":
-                value = _dump_filter_ids([*load_filter_ids(row), *value])
+                removed = set(load_removed_filter_ids(row))
+                value = _dump_filter_ids(
+                    [fid for fid in [*load_filter_ids(row), *value] if fid not in removed]
+                )
             elif name == "last_error":
                 value = value[:_MAX_ERROR_CHARS]
             setattr(row, name, value)
@@ -175,6 +192,7 @@ class MembershipIntentRepo:
             if len(remaining) == len(load_filter_ids(row)):
                 continue
             row.filter_ids = _dump_filter_ids(remaining)
+            row.removed_filter_ids = _dump_filter_ids([*load_removed_filter_ids(row), filter_id])
             if not remaining:
                 row.state = STATE_ABANDONED
                 row.last_error = "Removed from the filter before it was added"

@@ -228,12 +228,16 @@ async def drop_filter(user_id: str | None, filter_id: str, identifiers: Iterable
     """A removal from a filter supersedes any add still owed for the same documents.
 
     Without this the reconciler would later replay the older add and undo the
-    removal. Best effort: it is logged, never raised.
+    removal. Raises when the pending rows cannot be retired, so the caller
+    does not remove labels while recovery can still put them back.
     """
     names = [name for name in identifiers if name]
     if not names:
         return
+    from services.collection_membership import identities_for_removal
+
     try:
+        names = await identities_for_removal(names, user_id)
         async with _session_factory()() as session:
             await MembershipIntentRepo(session).drop_filter(user_id or _ANONYMOUS, filter_id, names)
             await session.commit()
@@ -244,6 +248,9 @@ async def drop_filter(user_id: str | None, filter_id: str, identifiers: Iterable
             error_type=type(exc).__name__,
             error=str(exc),
         )
+        raise MembershipIntentError(
+            "The pending filter membership could not be retired before the removal"
+        ) from exc
 
 
 async def abandon(file_tasks: Iterable[FileTask], reason: str) -> None:
@@ -312,7 +319,7 @@ def _file_task_for(row: MembershipIntent) -> FileTask | None:
 
     if row.document_id:
         return build(TaskStatus.COMPLETED, row.document_id, row.ingest_run_id)
-    return build(TaskStatus.SKIPPED, None, None)
+    return build(TaskStatus.SKIPPED, None, row.ingest_run_id)
 
 
 async def _reconcile_batch(

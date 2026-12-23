@@ -304,6 +304,102 @@ def _own_filename_query(filename: str, user_id: str | None) -> dict:
     return {"bool": {"filter": [{"terms": {"filename": names}}, _owner_clause(user_id)]}}
 
 
+async def identities_for_removal(identifiers: list[str], user_id: str | None) -> list[str]:
+    """Document id, connector file id, and filename for each removed document.
+
+    A pending intent may know only the connector source id. A removal names the
+    hashed document id or the filename. Expanding the removal's identifiers
+    lets that pending add be retired.
+    """
+    from config.settings import clients, get_index_name
+
+    os_client = clients.opensearch
+    if os_client is None:
+        raise RuntimeError("OpenSearch client unavailable")
+    found = list(dict.fromkeys(identifiers))
+    for identifier in identifiers:
+        query = _own_document_or_filename_query(identifier, user_id)
+        should = query["bool"]["filter"][0]["bool"]["should"]
+        should.append({"term": {"connector_file_id": identifier}})
+        should.append({"term": {"connector_file_id.keyword": identifier}})
+
+        aggs = {
+            "document_id": {"terms": {"field": "document_id", "size": 100}},
+            "connector_file_id": {"terms": {"field": "connector_file_id", "size": 100}},
+            "filename": {"terms": {"field": "filename", "size": 100}},
+        }
+        try:
+            response = await os_client.search(
+                index=get_index_name(), body={"size": 0, "query": query, "aggs": aggs}
+            )
+        except Exception as error:
+            if not _is_text_field_agg_error(error):
+                raise
+            aggs["connector_file_id"] = {
+                "terms": {"field": "connector_file_id.keyword", "size": 100}
+            }
+            response = await os_client.search(
+                index=get_index_name(), body={"size": 0, "query": query, "aggs": aggs}
+            )
+        response = _require_complete_search(response)
+        aggregations = response.get("aggregations") or {}
+        for name in ("document_id", "connector_file_id", "filename"):
+            for bucket in (aggregations.get(name) or {}).get("buckets") or []:
+                key = bucket.get("key")
+                if isinstance(key, str) and key and key not in found:
+                    found.append(key)
+    return found
+
+
+async def connector_ids_missing_filters(
+    user_id: str | None,
+    connector_file_ids: list[str],
+    filter_ids: list[str],
+    connector_type: str | None = None,
+) -> list[str]:
+    """Connector ids whose chunks do not already carry every requested filter.
+
+    Files that already have the labels must not consume ``max_files``, or a
+    repeated capped sync keeps re-labeling them and never ingests the rest.
+    When OpenSearch cannot be asked, every id is treated as still needing work.
+    """
+    if not connector_file_ids or not filter_ids:
+        return list(connector_file_ids)
+    from config.settings import clients, get_index_name
+
+    os_client = clients.opensearch
+    if os_client is None:
+        return list(connector_file_ids)
+    labels = [collection_label(filter_id) for filter_id in filter_ids]
+    missing: list[str] = []
+    index_name = get_index_name()
+
+    def total_hits(response) -> int:
+        total = ((response or {}).get("hits") or {}).get("total") or 0
+        if isinstance(total, dict):
+            return int(total.get("value") or 0)
+        return int(total or 0)
+
+    for file_id in connector_file_ids:
+        base = _ids_query([file_id], user_id, connector_type)
+        labeled = {"bool": {"filter": [*base["bool"]["filter"]]}}
+        for label in labels:
+            labeled["bool"]["filter"].append({"term": {"labels": label}})
+        try:
+            chunks = total_hits(
+                await os_client.search(index=index_name, body={"size": 0, "query": base})
+            )
+            with_labels = total_hits(
+                await os_client.search(index=index_name, body={"size": 0, "query": labeled})
+            )
+        except Exception:  # noqa: BLE001
+            missing.append(file_id)
+            continue
+        if chunks == 0 or with_labels < chunks:
+            missing.append(file_id)
+    return missing
+
+
 def _own_document_or_filename_query(identifier: str, user_id: str | None) -> dict:
     """Chunks owned by ``user_id`` whose document ID or filename is ``identifier``."""
     from utils.file_utils import get_filename_aliases
