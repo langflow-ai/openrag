@@ -67,12 +67,15 @@ _UNAUTHORIZED_PROVIDER_ERROR_CONTENT_RE = re.compile(
 # so content needs an error-shaped use of the phrase.
 _RATE_LIMIT_PROVIDER_ERROR_CONTENT_RE = re.compile(
     r"\berror\b[:\s]*(?:rate limit(?:ed)?|too many requests)\b"
-    r"|^error from provider:.*\brate limit(?:ed)?\b",
+    r"|^error from provider:.*\brate limit(?:ed)?\b"
+    r"|\b(?:(?:would\s+)?exceed|exceeded|hit|reached)\s+"
+    r"(?:(?:your|its|the|call|api|request|token|tokens|per-minute|per-second|per-day"
+    r"|minute|second|daily|monthly|hourly|input|output|organization(?:'s)?|org(?:'s)?"
+    r"|workspace|account|model|current)\s+)*rate limit\b",
     re.IGNORECASE,
 )
 _SHORT_RATE_LIMIT_PROVIDER_ERROR_CONTENT_RE = re.compile(
-    r"\b(?:exceeded|hit|reached)\s+(?:(?:your|its|the|call|api|request)\s+)*rate limit\b"
-    r"|\brate limited\b"
+    r"\brate limited\b"
     r"|^too many requests\b"
     r"|^rate limit\b"
     r"|\brate limit(?:ed)?\s+(?:exceeded|reached|hit)\b"
