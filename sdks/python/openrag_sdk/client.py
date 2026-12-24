@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 
 from .chat import ChatClient
+from .connectors import ConnectorsClient
 from .documents import DocumentsClient
 from .exceptions import (
     AuthenticationError,
@@ -97,7 +98,9 @@ class OpenRAGClient:
             response = await client.chat.create(message="Hello")
 
         # Using explicit arguments
-        async with OpenRAGClient(api_key="orag_...", base_url="https://api.example.com") as client:
+        async with OpenRAGClient(
+            api_key="orag_...", base_url="https://api.example.com"
+        ) as client:
             response = await client.chat.create(message="Hello")
 
         # Without context manager
@@ -124,10 +127,12 @@ class OpenRAGClient:
 
         Args:
             api_key: API key for authentication. Falls back to OPENRAG_API_KEY env var.
-                Optional when using IBM auth — pass credentials via extra_headers instead.
+                Optional when using IBM auth. Pass credentials via extra_headers
+                instead.
             extra_headers: Additional headers forwarded on every request. Used in IBM
                 auth mode to pass X-Username and X-Api-Key from the user's MCP config.
-            base_url: Base URL for the API. Falls back to OPENRAG_URL env var, then default.
+            base_url: Base URL for the API. Falls back to OPENRAG_URL env var,
+                then the default.
             timeout: Request timeout in seconds (default 30).
             http_client: Optional custom httpx.AsyncClient instance.
         """
@@ -162,6 +167,7 @@ class OpenRAGClient:
         self.settings = SettingsClient(self)
         self.models = ModelsClient(self)
         self.knowledge_filters = KnowledgeFiltersClient(self)
+        self.connectors = ConnectorsClient(self)
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -214,28 +220,37 @@ class OpenRAGClient:
         if response.status_code < 400:
             return
 
+        message = response.text or f"HTTP {response.status_code}"
+        connection_id = None
         try:
             data = response.json()
-            message = data.get("error", response.text)
         except Exception:
-            message = response.text or f"HTTP {response.status_code}"
+            data = None
+        if isinstance(data, dict):
+            error = data.get("error", response.text)
+            if isinstance(error, str) and error:
+                message = error
+            raw_id = data.get("connection_id")
+            if isinstance(raw_id, str) and raw_id:
+                connection_id = raw_id
 
         status_code = response.status_code
+        details = {"connection_id": connection_id}
 
         if status_code == 401:
-            raise AuthenticationError(message, status_code)
+            raise AuthenticationError(message, status_code, **details)
         elif status_code == 403:
-            raise AuthenticationError(message, status_code)
+            raise AuthenticationError(message, status_code, **details)
         elif status_code == 404:
-            raise NotFoundError(message, status_code)
-        elif status_code == 400:
-            raise ValidationError(message, status_code)
+            raise NotFoundError(message, status_code, **details)
+        elif status_code in (400, 422):
+            raise ValidationError(message, status_code, **details)
         elif status_code == 429:
-            raise RateLimitError(message, status_code)
+            raise RateLimitError(message, status_code, **details)
         elif status_code >= 500:
-            raise ServerError(message, status_code)
+            raise ServerError(message, status_code, **details)
         else:
-            raise OpenRAGError(message, status_code)
+            raise OpenRAGError(message, status_code, **details)
 
     async def close(self) -> None:
         """Close the HTTP client."""

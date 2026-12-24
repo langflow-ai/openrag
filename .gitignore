@@ -6,6 +6,12 @@ dist/
 wheels/
 *.egg-info
 
+# Coverage
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
 # Virtual environments
 .venv
 .env
@@ -54,4 +60,5 @@ documents/docling.pdf
 /opensearch-data-new-lf
 /opensearch-data2
 *.db
+*.db.bak-*
 docling-compat-out/

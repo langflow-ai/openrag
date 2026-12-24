@@ -301,6 +301,51 @@ def _ingested_ids(service):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"selected_files": []},
+        {"bucket_filter": []},
+    ],
+)
+async def test_empty_scope_list_alone_is_not_an_indexed_resync(monkeypatch, body):
+    from api import connectors as connectors_api
+
+    response = await _call_connector_sync(
+        MagicMock(), connectors_api.ConnectorSyncBody(**body), monkeypatch
+    )
+
+    assert response.status_code == 400
+    assert "at least one" in _json(response)["error"]
+
+
+def test_selected_files_mix_of_ids_and_objects_is_one_list():
+    from api.connectors import _selected_files_error, _split_selected_files
+
+    raw = ["f1", {"id": "f2", "name": "b.pdf"}]
+    assert _selected_files_error(raw) is None
+    assert _split_selected_files(raw) == (["f1", "f2"], [{"id": "f2", "name": "b.pdf"}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selected_files",
+    [[{"name": "report.pdf"}], [{"id": ""}], [""]],
+)
+async def test_selected_files_without_ids_are_rejected(monkeypatch, selected_files):
+    from api import connectors as connectors_api
+
+    response = await _call_connector_sync(
+        MagicMock(),
+        connectors_api.ConnectorSyncBody(selected_files=selected_files),
+        monkeypatch,
+    )
+
+    assert response.status_code == 400
+    assert "selected_files" in _json(response)["error"]
+
+
+@pytest.mark.asyncio
 async def test_sync_all_without_bucket_filter_skips_a_spent_document(registry, monkeypatch):
     from api import connectors as connectors_api
 

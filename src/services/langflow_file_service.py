@@ -262,6 +262,7 @@ class LangflowFileService:
         chunk_size: int | None = None,
         chunk_overlap: int | None = None,
         connector_file_id: str | None = None,
+        ingest_run_id: str | None = None,
     ) -> tuple[str | None, str | None]:
         if self.ingest_token_service is None:
             logger.warning(
@@ -279,7 +280,7 @@ class LangflowFileService:
             getattr(get_openrag_config().knowledge, "embedding_provider", None) or "openai"
         )
 
-        ingest_run_id = f"{document_id}-{uuid.uuid4().hex}"
+        ingest_run_id = ingest_run_id or f"{document_id}-{uuid.uuid4().hex}"
         context = DocumentIndexContext(
             document_id=document_id,
             filename=filename,
@@ -442,6 +443,7 @@ class LangflowFileService:
         docling_task_id: str | None = None,
         original_filename: str | None = None,
         original_mimetype: str | None = None,
+        file_task: Any | None = None,
     ) -> dict[str, Any]:
         """
         Trigger the ingestion flow with provided file paths.
@@ -561,7 +563,18 @@ class LangflowFileService:
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
             connector_file_id=connector_file_id,
+            ingest_run_id=file_task.reserved_run_id if file_task is not None else None,
         )
+        # The chunks are written under this id. The task finalizer must label
+        # only this generation: the document id stays stable across versions.
+        if file_task is not None and ingest_run_id:
+            file_task.ingest_run_id = ingest_run_id
+            if file_task.reserved_run_id:
+                # The generation is already saved. Adding the document id is best
+                # effort: the old chunks may be gone, so this must not stop here.
+                from services import membership_ledger
+
+                await membership_ledger.checkpoint(file_task, owner)
         headers.update(
             self._ingest_callback_global_var_headers(
                 ingest_token=ingest_token,
@@ -1254,6 +1267,7 @@ class LangflowFileService:
                 allowed_principal_labels=allowed_principal_labels,
                 original_filename=original_filename,
                 original_mimetype=original_mimetype,
+                file_task=file_task,
             )
             total_duration = round(time.time() - total_start_time, 2)
             logger.info(f"[LF] Ingestion completed successfully in {total_duration}s")

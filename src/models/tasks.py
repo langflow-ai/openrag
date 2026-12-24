@@ -68,13 +68,37 @@ class FileTask:
     docling_status: DoclingPhaseStatus = DoclingPhaseStatus.PENDING
     phase: IngestionPhase = IngestionPhase.DOCLING
     document_id: str | None = None
+    # Generation written onto the chunks. The finalizer labels only this
+    # generation, so a later sync of the same connector file is not stamped
+    # with this task's filters.
+    ingest_run_id: str | None = None
+    # Generation saved to the ledger before the old chunks are deleted, for the
+    # ingest to publish under (services.membership_ledger.reserve_generation).
+    reserved_run_id: str | None = None
     # Saved knowledge filters this file joins once its task completes
     # (services.collection_membership).
     filter_ids: tuple[str, ...] = ()
     collection_labels_applied: bool = False
+    # The membership pass could not finish because OpenSearch was unreachable
+    # or overloaded. Not a verdict on the file, so it does not count against
+    # the retry budget (services.membership_ledger).
+    collection_index_unavailable: bool = False
     # A replace could not read the filters the old chunks belonged to, so the
     # file may have left them. Reported as collection_warning at completion.
     collection_carry_over_failed: bool = False
+    # A requested filter was deleted before the file could join it. Nothing is
+    # left to retry, but the file did not land in every filter asked for.
+    collection_filter_missing: bool = False
+    # Source identity of a connector file. A filename is not unique across
+    # sources, so membership for a file skipped as a filename duplicate is
+    # resolved through this id instead of the name.
+    connector_file_id: str | None = None
+    connector_type: str | None = None
+    # Row in collection_membership_intent holding this file's filter intent
+    # outside the process (services.membership_ledger).
+    membership_intent_id: str | None = None
+    # Task this file belongs to; the intent row is keyed by (task_id, file_path).
+    task_id: str | None = None
 
     @property
     def duration_seconds(self) -> float:

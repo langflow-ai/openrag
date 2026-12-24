@@ -31,6 +31,14 @@ T = TypeVar("T")
 
 logger = get_logger(__name__)
 
+
+def _filters_applied(upload_task: UploadTask) -> bool | None:
+    """None when the task requested no filters. False when any request missed."""
+    from services.collection_membership import task_filters_applied
+
+    return task_filters_applied(upload_task)
+
+
 # Substrings that indicate a permanent file/content problem (not worth retrying).
 _NON_RETRYABLE_FILE_ERROR_MARKERS = (
     "corrupt",
@@ -310,6 +318,7 @@ class TaskService:
         self.background_tasks = set()
         self.ingestion_timeout = ingestion_timeout
         self._cleanup_task: asyncio.Task | None = None
+        self._membership_reconcile_task: asyncio.Task | None = None
         # Locks for task counter updates, keyed by task_id
         # Kept separate from UploadTask to maintain serialization compatibility
         self._task_locks: dict[str, asyncio.Lock] = {}
@@ -337,6 +346,57 @@ class TaskService:
                 "Started periodic task cleanup scheduler",
                 interval_seconds=self.CLEANUP_INTERVAL_SECONDS,
             )
+        if self._membership_reconcile_task is None or self._membership_reconcile_task.done():
+            self._membership_reconcile_task = asyncio.create_task(
+                self._periodic_membership_reconcile()
+            )
+
+    # How long after startup, and between passes, the reconciler looks for filter
+    # membership a lost worker left unfinished.
+    MEMBERSHIP_RECONCILE_START_DELAY_SECONDS = 60
+    MEMBERSHIP_RECONCILE_INTERVAL_SECONDS = 10 * 60
+
+    def live_task_ids(self) -> set[str]:
+        """Tasks this process still owns and will finalize itself."""
+        return {
+            task_id
+            for tasks in self.task_store.values()
+            for task_id, upload_task in tasks.items()
+            if upload_task.status in (TaskStatus.PENDING, TaskStatus.RUNNING)
+        }
+
+    async def reconcile_membership(self, user_id: str | None = None):
+        """Finish filter membership that no live task is going to finish.
+
+        Covers files a lost worker left half-labeled and files whose finalizer
+        failed. Safe to run at any time; see ``services.membership_ledger``.
+        """
+        from services import membership_ledger
+
+        summary = await membership_ledger.reconcile_pending(
+            live_task_ids=self.live_task_ids(), user_id=user_id
+        )
+        retained = [
+            file_task
+            for owner, tasks in self.task_store.items()
+            if user_id is None or owner == user_id
+            for upload_task in tasks.values()
+            if upload_task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING)
+            for file_task in upload_task.file_tasks.values()
+        ]
+        await membership_ledger.sync_retained_files(retained)
+        return summary
+
+    async def _periodic_membership_reconcile(self) -> None:
+        await asyncio.sleep(self.MEMBERSHIP_RECONCILE_START_DELAY_SECONDS)
+        while True:
+            try:
+                await self.reconcile_membership()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning("Error during knowledge filter membership reconcile", error=str(e))
+            await asyncio.sleep(self.MEMBERSHIP_RECONCILE_INTERVAL_SECONDS)
 
     async def _periodic_cleanup(self) -> None:
         """Periodically clean up old completed/failed tasks."""
@@ -679,6 +739,24 @@ class TaskService:
             for item in items
         }
 
+        for file_task in file_tasks.values():
+            file_task.task_id = task_id
+        if filter_ids:
+            # The filters are written after the content is indexed, by this
+            # process. Save the request first, outside the process, so a lost
+            # worker leaves something that can finish the job. Nothing has
+            # started yet, so failing here fails the request cleanly.
+            from models.processors import ConnectorFileProcessor
+            from services import membership_ledger
+
+            if isinstance(processor, ConnectorFileProcessor):
+                # Items are connector file ids: the identity that survives a
+                # filename clash.
+                for file_task in file_tasks.values():
+                    file_task.connector_file_id = file_task.file_path
+                    file_task.connector_type = getattr(processor, "connector_type", None)
+            await membership_ledger.record_intents(store_user_id, task_id, file_tasks.values())
+
         task_already_exists = (
             existing_task_id
             and store_user_id in self.task_store
@@ -1016,6 +1094,11 @@ class TaskService:
                         # Runs before processed_files is bumped, so a task never
                         # reads as finished ahead of its failure records.
                         try:
+                            # Persist which document this file wrote, now that it
+                            # is known, so a lost worker can still be recovered.
+                            from services import membership_ledger
+
+                            await membership_ledger.checkpoint(file_task, user_id)
                             await self._notify_file_finished(
                                 processor, upload_task, item, file_task
                             )
@@ -1077,6 +1160,7 @@ class TaskService:
                     # Filter membership goes on after the refresh (update_by_query
                     # only sees refreshed chunks) and before COMPLETED, so a caller
                     # polling for COMPLETED can search the filter straight away.
+                    from services import membership_ledger
                     from services.collection_membership import apply_collection_labels
 
                     try:
@@ -1087,6 +1171,9 @@ class TaskService:
                             task_id=task_id,
                             error=str(e),
                         )
+                    # Only after the pass above ran to its end. A worker lost
+                    # inside it leaves the rows pending for the reconciler.
+                    await membership_ledger.record_outcomes(upload_task)
             finally:
                 upload_task.active_batches = max(0, upload_task.active_batches - 1)
                 counted_task = None
@@ -1349,6 +1436,19 @@ class TaskService:
 
                 retry_candidates.append((file_path, file_task))
 
+            # A failed file's intent was closed with it. The retry owes it again.
+            # Before any state changes, so a failure here leaves nothing retrying.
+            from services import membership_ledger
+
+            try:
+                await membership_ledger.reopen([file_task for _, file_task in retry_candidates])
+            except membership_ledger.MembershipIntentError as exc:
+                return {
+                    "error": "membership_not_saved",
+                    "message": str(exc),
+                    "task_id": task_id,
+                }
+
             now = time.time()
             for file_path, file_task in retry_candidates:
                 if upload_task.failed_files > 0:
@@ -1361,6 +1461,8 @@ class TaskService:
                 file_task.result = None
                 file_task.retry_count += 1
                 file_task.docling_task_id = None
+                file_task.ingest_run_id = None
+                file_task.reserved_run_id = None
                 # Connector tasks use remote IDs as file_path and ingest via Langflow.
                 if os.path.isabs(file_path):
                     file_task.docling_status = DoclingPhaseStatus.PENDING
@@ -1761,6 +1863,7 @@ class TaskService:
             "updated_at": upload_task.updated_at,
             "duration_seconds": upload_task.duration_seconds,
             "files": file_statuses,
+            "filters_applied": _filters_applied(upload_task),
         }
 
     def get_task_status2(self, user_id: str, task_id: str) -> dict | None:
@@ -1805,6 +1908,7 @@ class TaskService:
             "updated_at": upload_task.updated_at,
             "duration_seconds": upload_task.duration_seconds,
             "files": file_statuses,
+            "filters_applied": _filters_applied(upload_task),
         }
 
     def get_all_tasks2(self, user_id: str) -> list:
@@ -2068,6 +2172,15 @@ class TaskService:
                     file_task.error = "Task cancelled by user"
                     file_task.updated_at = now
 
+        from services import membership_ledger
+
+        # Files cut short by the cancel (now FAILED) will never be indexed
+        # whole. Files that finished keep their membership pending: their
+        # content is in the index and the reconciler completes the filters.
+        await membership_ledger.abandon(
+            [ft for ft in upload_task.file_tasks.values() if ft.status == TaskStatus.FAILED],
+            "Task cancelled by user",
+        )
         self._cleanup_upload_temp_files(upload_task, force=True)
 
         return True
@@ -2133,6 +2246,11 @@ class TaskService:
                     task_id=task_id,
                     file_path=file_path,
                 )
+
+        # After the worker is signalled, so it cannot keep going during the write.
+        from services import membership_ledger
+
+        await membership_ledger.abandon([file_task], "File cancelled by user")
 
         return True
 
@@ -2308,6 +2426,16 @@ class TaskService:
             self._cleanup_task.cancel()
             try:
                 await self._cleanup_task
+            except asyncio.CancelledError:
+                pass
+
+        if (
+            self._membership_reconcile_task is not None
+            and not self._membership_reconcile_task.done()
+        ):
+            self._membership_reconcile_task.cancel()
+            try:
+                await self._membership_reconcile_task
             except asyncio.CancelledError:
                 pass
 

@@ -4,7 +4,7 @@ import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
-from .exceptions import NotFoundError
+from .exceptions import NotFoundError, OpenRAGError
 from .models import (
     DeleteDocumentResponse,
     FileRecord,
@@ -30,6 +30,7 @@ class DocumentsClient:
         *,
         file: BinaryIO | None = None,
         filename: str | None = None,
+        filter_ids: list[str] | None = None,
         wait: bool = True,
         poll_interval: float = 1.0,
         timeout: float = 300.0,
@@ -41,6 +42,9 @@ class DocumentsClient:
             file_path: Path to the file to ingest.
             file: File-like object to ingest (alternative to file_path).
             filename: Filename to use when providing file object.
+            filter_ids: IDs of saved knowledge filters to add the document to
+                once ingestion completes. Requires the server to run with
+                OPENRAG_FILTER_COLLECTIONS_ENABLED=true.
             wait: If True, poll until ingestion completes. If False, return immediately.
             poll_interval: Seconds between status checks when waiting.
             timeout: Maximum seconds to wait for completion.
@@ -51,8 +55,13 @@ class DocumentsClient:
 
         Raises:
             ValueError: If neither file_path nor file is provided.
+            NotFoundError: If a filter in filter_ids does not exist.
+            AuthenticationError: If the caller can't edit a filter in filter_ids.
+            ValidationError: If a filter in filter_ids can't take members, or
+                the server has filter collections disabled.
             TimeoutError: If ingestion doesn't complete within timeout.
         """
+        data = {"filter_ids": list(filter_ids)} if filter_ids else None
         if file_path is not None:
             path = Path(file_path)
             with open(path, "rb") as f:
@@ -61,6 +70,7 @@ class DocumentsClient:
                     "POST",
                     "/api/v1/documents/ingest",
                     files=files,
+                    data=data,
                 )
         elif file is not None:
             if filename is None:
@@ -70,6 +80,7 @@ class DocumentsClient:
                 "POST",
                 "/api/v1/documents/ingest",
                 files=files,
+                data=data,
             )
         else:
             raise ValueError("Either file_path or file must be provided")
@@ -122,11 +133,16 @@ class DocumentsClient:
             IngestTaskStatus with final status.
 
         Raises:
+            OpenRAGError: If the task completed without its filters.
             TimeoutError: If task doesn't complete within timeout.
         """
         elapsed = 0.0
         while elapsed < timeout:
             status = await self.get_task_status(task_id)
+            if status.status == "completed" and status.filters_applied is False:
+                raise OpenRAGError(
+                    f"Task {task_id} completed but its filters were not applied"
+                )
             if status.status in ("completed", "failed"):
                 return status
             await asyncio.sleep(poll_interval)

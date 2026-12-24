@@ -15,6 +15,11 @@ from services.collection_membership import (
 LABEL = collection_label("f1")
 
 
+@pytest.fixture(autouse=True)
+def _ledger(membership_db):
+    """Removals retire pending filter adds; give every test a real ledger."""
+
+
 def _matches(query: dict, chunk: dict) -> bool:
     """Enough of the OpenSearch query DSL for the queries the module builds."""
     if "bool" in query:
@@ -53,6 +58,48 @@ class _FakeOpenSearch:
         self.filter_updates: list[tuple[str, dict]] = []
         # Responses to return instead of running the script, in order.
         self.forced: list[dict | Exception] = []
+
+    async def search(self, index, body):
+        matches = [chunk for chunk in self.chunks if _matches(body.get("query") or {}, chunk)]
+        aggs = body.get("aggs") or {}
+        if "documents" in aggs:
+            keys = {
+                (c.get("document_id"), c.get("connector_file_id"), c.get("connector_type"))
+                for c in matches
+            }
+            return {
+                "aggregations": {
+                    "documents": {
+                        "buckets": [
+                            {
+                                "key": {
+                                    "document_id": document_id,
+                                    "connector_file_id": file_id,
+                                    "connector_type": connector_type,
+                                }
+                            }
+                            for document_id, file_id, connector_type in keys
+                        ]
+                    }
+                }
+            }
+        if aggs:
+            aggregations = {}
+            for name, spec in aggs.items():
+                field = spec["terms"]["field"].removesuffix(".keyword")
+                keys = []
+                for chunk in matches:
+                    value = chunk.get(field)
+                    if isinstance(value, str) and value not in keys:
+                        keys.append(value)
+                aggregations[name] = {"buckets": [{"key": key} for key in keys]}
+            return {"aggregations": aggregations}
+        return {
+            "hits": {
+                "total": {"value": len(matches)},
+                "hits": [{"_source": chunk} for chunk in matches],
+            }
+        }
 
     async def update_by_query(self, index, body, **kwargs):
         self.ubq_calls.append({"index": index, "body": body, **kwargs})
@@ -445,3 +492,140 @@ async def test_a_filter_scoped_since_the_check_is_not_widened(install, filters):
 
     assert excinfo.value.result["updated"] == ["doc-a"]
     assert fake.filter_updates == []
+
+
+def _connector_chunk(document_id, connector_type, labels=None, filename="report.pdf"):
+    return {
+        **_chunk(document_id, filename, labels=labels),
+        "connector_file_id": "shared::report.pdf",
+        "connector_type": connector_type,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["add", "remove"])
+async def test_a_shared_document_id_changes_neither_connector(install, action):
+    start = [LABEL] if action == "remove" else None
+    fake = _FakeOpenSearch(
+        [
+            _connector_chunk("same-hash", "aws_s3", labels=start),
+            _connector_chunk("same-hash", "ibm_cos", labels=start),
+        ],
+        {"f1": {"query_data": json.dumps({"filters": {"labels": [LABEL]}})}},
+    )
+    install(fake)
+
+    result = await update_filter_documents("f1", action, ["same-hash"], "user-1")
+
+    assert result["failed"] == ["same-hash"]
+    assert fake.ubq_calls == []
+    assert [chunk.get("labels") for chunk in fake.chunks] == [start, start]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["add", "remove"])
+async def test_an_id_changes_only_its_own_connector(install, action):
+    start = [LABEL] if action == "remove" else None
+    other = [LABEL]
+    fake = _FakeOpenSearch(
+        [
+            _connector_chunk("hash-s3", "aws_s3", labels=start),
+            _connector_chunk("hash-cos", "ibm_cos", labels=other),
+        ],
+        {"f1": {"query_data": json.dumps({"filters": {"labels": [LABEL]}})}},
+    )
+    install(fake)
+
+    result = await update_filter_documents("f1", action, ["hash-s3"], "user-1")
+
+    assert result["updated"] == ["hash-s3"]
+    assert fake.chunks[0]["labels"] == ([] if action == "remove" else [LABEL])
+    assert fake.chunks[1]["labels"] == other
+    written = json.dumps(fake.ubq_calls[0]["body"]["query"])
+    assert '"connector_type": "aws_s3"' in written
+    assert '"connector_type": "ibm_cos"' not in written
+
+
+@pytest.mark.asyncio
+async def test_an_id_is_not_widened_by_another_documents_filename(install):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf"), _chunk("doc-b", "doc-a")])
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert result["updated"] == ["doc-a"]
+    assert fake.chunks[0]["labels"] == [LABEL]
+    assert "labels" not in fake.chunks[1]
+
+
+def _final_page_with_after_key(fake):
+    """OpenSearch returns ``after_key`` even when the composite page is the last."""
+    original = fake.search
+
+    async def search(index, body):
+        result = await original(index, body)
+        documents = (result.get("aggregations") or {}).get("documents")
+        if documents is None:
+            return result
+        composite = body["aggs"]["documents"]["composite"]
+        buckets = list(documents.get("buckets") or [])
+        buckets.sort(
+            key=lambda bucket: (
+                bucket["key"].get("document_id") or "",
+                bucket["key"].get("connector_file_id") or "",
+                bucket["key"].get("connector_type") or "",
+            )
+        )
+        after = composite.get("after")
+        if after:
+            buckets = [
+                bucket
+                for bucket in buckets
+                if (
+                    bucket["key"].get("document_id") or "",
+                    bucket["key"].get("connector_file_id") or "",
+                    bucket["key"].get("connector_type") or "",
+                )
+                > (
+                    after.get("document_id") or "",
+                    after.get("connector_file_id") or "",
+                    after.get("connector_type") or "",
+                )
+            ]
+        page = buckets[: composite["size"]]
+        documents["buckets"] = page
+        if page:
+            documents["after_key"] = dict(page[-1]["key"])
+        return result
+
+    fake.search = search
+    return fake
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["add", "remove"])
+async def test_a_final_composite_page_with_after_key_still_names_the_document(install, action):
+    start = [LABEL] if action == "remove" else None
+    fake = _FakeOpenSearch(
+        [_chunk("doc-a", "a.pdf", labels=start)],
+        {"f1": {"query_data": json.dumps({"filters": {"labels": [LABEL]}})}},
+    )
+    _final_page_with_after_key(fake)
+    install(fake)
+
+    result = await update_filter_documents("f1", action, ["doc-a"], "user-1")
+
+    assert result["updated"] == ["doc-a"]
+    assert fake.chunks[0]["labels"] == ([] if action == "remove" else [LABEL])
+
+
+@pytest.mark.asyncio
+async def test_documents_named_follows_after_key_across_full_pages(install, monkeypatch):
+    monkeypatch.setattr(collection_membership, "_DOCUMENTS_NAMED_PAGE", 1)
+    fake = _FakeOpenSearch([_chunk("doc-a", "same.pdf"), _chunk("doc-b", "same.pdf")])
+    _final_page_with_after_key(fake)
+    install(fake)
+
+    named = await collection_membership.documents_named("same.pdf", "user-1")
+
+    assert {document["document_id"] for document in named} == {"doc-a", "doc-b"}

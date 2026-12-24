@@ -10,6 +10,7 @@ from db.models.chat_conversation import ChatConversation
 from db.models.chat_message import ChatMessage
 from db.models.conversation import Conversation, LangflowConversation
 from db.models.failed_ingestion import FailedIngestion
+from db.models.membership_intent import MembershipIntent
 from db.models.migration_status import MigrationStatus
 from db.models.permission import Permission
 from db.models.role import Role
@@ -28,6 +29,7 @@ __all__ = [
     "Conversation",
     "FailedIngestion",
     "LangflowConversation",
+    "MembershipIntent",
     "MigrationStatus",
     "Permission",
     "Role",

@@ -8,6 +8,7 @@ import pytest
 from fastapi import HTTPException
 
 from api.langflow_ingest import LangflowIngestBatch, LangflowIngestChunk, ingest_langflow_chunks
+from models.tasks import FileTask
 from services.document_index_writer import DocumentIndexContext
 from services.langflow_file_service import LangflowFileService
 from services.langflow_ingest_token_service import LangflowIngestTokenService
@@ -260,6 +261,7 @@ async def test_langflow_file_service_sends_backend_callback_global_vars(monkeypa
     )
     monkeypatch.setattr("config.settings.get_index_name", lambda: "unit-documents")
 
+    file_task = FileTask(file_path="/tmp/source.pdf", reserved_run_id="reserved")
     service = LangflowFileService(ingest_token_service=token_service)
     result = await service.run_ingestion_flow(
         file_paths=["/tmp/source.pdf"],
@@ -269,6 +271,7 @@ async def test_langflow_file_service_sends_backend_callback_global_vars(monkeypa
         owner_name="User One",
         owner_email="user@example.com",
         connector_type="local",
+        file_task=file_task,
     )
 
     assert result == {"status": "ok"}
@@ -277,7 +280,8 @@ async def test_langflow_file_service_sends_backend_callback_global_vars(monkeypa
     headers = captured["headers"]
     assert headers["X-Langflow-Global-Var-OPENRAG_INGEST_URL"].endswith("/internal/ingest/chunks")
     assert headers["X-Langflow-Global-Var-OPENRAG_INGEST_TOKEN"]
-    assert headers["X-Langflow-Global-Var-OPENRAG_INGEST_RUN_ID"]
+    assert headers["X-Langflow-Global-Var-OPENRAG_INGEST_RUN_ID"] == "reserved"
+    assert file_task.ingest_run_id == "reserved"
     assert headers["X-Langflow-Global-Var-OPENRAG_INGEST_BATCH_SIZE"]
 
     decoded_context, _ = token_service.validate_token(

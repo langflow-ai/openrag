@@ -2,6 +2,7 @@ import asyncio
 import mimetypes
 import os
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -330,7 +331,13 @@ class TaskProcessor:
         On replace, the filters the old chunks belonged to are merged into
         ``file_task.filter_ids`` before they are deleted, so the replacement
         keeps its memberships.
+
+        Unless the file is skipped, its filters and the generation it will be
+        indexed under are saved before this returns and before anything is
+        deleted. Raises if they cannot be saved, leaving the old chunks alone.
         """
+        from services import membership_ledger
+
         if claim_holder is not None and not filename_claims.claim(
             claim_holder, filename, owner_user_id=owner_user_id, shared=shared
         ):
@@ -339,22 +346,29 @@ class TaskProcessor:
             return "skip_in_flight"
 
         if not await self.check_filename_exists(filename, opensearch_client):
+            if file_task is not None:
+                await membership_ledger.reserve_generation(file_task, owner_user_id)
             return "proceed"
         if not replace:
             return "skip"
 
         logger.info(f"Replacing existing document: {filename}")
-        if file_task is not None:
-            from services.collection_membership import carry_over_memberships
+        from services.collection_membership import carry_over_memberships, membership_lock
 
-            await carry_over_memberships(file_task, filename, owner_user_id)
-        deleted = await self.delete_document_by_filename(
-            filename,
-            opensearch_client,
-            owner_user_id=owner_user_id,
-            shared=shared,
-            allow_anonymous_delete=allow_anonymous_delete,
-        )
+        # Hold the membership lock across the snapshot and the delete so an
+        # immediate label cannot land on chunks this replacement is about to
+        # remove and then report that label as applied.
+        async with membership_lock(owner_user_id):
+            if file_task is not None:
+                await carry_over_memberships(file_task, filename, owner_user_id)
+                await membership_ledger.reserve_generation(file_task, owner_user_id)
+            deleted = await self.delete_document_by_filename(
+                filename,
+                opensearch_client,
+                owner_user_id=owner_user_id,
+                shared=shared,
+                allow_anonymous_delete=allow_anonymous_delete,
+            )
         if deleted == 0:
             logger.warning(
                 "Replacement requested but deletion removed no chunks",
@@ -372,6 +386,13 @@ class TaskProcessor:
                 error=str(refresh_error),
             )
         return "replaced"
+
+    @staticmethod
+    def _remember_ingest_run(file_task: FileTask, result: dict) -> None:
+        """Keep the generation this result wrote, so completion labels only it."""
+        run_id = result.get("ingest_run_id") if isinstance(result, dict) else None
+        if isinstance(run_id, str) and run_id:
+            file_task.ingest_run_id = run_id
 
     @staticmethod
     def _claim_holder(upload_task: UploadTask, file_task: FileTask) -> str:
@@ -569,6 +590,7 @@ class TaskProcessor:
         picture_descriptions: bool | None = None,
         shared: bool = False,
         document_id: str | None = None,
+        file_task: FileTask | None = None,
         replace_existing: bool = False,
         reconcile_source_url: bool = False,
         source_url: str | None = None,
@@ -870,6 +892,11 @@ class TaskProcessor:
                 allowed_principal_labels = []
 
             filename = original_filename if original_filename else slim_doc["filename"]
+            if file_task is not None and not file_task.reserved_run_id:
+                # Paths without a duplicate check (a single web page).
+                from services import membership_ledger
+
+                await membership_ledger.reserve_generation(file_task, owner_user_id)
             index_context = DocumentIndexContext(
                 document_id=stable_document_id,
                 filename=filename,
@@ -893,7 +920,17 @@ class TaskProcessor:
                 allowed_principals=allowed_principals,
                 allowed_principal_labels=allowed_principal_labels,
                 is_sample_data=is_sample_data,
+                ingest_run_id=(file_task.reserved_run_id if file_task is not None else None)
+                or f"{stable_document_id}-{uuid.uuid4().hex}",
             )
+            if file_task is not None and file_task.reserved_run_id:
+                # The generation is already saved. Adding the document id is best
+                # effort: the old chunks may be gone, so this must not stop here.
+                from services import membership_ledger
+
+                file_task.ingest_run_id = index_context.ingest_run_id
+                file_task.document_id = file_task.document_id or stable_document_id
+                await membership_ledger.checkpoint(file_task, owner_user_id)
             parser_name = slim_doc.get("parser")
             if not parser_name:
                 if file_ext in (".txt", ".md"):
@@ -973,6 +1010,7 @@ class TaskProcessor:
                 "status": "indexed",
                 "id": stable_document_id,
                 "chunk_count": len(index_chunks),
+                "ingest_run_id": index_context.ingest_run_id,
             }
 
     async def process_item(self, upload_task: UploadTask, item: Any, file_task: FileTask) -> None:
@@ -1128,6 +1166,7 @@ class DocumentFileProcessor(TaskProcessor):
                 connector_type=self.connector_type,
                 is_sample_data=self.is_sample_data,
                 acl=acl,
+                file_task=file_task,
                 **standard_kwargs,
             )
 
@@ -1138,6 +1177,7 @@ class DocumentFileProcessor(TaskProcessor):
                 upload_task.failed_files += 1
             else:
                 file_task.status = TaskStatus.COMPLETED
+                self._remember_ingest_run(file_task, result)
                 file_task.result = result
                 file_task.updated_at = time.time()
                 upload_task.successful_files += 1
@@ -1398,6 +1438,10 @@ class ConnectorFileProcessor(TaskProcessor):
                 raise ValueError(f"Connection '{self.connection_id}' not found")
 
             connector_type = self.connector_type or connection.connector_type
+            # Source identity, so filter membership can find this file's own
+            # document rather than another one that shares its filename.
+            file_task.connector_file_id = file_id
+            file_task.connector_type = connector_type
 
             # Validate file extension early if filename is available
             VALID_EXTENSIONS = {
@@ -1580,6 +1624,8 @@ class ConnectorFileProcessor(TaskProcessor):
 
                 if not renamed and await self.check_document_exists(file_hash, opensearch_client):
                     await self._reconcile_shared_owner(file_task.filename, shared)
+                    # Same id the chunks were indexed under, so filter labels can find them.
+                    file_task.document_id = file_hash
                     file_task.status = TaskStatus.COMPLETED
                     file_task.result = {"status": "unchanged", "id": file_hash}
                     file_task.updated_at = time.time()
@@ -1681,7 +1727,12 @@ class ConnectorFileProcessor(TaskProcessor):
                             self.user_id, self.owner_name, self.owner_email, shared
                         )
                     )
-                    file_task.document_id = document.id
+                    from services.langflow_file_service import LangflowFileService
+
+                    # Indexed document_id is a hash of the connector id, not the raw id.
+                    file_task.document_id = LangflowFileService._resolve_document_id(
+                        None, None, None, connector_file_id=document.id
+                    )
                     result = await self.connector_service.langflow_service.upload_and_ingest_file(
                         file_tuple=file_tuple,
                         session_id=None,
@@ -1761,6 +1812,8 @@ class ConnectorFileProcessor(TaskProcessor):
                     standard_kwargs["ocr"] = config.knowledge.ocr
                     standard_kwargs["picture_descriptions"] = config.knowledge.picture_descriptions
 
+                    # Chunks are indexed with document_id=file_hash.
+                    file_task.document_id = file_hash
                     result = await self.process_document_standard(
                         file_path=tmp_path,
                         file_hash=file_hash,
@@ -1774,6 +1827,7 @@ class ConnectorFileProcessor(TaskProcessor):
                         acl=document.acl,
                         connector_file_id=document.id,
                         shared=shared,
+                        file_task=file_task,
                         **standard_kwargs,
                     )
 
@@ -1802,6 +1856,7 @@ class ConnectorFileProcessor(TaskProcessor):
                 upload_task.failed_files += 1
             else:
                 file_task.status = TaskStatus.COMPLETED
+                self._remember_ingest_run(file_task, result)
                 file_task.result = result
                 file_task.updated_at = time.time()
                 upload_task.successful_files += 1
@@ -1905,6 +1960,7 @@ class S3FileProcessor(TaskProcessor):
                     owner_email=self.owner_email,
                     file_size=file_size,
                     connector_type="s3",
+                    file_task=file_task,
                 )
 
                 result["path"] = f"s3://{self.bucket}/{item}"
@@ -1914,6 +1970,7 @@ class S3FileProcessor(TaskProcessor):
                     upload_task.failed_files += 1
                 else:
                     file_task.status = TaskStatus.COMPLETED
+                    self._remember_ingest_run(file_task, result)
                     file_task.result = result
                     upload_task.successful_files += 1
 
@@ -2107,6 +2164,7 @@ class LangflowFileProcessor(TaskProcessor):
             else:
                 # Update task with success
                 file_task.status = TaskStatus.COMPLETED
+                self._remember_ingest_run(file_task, result)
                 file_task.result = result
                 file_task.updated_at = time.time()
                 upload_task.successful_files += 1
