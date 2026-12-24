@@ -49,6 +49,9 @@ class MembershipIntent(SQLModel, table=True):
     document_id: str | None = Field(default=None, max_length=1100)
     # Generation the task wrote. Recovery labels only this generation.
     ingest_run_id: str | None = Field(default=None, max_length=1200)
+    # True only after the file finished indexing. A checkpoint can save
+    # ``document_id`` while chunks are still being written.
+    ingest_complete: bool = Field(default=False)
     filename: str | None = Field(default=None, max_length=512)
     attempt_count: int = Field(default=0)
     last_error: str | None = Field(

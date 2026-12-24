@@ -28,7 +28,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import timedelta
 
-from db.models.membership_intent import MembershipIntent
+from db.models.membership_intent import STATE_APPLIED, MembershipIntent
 from db.repositories.membership_intent_repo import (
     MembershipIntentRepo,
     load_filter_ids,
@@ -142,6 +142,7 @@ async def checkpoint(file_task: FileTask, user_id: str | None = None) -> bool:
                 connector_file_id=file_task.connector_file_id,
                 document_id=file_task.document_id,
                 ingest_run_id=run_id,
+                ingest_complete=True if indexed else None,
                 filename=file_task.filename,
             )
             if row is not None and indexed and run_id is None:
@@ -353,6 +354,40 @@ async def retire_adds(filter_id: str, intent_ids: Collection[str]) -> None:
         await session.commit()
 
 
+async def sync_retained_files(file_tasks: Iterable[FileTask]) -> None:
+    """Copy a successful recovery onto the file tasks a finished process still holds.
+
+    Task status reads ``collection_labels_applied`` from memory. Recovery writes
+    the ledger and the index; without this, a retained task keeps reporting
+    ``filters_applied: false``.
+    """
+    files = [
+        ft
+        for ft in file_tasks
+        if ft.membership_intent_id and ft.filter_ids and not ft.collection_labels_applied
+    ]
+    if not files:
+        return
+    try:
+        async with _session_factory()() as session:
+            for ft in files:
+                row = await session.get(MembershipIntent, ft.membership_intent_id)
+                if row is None or row.state != STATE_APPLIED:
+                    continue
+                ft.collection_labels_applied = True
+                ft.collection_filter_missing = False
+                if isinstance(ft.result, dict) and "collection_warning" in ft.result:
+                    result = dict(ft.result)
+                    result.pop("collection_warning", None)
+                    ft.result = result or None
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "Could not update retained tasks after membership recovery",
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+
+
 async def abandon(file_tasks: Iterable[FileTask], reason: str) -> None:
     """Give up on files the user cancelled; nothing is left to label."""
     ids = [ft.membership_intent_id for ft in file_tasks if ft.membership_intent_id]
@@ -443,7 +478,11 @@ async def _reconcile_batch(
 
         entries: list[tuple[MembershipIntent, FileTask]] = []
         unidentifiable: list[str] = []
+        unfinished: list[str] = []
         for row in rows:
+            if row.document_id and not row.ingest_complete:
+                unfinished.append(row.id)
+                continue
             file_task = _file_task_for(row)
             if file_task is None:
                 unidentifiable.append(row.id)
@@ -480,6 +519,9 @@ async def _reconcile_batch(
                         intent_id, "The ingest did not record which document it wrote"
                     )
                     summary.abandoned += 1
+                # Saved identity without a finished ingest: do not label a
+                # partial generation, and do not spend the retry budget.
+                summary.retry_later += len(unfinished)
                 for row, file_task in entries:
                     if file_task.collection_labels_applied:
                         await repo.mark_applied(row.id)

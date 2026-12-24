@@ -23,6 +23,7 @@ _UPDATABLE = frozenset(
         "connector_file_id",
         "document_id",
         "ingest_run_id",
+        "ingest_complete",
         "filename",
         "last_error",
     }
@@ -111,6 +112,7 @@ class MembershipIntentRepo:
         existing.filename = filename or existing.filename
         existing.connector_type = connector_type or existing.connector_type
         existing.connector_file_id = connector_file_id or existing.connector_file_id
+        existing.ingest_complete = False
         existing.updated_at = now
         self.session.add(existing)
         await self.session.flush()
@@ -161,6 +163,7 @@ class MembershipIntentRepo:
         # The failed attempt's document and generation are not the retry's.
         row.document_id = None
         row.ingest_run_id = None
+        row.ingest_complete = False
         row.updated_at = datetime.now(UTC)
         self.session.add(row)
         await self.session.flush()

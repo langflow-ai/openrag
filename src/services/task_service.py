@@ -373,9 +373,19 @@ class TaskService:
         """
         from services import membership_ledger
 
-        return await membership_ledger.reconcile_pending(
+        summary = await membership_ledger.reconcile_pending(
             live_task_ids=self.live_task_ids(), user_id=user_id
         )
+        retained = [
+            file_task
+            for owner, tasks in self.task_store.items()
+            if user_id is None or owner == user_id
+            for upload_task in tasks.values()
+            if upload_task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING)
+            for file_task in upload_task.file_tasks.values()
+        ]
+        await membership_ledger.sync_retained_files(retained)
+        return summary
 
     async def _periodic_membership_reconcile(self) -> None:
         await asyncio.sleep(self.MEMBERSHIP_RECONCILE_START_DELAY_SECONDS)

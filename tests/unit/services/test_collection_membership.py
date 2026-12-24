@@ -2498,6 +2498,82 @@ async def test_a_file_cut_short_is_abandoned_not_labeled_after_a_restart(
 
 
 @pytest.mark.asyncio
+async def test_reconciler_does_not_label_a_generation_that_did_not_finish(
+    monkeypatch, membership_db
+):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.owned["partial.pdf"] = {"document_id": "doc-partial", "labels": []}
+    _install(monkeypatch, fake)
+    # The processor saved the document id, wrote some chunks, then the worker died.
+    ft = _queued(
+        "/a",
+        filename="partial.pdf",
+        status=TaskStatus.RUNNING,
+        document_id="doc-partial",
+        ingest_run_id="run-1",
+    )
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+    row = (await _rows(membership_db, "t1"))["/a"]
+    assert (row.document_id, row.ingest_complete, row.state) == ("doc-partial", False, "pending")
+
+    summary = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+
+    assert summary.applied == 0
+    assert summary.retry_later == 1
+    assert fake.update_by_query_calls == []
+    assert fake.owned["partial.pdf"]["labels"] == []
+    assert (await _rows(membership_db, "t1"))["/a"].state == "pending"
+
+
+@pytest.mark.asyncio
+async def test_recovery_updates_the_retained_task_status(monkeypatch, membership_db):
+    from datetime import timedelta
+
+    from services import membership_ledger
+    from services.task_service import TaskService
+
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _install(monkeypatch, fake)
+    service = TaskService(document_service=Mock(), ingestion_timeout=2)
+    ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
+    ft.result = {"collection_warning": "The document could not be added to its filters."}
+    await membership_ledger.record_intents("user-1", "t1", [ft])
+    await membership_ledger.checkpoint(ft, "user-1")
+    await _lose_worker_during_labeling(monkeypatch, fake, _task(ft))
+    upload_task = UploadTask(
+        task_id="t1",
+        total_files=1,
+        processed_files=1,
+        successful_files=1,
+        file_tasks={"/a": ft},
+        status=TaskStatus.COMPLETED,
+    )
+    service.task_store["user-1"] = {"t1": upload_task}
+    assert service.get_task_status("user-1", "t1")["filters_applied"] is False
+    async with membership_db() as session:
+        row = (await _rows(membership_db, "t1"))["/a"]
+        stored = await session.get(type(row), row.id)
+        stored.updated_at = stored.updated_at - timedelta(minutes=2)
+        session.add(stored)
+        await session.commit()
+
+    summary = await service.reconcile_membership()
+
+    assert summary.applied == 1
+    status = service.get_task_status("user-1", "t1")
+    status2 = service.get_task_status2("user-1", "t1")
+    assert status["filters_applied"] is True
+    assert status2["filters_applied"] is True
+    assert "collection_warning" not in (status["files"]["/a"]["result"] or {})
+    assert ft.collection_labels_applied
+
+
+@pytest.mark.asyncio
 async def test_retrying_a_failed_file_reopens_its_intent(monkeypatch, membership_db):
     from services import membership_ledger
     from services.task_service import TaskService
@@ -2688,6 +2764,7 @@ async def test_reopening_for_a_retry_forgets_the_failed_generation(membership_db
 
     row = (await _rows(membership_db, "t1"))["b::a.pdf"]
     assert (row.state, row.document_id, row.ingest_run_id) == ("pending", None, None)
+    assert row.ingest_complete is False
     assert row.connector_file_id == "b::a.pdf"
 
 

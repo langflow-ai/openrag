@@ -556,3 +556,76 @@ async def test_an_id_is_not_widened_by_another_documents_filename(install):
     assert result["updated"] == ["doc-a"]
     assert fake.chunks[0]["labels"] == [LABEL]
     assert "labels" not in fake.chunks[1]
+
+
+def _final_page_with_after_key(fake):
+    """OpenSearch returns ``after_key`` even when the composite page is the last."""
+    original = fake.search
+
+    async def search(index, body):
+        result = await original(index, body)
+        documents = (result.get("aggregations") or {}).get("documents")
+        if documents is None:
+            return result
+        composite = body["aggs"]["documents"]["composite"]
+        buckets = list(documents.get("buckets") or [])
+        buckets.sort(
+            key=lambda bucket: (
+                bucket["key"].get("document_id") or "",
+                bucket["key"].get("connector_file_id") or "",
+                bucket["key"].get("connector_type") or "",
+            )
+        )
+        after = composite.get("after")
+        if after:
+            buckets = [
+                bucket
+                for bucket in buckets
+                if (
+                    bucket["key"].get("document_id") or "",
+                    bucket["key"].get("connector_file_id") or "",
+                    bucket["key"].get("connector_type") or "",
+                )
+                > (
+                    after.get("document_id") or "",
+                    after.get("connector_file_id") or "",
+                    after.get("connector_type") or "",
+                )
+            ]
+        page = buckets[: composite["size"]]
+        documents["buckets"] = page
+        if page:
+            documents["after_key"] = dict(page[-1]["key"])
+        return result
+
+    fake.search = search
+    return fake
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["add", "remove"])
+async def test_a_final_composite_page_with_after_key_still_names_the_document(install, action):
+    start = [LABEL] if action == "remove" else None
+    fake = _FakeOpenSearch(
+        [_chunk("doc-a", "a.pdf", labels=start)],
+        {"f1": {"query_data": json.dumps({"filters": {"labels": [LABEL]}})}},
+    )
+    _final_page_with_after_key(fake)
+    install(fake)
+
+    result = await update_filter_documents("f1", action, ["doc-a"], "user-1")
+
+    assert result["updated"] == ["doc-a"]
+    assert fake.chunks[0]["labels"] == ([] if action == "remove" else [LABEL])
+
+
+@pytest.mark.asyncio
+async def test_documents_named_follows_after_key_across_full_pages(install, monkeypatch):
+    monkeypatch.setattr(collection_membership, "_DOCUMENTS_NAMED_PAGE", 1)
+    fake = _FakeOpenSearch([_chunk("doc-a", "same.pdf"), _chunk("doc-b", "same.pdf")])
+    _final_page_with_after_key(fake)
+    install(fake)
+
+    named = await collection_membership.documents_named("same.pdf", "user-1")
+
+    assert {document["document_id"] for document in named} == {"doc-a", "doc-b"}

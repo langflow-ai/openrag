@@ -1091,21 +1091,17 @@ async def _sync_existing_connector_files(
             )
             # Unchanged files are not re-ingested, so no task adds them to
             # filter_ids. Label them here, whether or not others still sync.
-            # A full reconcile has already dropped ids the source no longer
-            # lists. A capped sync skips that pass, so only ids the listing
-            # itself classified as unchanged may be labeled.
+            # Only ids this connection listed as unchanged may be labeled:
+            # ``ids_to_sync`` can still hold documents from another connection
+            # of the same connector type.
             labeled = _FilterLabelOutcome()
             # One budget covers both the immediate labeling and the ingest
             # queued below, so a capped sync never processes more than
             # ``max_files`` files in total.
             remaining = max_files
             if filter_ids:
-                if reconcile:
-                    changed = set(changed_ids)
-                    unchanged_ids = [fid for fid in ids_to_sync if fid not in changed]
-                else:
-                    listed = set(listed_unchanged)
-                    unchanged_ids = [fid for fid in ids_to_sync if fid in listed]
+                listed = set(listed_unchanged)
+                unchanged_ids = [fid for fid in ids_to_sync if fid in listed]
                 if unchanged_ids:
                     labeled, remaining = await _label_within_budget(
                         filter_ids, user_id, unchanged_ids, max_files, connector_type

@@ -356,6 +356,12 @@ async def split_by_membership(
     return members, not_owned
 
 
+# Composite pages for :func:`documents_named`. A short page is the last one;
+# OpenSearch still returns ``after_key`` on that final page.
+_DOCUMENTS_NAMED_PAGE = 1000
+_DOCUMENTS_NAMED_MAX_PAGES = 20
+
+
 def _own_documents_named_query(identifier: str, user_id: str | None, *, by_id: bool) -> dict:
     """The caller's chunks of the documents ``identifier`` names, by ID or by filename."""
     from utils.file_utils import get_filename_aliases
@@ -378,41 +384,50 @@ async def documents_named(identifier: str, user_id: str | None) -> list[dict]:
     """
     from config.settings import clients, get_index_name
 
-    async def search(by_id: bool, connector_field: str):
+    async def search(by_id: bool, connector_field: str, after: dict | None):
         terms = lambda field: {"terms": {"field": field, "missing_bucket": True}}  # noqa: E731
+        composite: dict = {
+            "size": _DOCUMENTS_NAMED_PAGE,
+            "sources": [
+                {"document_id": terms("document_id")},
+                {"connector_file_id": terms(connector_field)},
+                {"connector_type": terms("connector_type")},
+            ],
+        }
+        if after:
+            composite["after"] = after
         return await clients.opensearch.search(
             index=get_index_name(),
             body={
                 "size": 0,
                 "query": _own_documents_named_query(identifier, user_id, by_id=by_id),
-                "aggs": {
-                    "documents": {
-                        "composite": {
-                            "size": 1000,
-                            "sources": [
-                                {"document_id": terms("document_id")},
-                                {"connector_file_id": terms(connector_field)},
-                                {"connector_type": terms("connector_type")},
-                            ],
-                        }
-                    }
-                },
+                "aggs": {"documents": {"composite": composite}},
             },
         )
 
     async def named(by_id: bool) -> list[dict]:
-        try:
-            response = await search(by_id, "connector_file_id")
-        except Exception as error:
-            if not _is_text_field_agg_error(error):
-                raise
-            response = await search(by_id, "connector_file_id.keyword")
-        aggregations = _require_complete_search(response).get("aggregations") or {}
-        documents = aggregations.get("documents") or {}
-        # More documents than one page: they cannot all be told apart safely.
-        if documents.get("after_key"):
-            raise RuntimeError("Too many documents match")
-        return [bucket["key"] for bucket in documents.get("buckets") or []]
+        connector_field = "connector_file_id"
+        found: list[dict] = []
+        after: dict | None = None
+        for _ in range(_DOCUMENTS_NAMED_MAX_PAGES):
+            try:
+                response = await search(by_id, connector_field, after)
+            except Exception as error:
+                if after is not None or not _is_text_field_agg_error(error):
+                    raise
+                connector_field = "connector_file_id.keyword"
+                response = await search(by_id, connector_field, after)
+            aggregations = _require_complete_search(response).get("aggregations") or {}
+            documents = aggregations.get("documents") or {}
+            buckets = documents.get("buckets") or []
+            found.extend(bucket["key"] for bucket in buckets)
+            next_after = documents.get("after_key")
+            # A short page is the last one; a composite aggregation still hands
+            # back an ``after_key`` for it.
+            if len(buckets) < _DOCUMENTS_NAMED_PAGE or not next_after or next_after == after:
+                return found
+            after = next_after
+        raise RuntimeError("Too many documents match")
 
     return await named(True) or await named(False)
 
