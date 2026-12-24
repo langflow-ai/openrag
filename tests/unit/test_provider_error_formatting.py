@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -92,6 +93,30 @@ def test_strip_error_label_prefixes_without_json():
     assert format_provider_error_message("Error: boom") == "Error: boom"
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (case["text"], case["expected"])
+        for case in json.loads(
+            (
+                Path(__file__).parents[1] / "fixtures" / "provider_error_content_cases.json"
+            ).read_text()
+        )
+    ],
+)
+def test_shared_provider_error_content_cases(text, expected):
+    assert looks_like_provider_error_content(text) is expected
+
+
+def test_rate_limit_content_length_boundary():
+    prefix = "Rate limit headers "
+    assert looks_like_provider_error_content(f"  {prefix}{'a' * (300 - len(prefix))}  ")
+    assert not looks_like_provider_error_content(f"{prefix}{'a' * (301 - len(prefix))}")
+    assert looks_like_provider_error_content(f"{prefix}{'😀' * (300 - len(prefix))}")
+    assert not looks_like_provider_error_content(f"{'a' * 301} HTTP 429: rate limit")
+    assert looks_like_provider_error_content(f"{'a' * 301} Error: rate limit")
+
+
 def test_looks_like_provider_error_content():
     assert looks_like_provider_error_content("Error: boom")
     assert looks_like_provider_error_content("An unknown error occurred.")
@@ -107,6 +132,19 @@ def test_looks_like_provider_error_content():
     )
     assert looks_like_provider_error_content("Error: unauthorized")
     assert looks_like_provider_error_content("Unauthorized: Access token is expired")
+    assert not looks_like_provider_error_content(
+        "Key features of the MCP Gateway include routing, rate limiting, and quotas."
+    )
+    assert not looks_like_provider_error_content(
+        "Minimum responsibilities include routing, rate limits, and audit trails."
+    )
+    assert looks_like_provider_error_content("Rate limit exceeded, retry in 30s.")
+    assert looks_like_provider_error_content("HTTP 429: rate limit")
+    assert looks_like_provider_error_content("OpenAI rate limit reached.")
+    assert looks_like_provider_error_content("rate limit: too many requests")
+    assert looks_like_provider_error_content(
+        "Error from provider: You have exceeded your rate limit. Please try again later."
+    )
     assert is_generic_upstream_error("An unknown error occurred.")
 
 

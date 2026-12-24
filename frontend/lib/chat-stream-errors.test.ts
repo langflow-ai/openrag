@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
+import providerErrorContentCases from "../../tests/fixtures/provider_error_content_cases.json";
 import {
   dedupeConsecutiveErrorMessages,
   extractStreamProviderError,
@@ -64,6 +65,43 @@ describe("extractStreamProviderError", () => {
 });
 
 describe("looksLikeProviderErrorContent", () => {
+  it.each(providerErrorContentCases)("classifies shared case: $text", ({
+    text,
+    expected,
+  }) => {
+    assert.equal(looksLikeProviderErrorContent(text), expected);
+  });
+
+  it("limits ambiguous rate-limit matches to 300 trimmed characters", () => {
+    const prefix = "Rate limit headers ";
+    assert.equal(
+      looksLikeProviderErrorContent(
+        `  ${prefix}${"a".repeat(300 - prefix.length)}  `,
+      ),
+      true,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(
+        `${prefix}${"a".repeat(301 - prefix.length)}`,
+      ),
+      false,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(
+        `${prefix}${"😀".repeat(300 - prefix.length)}`,
+      ),
+      true,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(`${"a".repeat(301)} HTTP 429: rate limit`),
+      false,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(`${"a".repeat(301)} Error: rate limit`),
+      true,
+    );
+  });
+
   it("detects watsonx credential dumps streamed as assistant text", () => {
     assert.equal(
       looksLikeProviderErrorContent(
@@ -104,6 +142,46 @@ describe("looksLikeProviderErrorContent", () => {
         "Unauthorized access to payroll records is prohibited.",
       ),
       false,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(
+        "Key features of the MCP Gateway include centralized control for authentication, authorization, routing, rate limiting, and quotas.",
+      ),
+      false,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(
+        "Minimum responsibilities include routing, health checks, rate limits, and audit trails.",
+      ),
+      false,
+    );
+  });
+
+  it("recognizes error-shaped rate limit messages", () => {
+    assert.equal(
+      looksLikeProviderErrorContent("Rate limit exceeded, retry in 30s."),
+      true,
+    );
+    assert.equal(looksLikeProviderErrorContent("HTTP 429: rate limit"), true);
+    assert.equal(
+      looksLikeProviderErrorContent("OpenAI rate limit reached."),
+      true,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent("rate limit: too many requests"),
+      true,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(
+        "Error from provider: You have exceeded your rate limit. Please try again later.",
+      ),
+      true,
+    );
+    assert.equal(
+      looksLikeProviderErrorContent(
+        "Error from provider: You have exceeded your rate limit. Please try again later. Check your plan and billing details for more information about your current usage quota, per-minute token limits, and request concurrency caps. Retry after waiting for the reset window to elapse, or contact your workspace administrator to request a higher allocation for this deployment.",
+      ),
+      true,
     );
   });
 
