@@ -304,37 +304,6 @@ def _own_filename_query(filename: str, user_id: str | None) -> dict:
     return {"bool": {"filter": [{"terms": {"filename": names}}, _owner_clause(user_id)]}}
 
 
-async def stable_ids_for(identifier: str, user_id: str | None) -> set[str]:
-    """Document and connector file ids of the chunks a removal of ``identifier`` changes."""
-    from config.settings import clients, get_index_name
-
-    async def search(connector_field: str):
-        return await clients.opensearch.search(
-            index=get_index_name(),
-            body={
-                "size": 0,
-                "query": _own_document_or_filename_query(identifier, user_id),
-                "aggs": {
-                    "document_id": {"terms": {"field": "document_id", "size": 1000}},
-                    "connector_file_id": {"terms": {"field": connector_field, "size": 1000}},
-                },
-            },
-        )
-
-    try:
-        response = await search("connector_file_id")
-    except Exception as error:
-        if not _is_text_field_agg_error(error):
-            raise
-        response = await search("connector_file_id.keyword")
-    aggregations = _require_complete_search(response).get("aggregations") or {}
-    return {
-        bucket["key"]
-        for name in ("document_id", "connector_file_id")
-        for bucket in (aggregations.get(name) or {}).get("buckets") or []
-    }
-
-
 async def split_by_membership(
     connector_file_ids: list[str],
     filter_ids: list[str],
@@ -387,23 +356,107 @@ async def split_by_membership(
     return members, not_owned
 
 
-def _own_document_or_filename_query(identifier: str, user_id: str | None) -> dict:
-    """Chunks owned by ``user_id`` whose document ID or filename is ``identifier``."""
+def _own_documents_named_query(identifier: str, user_id: str | None, *, by_id: bool) -> dict:
+    """The caller's chunks of the documents ``identifier`` names, by ID or by filename."""
     from utils.file_utils import get_filename_aliases
 
-    names = get_filename_aliases(identifier) or [identifier]
-    return {
-        "bool": {
-            "filter": [
+    if by_id:
+        named: dict = {"term": {"document_id": identifier}}
+    else:
+        named = {"terms": {"filename": get_filename_aliases(identifier) or [identifier]}}
+    return {"bool": {"filter": [named, _owner_clause(user_id)]}}
+
+
+async def documents_named(identifier: str, user_id: str | None) -> list[dict]:
+    """The caller's documents that ``identifier`` names.
+
+    A document ID wins: only when none of the caller's documents has it as its
+    ID does the identifier name documents by filename. Each document is
+    ``{"document_id", "connector_file_id", "connector_type"}``, ``None`` for a
+    field its chunks don't have. Two connectors can share an ID or a filename,
+    so one identifier can name several documents.
+    """
+    from config.settings import clients, get_index_name
+
+    async def search(by_id: bool, connector_field: str):
+        terms = lambda field: {"terms": {"field": field, "missing_bucket": True}}  # noqa: E731
+        return await clients.opensearch.search(
+            index=get_index_name(),
+            body={
+                "size": 0,
+                "query": _own_documents_named_query(identifier, user_id, by_id=by_id),
+                "aggs": {
+                    "documents": {
+                        "composite": {
+                            "size": 1000,
+                            "sources": [
+                                {"document_id": terms("document_id")},
+                                {"connector_file_id": terms(connector_field)},
+                                {"connector_type": terms("connector_type")},
+                            ],
+                        }
+                    }
+                },
+            },
+        )
+
+    async def named(by_id: bool) -> list[dict]:
+        try:
+            response = await search(by_id, "connector_file_id")
+        except Exception as error:
+            if not _is_text_field_agg_error(error):
+                raise
+            response = await search(by_id, "connector_file_id.keyword")
+        aggregations = _require_complete_search(response).get("aggregations") or {}
+        documents = aggregations.get("documents") or {}
+        # More documents than one page: they cannot all be told apart safely.
+        if documents.get("after_key"):
+            raise RuntimeError("Too many documents match")
+        return [bucket["key"] for bucket in documents.get("buckets") or []]
+
+    return await named(True) or await named(False)
+
+
+def document_id_is_shared(identifier: str, documents: list[dict]) -> bool:
+    """Whether ``identifier`` is a document ID that more than one document carries.
+
+    Bucket connectors hash only ``bucket::key``, so two providers can store the
+    same ID. The add and remove API has no connector field, so that ID cannot
+    name one of them.
+    """
+    matched = [document for document in documents if document.get("document_id") == identifier]
+    return len(matched) > 1
+
+
+def documents_query(documents: list[dict], user_id: str | None) -> dict:
+    """The caller's chunks of exactly these documents, each kept to its connector."""
+    alternatives = []
+    for document in documents:
+        filters: list[dict] = []
+        if document.get("document_id") is not None:
+            filters.append({"term": {"document_id": document["document_id"]}})
+        elif document.get("connector_file_id") is not None:
+            file_id = document["connector_file_id"]
+            filters.append(
                 {
                     "bool": {
                         "should": [
-                            {"term": {"document_id": identifier}},
-                            {"terms": {"filename": names}},
+                            {"term": {"connector_file_id": file_id}},
+                            {"term": {"connector_file_id.keyword": file_id}},
                         ],
                         "minimum_should_match": 1,
                     }
-                },
+                }
+            )
+        else:
+            raise RuntimeError("A document without an ID cannot be labeled")
+        if document.get("connector_type") is not None:
+            filters.append({"term": {"connector_type": document["connector_type"]}})
+        alternatives.append({"bool": {"filter": filters}})
+    return {
+        "bool": {
+            "filter": [
+                {"bool": {"should": alternatives, "minimum_should_match": 1}},
                 _owner_clause(user_id),
             ]
         }
@@ -1578,10 +1631,17 @@ async def update_filter_documents(
     identifiers = normalize_filter_ids(list(documents))
 
     async def write(identifier: str, *, lock_held: bool = False) -> tuple[int, int]:
+        # Only the documents the identifier names, each within its own
+        # connector: two connectors can share an ID or a filename.
+        named = await documents_named(identifier, user_id)
+        if not named:
+            return 0, 0
+        if document_id_is_shared(identifier, named):
+            raise RuntimeError("Document id matches more than one connector")
         return await _update_chunk_labels(
             os_client,
             index_name,
-            _own_document_or_filename_query(identifier, user_id),
+            documents_query(named, user_id),
             script,
             labels,
             user_id,

@@ -62,6 +62,27 @@ class _FakeOpenSearch:
     async def search(self, index, body):
         matches = [chunk for chunk in self.chunks if _matches(body.get("query") or {}, chunk)]
         aggs = body.get("aggs") or {}
+        if "documents" in aggs:
+            keys = {
+                (c.get("document_id"), c.get("connector_file_id"), c.get("connector_type"))
+                for c in matches
+            }
+            return {
+                "aggregations": {
+                    "documents": {
+                        "buckets": [
+                            {
+                                "key": {
+                                    "document_id": document_id,
+                                    "connector_file_id": file_id,
+                                    "connector_type": connector_type,
+                                }
+                            }
+                            for document_id, file_id, connector_type in keys
+                        ]
+                    }
+                }
+            }
         if aggs:
             aggregations = {}
             for name, spec in aggs.items():
@@ -471,3 +492,67 @@ async def test_a_filter_scoped_since_the_check_is_not_widened(install, filters):
 
     assert excinfo.value.result["updated"] == ["doc-a"]
     assert fake.filter_updates == []
+
+
+def _connector_chunk(document_id, connector_type, labels=None, filename="report.pdf"):
+    return {
+        **_chunk(document_id, filename, labels=labels),
+        "connector_file_id": "shared::report.pdf",
+        "connector_type": connector_type,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["add", "remove"])
+async def test_a_shared_document_id_changes_neither_connector(install, action):
+    start = [LABEL] if action == "remove" else None
+    fake = _FakeOpenSearch(
+        [
+            _connector_chunk("same-hash", "aws_s3", labels=start),
+            _connector_chunk("same-hash", "ibm_cos", labels=start),
+        ],
+        {"f1": {"query_data": json.dumps({"filters": {"labels": [LABEL]}})}},
+    )
+    install(fake)
+
+    result = await update_filter_documents("f1", action, ["same-hash"], "user-1")
+
+    assert result["failed"] == ["same-hash"]
+    assert fake.ubq_calls == []
+    assert [chunk.get("labels") for chunk in fake.chunks] == [start, start]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["add", "remove"])
+async def test_an_id_changes_only_its_own_connector(install, action):
+    start = [LABEL] if action == "remove" else None
+    other = [LABEL]
+    fake = _FakeOpenSearch(
+        [
+            _connector_chunk("hash-s3", "aws_s3", labels=start),
+            _connector_chunk("hash-cos", "ibm_cos", labels=other),
+        ],
+        {"f1": {"query_data": json.dumps({"filters": {"labels": [LABEL]}})}},
+    )
+    install(fake)
+
+    result = await update_filter_documents("f1", action, ["hash-s3"], "user-1")
+
+    assert result["updated"] == ["hash-s3"]
+    assert fake.chunks[0]["labels"] == ([] if action == "remove" else [LABEL])
+    assert fake.chunks[1]["labels"] == other
+    written = json.dumps(fake.ubq_calls[0]["body"]["query"])
+    assert '"connector_type": "aws_s3"' in written
+    assert '"connector_type": "ibm_cos"' not in written
+
+
+@pytest.mark.asyncio
+async def test_an_id_is_not_widened_by_another_documents_filename(install):
+    fake = _FakeOpenSearch([_chunk("doc-a", "a.pdf"), _chunk("doc-b", "doc-a")])
+    install(fake)
+
+    result = await update_filter_documents("f1", "add", ["doc-a"], "user-1")
+
+    assert result["updated"] == ["doc-a"]
+    assert fake.chunks[0]["labels"] == [LABEL]
+    assert "labels" not in fake.chunks[1]

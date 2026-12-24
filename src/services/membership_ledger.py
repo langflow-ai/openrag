@@ -282,14 +282,30 @@ async def reopen(file_tasks: Iterable[FileTask]) -> None:
         ) from exc
 
 
+def _connector_agrees(row_type: str | None, chunk_type: str | None) -> bool:
+    return row_type is None or chunk_type is None or row_type == chunk_type
+
+
+def _row_is_document(row: MembershipIntent, document: dict) -> bool:
+    """Whether a pending row is for this indexed document, connector included."""
+    if not _connector_agrees(row.connector_type, document.get("connector_type")):
+        return False
+    if row.document_id is not None and row.document_id == document.get("document_id"):
+        return True
+    return row.connector_file_id is not None and row.connector_file_id == document.get(
+        "connector_file_id"
+    )
+
+
 async def pending_adds(user_id: str | None, filter_id: str, identifier: str) -> list[str]:
     """Rows still owing ``filter_id`` to the document a removal names.
 
     ``identifier`` is a document id or a filename. A row may know the document
-    only by its source id, so the ids are looked up in the index. A filename is
-    matched only when the removal named it: another document can share it.
+    only by its source id, so the documents are looked up in the index. Two
+    connectors can share an id, so a row matches a document only within its own
+    connector. A filename counts only when the removal named no document by id.
     """
-    from services.collection_membership import stable_ids_for
+    from services.collection_membership import document_id_is_shared, documents_named
     from utils.file_utils import get_filename_aliases
 
     async with _session_factory()() as session:
@@ -298,13 +314,34 @@ async def pending_adds(user_id: str | None, filter_id: str, identifier: str) -> 
         )
     if not rows:
         return []
-    ids = {identifier, *await stable_ids_for(identifier, user_id)}
-    names = {identifier, *get_filename_aliases(identifier)}
-    return [
-        row.id
-        for row in rows
-        if row.document_id in ids or row.connector_file_id in ids or row.filename in names
-    ]
+    documents = await documents_named(identifier, user_id)
+    if document_id_is_shared(identifier, documents):
+        return []
+    id_hit = any(document.get("document_id") == identifier for document in documents)
+    names = set(get_filename_aliases(identifier) or [identifier])
+
+    def names_row(row: MembershipIntent) -> bool:
+        if any(_row_is_document(row, document) for document in documents):
+            return True
+        if row.document_id == identifier or row.connector_file_id == identifier:
+            # A row that is not indexed yet is known only by these ids. When the
+            # identifier already named a document, keep the row on that connector.
+            if not documents:
+                return True
+            return any(
+                _connector_agrees(row.connector_type, document.get("connector_type"))
+                for document in documents
+            )
+        # A filename counts only when the caller named it, not when an ID happened
+        # to resolve to a document that shares the name.
+        return not id_hit and row.filename in names
+
+    matched = [row for row in rows if names_row(row)]
+    if not documents:
+        connectors = {row.connector_type for row in matched if row.connector_type}
+        if len(connectors) > 1:
+            return []
+    return [row.id for row in matched]
 
 
 async def retire_adds(filter_id: str, intent_ids: Collection[str]) -> None:

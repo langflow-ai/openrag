@@ -387,7 +387,9 @@ class _FakeOpenSearch:
     async def search(self, index, body):
         self.search_calls.append(body)
         aggs = body.get("aggs") or {}
-        if any(name in aggs for name in ("document_id", "connector_file_id", "filename")):
+        if any(
+            name in aggs for name in ("document_id", "connector_file_id", "filename", "documents")
+        ):
             owned = []
             for filename, doc in self.owned.items():
                 owned.append(
@@ -395,12 +397,15 @@ class _FakeOpenSearch:
                         "filename": filename,
                         "document_id": doc.get("document_id"),
                         "connector_file_id": doc.get("connector_file_id"),
+                        "connector_type": doc.get("connector_type"),
                         "owner": "user-1",
                     }
                 )
             matches = [chunk for chunk in owned if _clause_matches(body["query"], chunk)]
             aggregations = {}
             for name, spec in aggs.items():
+                if "terms" not in spec:
+                    continue
                 field = spec["terms"]["field"].removesuffix(".keyword")
                 keys = []
                 for chunk in matches:
@@ -408,6 +413,23 @@ class _FakeOpenSearch:
                     if isinstance(value, str) and value not in keys:
                         keys.append(value)
                 aggregations[name] = {"buckets": [{"key": key} for key in keys]}
+            if "documents" in aggs:
+                keys = {
+                    (c.get("document_id"), c.get("connector_file_id"), c.get("connector_type"))
+                    for c in matches
+                }
+                aggregations["documents"] = {
+                    "buckets": [
+                        {
+                            "key": {
+                                "document_id": document_id,
+                                "connector_file_id": file_id,
+                                "connector_type": connector_type,
+                            }
+                        }
+                        for document_id, file_id, connector_type in keys
+                    ]
+                }
             return {"aggregations": aggregations}
         name_clause, owner_clause = body["query"]["bool"]["filter"]
         owner = owner_clause.get("term", {}).get("owner")
@@ -641,6 +663,27 @@ def _shared_bucket_key_chunks(fake, chunks):
         fake.search_calls.append(body)
         matches = [chunk for chunk in fake.chunks if _clause_matches(body["query"], chunk)]
         aggs = body.get("aggs") or {}
+        if "documents" in aggs:
+            keys = {
+                (c.get("document_id"), c.get("connector_file_id"), c.get("connector_type"))
+                for c in matches
+            }
+            return {
+                "aggregations": {
+                    "documents": {
+                        "buckets": [
+                            {
+                                "key": {
+                                    "document_id": document_id,
+                                    "connector_file_id": file_id,
+                                    "connector_type": connector_type,
+                                }
+                            }
+                            for document_id, file_id, connector_type in keys
+                        ]
+                    }
+                }
+            }
         if "connector_ids" in aggs or "document_ids" in aggs:
             asked = set((aggs.get("connector_ids") or {}).get("terms", {}).get("include") or [])
             asked.update((aggs.get("document_ids") or {}).get("terms", {}).get("include") or [])
@@ -2901,6 +2944,7 @@ async def test_a_removal_waits_for_the_recovery_write_in_progress(monkeypatch, m
     from services import membership_ledger
 
     fake = _LabelStore({"f1": {"query_data": _query_data()}}, ["doc-a"])
+    fake.owned["a.pdf"] = {"document_id": "doc-a", "labels": ["collection:f1"]}
     _install(monkeypatch, fake)
     ft = _queued("/a", status=TaskStatus.COMPLETED, document_id="doc-a")
     await membership_ledger.record_intents("user-1", "t1", [ft])
@@ -3067,6 +3111,7 @@ async def test_a_removal_that_does_not_finish_leaves_the_add_owed(
     monkeypatch, membership_db, error
 ):
     fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    fake.owned["a.pdf"] = {"document_id": "doc-a", "labels": ["collection:f1"]}
     _install(monkeypatch, fake)
     await _pending_add(membership_db, "/a", "doc-a")
     fake.update_by_query = AsyncMock(side_effect=error)
@@ -3101,6 +3146,87 @@ async def test_removing_by_id_keeps_the_pending_add_of_a_same_named_document(
     rows = await _rows(membership_db, "t1")
     assert rows["a/report.pdf"].state == "abandoned"
     assert rows["b/report.pdf"].state == "pending"
+
+
+@pytest.mark.asyncio
+async def test_removal_keeps_a_pending_add_of_another_connector_with_the_same_source_id(
+    monkeypatch, membership_db
+):
+    from datetime import timedelta
+
+    from services import membership_ledger
+
+    source_id = "shared::report.pdf"
+    chunks = [
+        {
+            "document_id": hashed,
+            "connector_file_id": source_id,
+            "connector_type": connector_type,
+            "owner": "user-1",
+            "filename": "report.pdf",
+            "labels": [],
+        }
+        for hashed, connector_type in (("hash-s3", "aws_s3"), ("hash-cos", "ibm_cos"))
+    ]
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _shared_bucket_key_chunks(fake, chunks)
+    _install(monkeypatch, fake)
+    for connector_type in ("aws_s3", "ibm_cos"):
+        ft = _queued(
+            f"{connector_type}:{source_id}",
+            filename="report.pdf",
+            connector_file_id=source_id,
+            connector_type=connector_type,
+        )
+        await membership_ledger.record_intents("user-1", "t1", [ft])
+
+    await update_filter_documents("f1", "remove", ["hash-s3"], "user-1")
+
+    rows = await _rows(membership_db, "t1")
+    assert rows[f"aws_s3:{source_id}"].state == "abandoned"
+    assert rows[f"ibm_cos:{source_id}"].state == "pending"
+    summary = await membership_ledger.reconcile_pending(idle_for=timedelta(0))
+    assert summary.applied == 1
+    query = fake.update_by_query_calls[-1]["body"]["query"]
+    assert {"term": {"connector_type": "ibm_cos"}} in query["bool"]["filter"]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_document_id_leaves_both_connectors_pending_adds(monkeypatch, membership_db):
+    from services import membership_ledger
+
+    source_id = "shared::report.pdf"
+    shared_hash = "same-hash"
+    chunks = [
+        {
+            "document_id": shared_hash,
+            "connector_file_id": source_id,
+            "connector_type": connector_type,
+            "owner": "user-1",
+            "filename": "report.pdf",
+            "labels": ["collection:f1"],
+        }
+        for connector_type in ("aws_s3", "ibm_cos")
+    ]
+    fake = _FakeOpenSearch({"f1": {"query_data": _query_data()}})
+    _shared_bucket_key_chunks(fake, chunks)
+    _install(monkeypatch, fake)
+    for connector_type in ("aws_s3", "ibm_cos"):
+        ft = _queued(
+            f"{connector_type}:{source_id}",
+            filename="report.pdf",
+            connector_file_id=source_id,
+            connector_type=connector_type,
+        )
+        await membership_ledger.record_intents("user-1", "t1", [ft])
+
+    result = await update_filter_documents("f1", "remove", [shared_hash], "user-1")
+
+    assert result["failed"] == [shared_hash]
+    assert fake.update_by_query_calls == []
+    rows = await _rows(membership_db, "t1")
+    assert rows[f"aws_s3:{source_id}"].state == "pending"
+    assert rows[f"ibm_cos:{source_id}"].state == "pending"
 
 
 @pytest.mark.asyncio
