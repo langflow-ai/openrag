@@ -326,6 +326,11 @@ class AuthService:
 
             await write_encrypted_file(token_file_path, json.dumps(token_file_data))
 
+            # The connection may have been deactivated while the user sat on the
+            # consent screen (no token file yet). It now has fresh credentials, and
+            # both purpose handlers below need it active.
+            await self._reactivate_connection_if_inactive(connection_id, connection_config)
+
             # Route based on purpose
             purpose = connection_config.config.get("purpose", "data_source")
 
@@ -342,6 +347,45 @@ class AuthService:
             # Remove used code from set if we failed
             self.used_auth_codes.discard(authorization_code)
             raise e
+
+    async def _reactivate_connection_if_inactive(
+        self, connection_id: str, connection_config
+    ) -> None:
+        """Re-activate a connection whose OAuth callback just stored fresh tokens.
+
+        ConnectionManager deactivates a connection whose token file is missing
+        once its OAuth grace window has passed; a callback that arrives after
+        that must not leave the newly authorized connection inactive. Failure
+        to persist is logged, not raised: the in-memory flag is already set.
+        """
+        if getattr(connection_config, "is_active", True):
+            return
+
+        connector_type = getattr(connection_config, "connector_type", None)
+        logger.info(
+            "Reactivating connection after successful OAuth callback. "
+            f"connection_id={connection_id} connector_type={connector_type}"
+        )
+        try:
+            activated = await self.connector_service.connection_manager.activate_connection(
+                connection_id
+            )
+        except Exception as e:
+            logger.warning(
+                "Failed to persist connection reactivation after OAuth callback. "
+                f"connection_id={connection_id} error={e}"
+            )
+            return
+        if activated:
+            logger.info(
+                "Successfully reactivated connection after OAuth callback. "
+                f"connection_id={connection_id}"
+            )
+        else:
+            logger.warning(
+                "Connection disappeared before it could be reactivated. "
+                f"connection_id={connection_id}"
+            )
 
     async def _handle_test_auth(self, connection_id: str, connection_config) -> dict:
         """Handle a Test Connection run — the token exchange already succeeded by
