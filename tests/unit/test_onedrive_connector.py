@@ -45,6 +45,8 @@ async def test_onedrive_cached_download_path_returns_document_with_empty_acl(tmp
     assert doc.acl.allowed_users == []
     assert doc.acl.allowed_groups == []
     assert doc.acl.allowed_principals == []
+    assert doc.acl.read_failed is True
+    assert doc.content_from_source is False
 
 
 @pytest.mark.asyncio
@@ -116,3 +118,4 @@ async def test_onedrive_sharing_id_fallback_returns_document_with_empty_acl(tmp_
     assert doc.acl.allowed_users == []
     assert doc.acl.allowed_groups == []
     assert doc.acl.allowed_principals == []
+    assert doc.acl.read_failed is True
