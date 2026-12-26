@@ -13,6 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
 from db.models import WorkspaceConfig
+from utils.encryption import reencrypt_tree_to_primary
+
+# AES-GCM tenant of envelopes stored in workspace_config (encrypt_secret's default).
+_TENANT = "openrag"
 
 # Section names recognized by the migration / service.
 SECTIONS = ("providers", "knowledge", "agent", "onboarding", "meta")
@@ -36,6 +40,9 @@ class WorkspaceConfigRepo:
         value: dict[str, Any],
         actor_user_id: str | None = None,
     ) -> WorkspaceConfig:
+        # Read-modify-write callers may carry envelopes read before the key
+        # rotation job moved this row; never write previous-key ciphertext back.
+        value = reencrypt_tree_to_primary(value, _TENANT)
         existing = await self.session.get(WorkspaceConfig, section)
         if existing is None:
             row = WorkspaceConfig(
@@ -80,6 +87,7 @@ class WorkspaceConfigRepo:
         merged.update(updates)
         for key in deletions or set():
             merged.pop(key, None)
+        merged = reencrypt_tree_to_primary(merged, _TENANT)
 
         if existing is None:
             row = WorkspaceConfig(

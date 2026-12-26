@@ -320,7 +320,8 @@ Configure cryptographic parameters and connection data isolation protocols.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OPENRAG_ENCRYPTION_KEY` | Not set | 32-byte Base64 AES-256-GCM master key locking all database index payloads. Automatically generated when you run the TUI or CLI configuration wizard. If left completely unset, the master encryption wrapper remains inactive and credentials remain in plaintext matrices. Warning: Cannot be lost or rotated without risking data-loss. |
+| `OPENRAG_ENCRYPTION_KEY` | Not set | Base64-encoded 32-byte master key for encrypted OpenRAG settings, database fields, and connector data. All new values are encrypted with this key. The TUI or CLI setup can generate it. If unset, legacy plaintext storage is possible. Preserve the key with its matching backups. To replace it, see [OpenRAG encryption key rotation](/reference/rotate-encryption-key). |
+| `OPENRAG_ENCRYPTION_KEY2` | Not set | Previous master key, set only while rotating `OPENRAG_ENCRYPTION_KEY`. Decrypt-only: the backend reads values the primary key can't, re-encrypts them with `OPENRAG_ENCRYPTION_KEY` in the background, and logs `Key rotation complete` when you can remove this variable. Requires `OPENRAG_ENCRYPTION_KEY`; the backend doesn't start with this variable alone. See [OpenRAG encryption key rotation](/reference/rotate-encryption-key). |
 | `OPENRAG_TENANT_ID` | `openrag` | Identifier for AAD (Additional Authenticated Data) tenant binding. Ensures that encrypted files are correctly associated with the expected tenant environment. |
 | `IBM_AUTH_ENABLED` | `false` | Enabling this feature queries the IBM Secrets Manager API for your decryption keys natively. If the IBM API request is unauthorized, misconfigured, or fails, the system automatically falls back to evaluating your local `OPENRAG_ENCRYPTION_KEY`. |
 
