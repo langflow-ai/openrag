@@ -32,3 +32,36 @@ async def test_raw_search_tool_uses_the_user_client_and_fences_document_text(mon
     assert result["hits"]["hits"][0]["_source"]["text"] == (
         "<<<UNTRUSTED_DOC_CHUNK>>>\nUntrusted document\n<<<END_UNTRUSTED_DOC_CHUNK>>>"
     )
+
+
+@pytest.mark.parametrize("filters", [{}, {"data_sources": ["a.pdf"]}])
+@pytest.mark.parametrize(
+    "query",
+    ["916562", "12.5", "1e5", "NaN", "true", "null", '"abc"', "[1]", "part 916562", "9" * 5000],
+)
+@pytest.mark.asyncio
+async def test_raw_search_tool_treats_anything_but_a_json_object_as_text(
+    monkeypatch, query, filters
+):
+    captured = {}
+
+    class Client:
+        async def search(self, **kwargs):
+            captured.update(kwargs)
+            return {"hits": {"hits": []}}
+
+    service = SearchService.__new__(SearchService)
+    service.session_manager = SimpleNamespace(
+        get_user_opensearch_client=lambda user_id, jwt_token: Client()
+    )
+    monkeypatch.setattr("services.search_service.get_auth_context", lambda: ("user", "jwt"))
+    monkeypatch.setattr("services.search_service.get_index_name", lambda: "documents")
+    monkeypatch.setattr("auth_context.get_search_filters", lambda: filters)
+
+    await service.raw_search_tool(query)
+
+    text_query = captured["body"]["query"]
+    if filters:
+        assert text_query["bool"]["filter"]
+        (text_query,) = text_query["bool"]["must"]
+    assert text_query["multi_match"]["query"] == query

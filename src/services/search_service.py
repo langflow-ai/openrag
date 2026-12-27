@@ -584,7 +584,11 @@ class SearchService:
         elif isinstance(query, str):
             try:
                 body = json.loads(query)
-            except json.JSONDecodeError:
+            except ValueError:  # invalid JSON, or an integer too long to convert
+                body = None
+            if not isinstance(body, dict):
+                # Only a JSON object is DSL; plain text such as "916562" or "true" is
+                # valid JSON too.
                 body = {
                     "query": {
                         "multi_match": {
@@ -597,8 +601,6 @@ class SearchService:
                 }
         else:
             raise TypeError("raw_search query must be an OpenSearch DSL object or string")
-        if not isinstance(body, dict):
-            raise ValueError("raw_search query must decode to an OpenSearch DSL object")
 
         filters = _build_search_filter_clauses(get_search_filters() or {})
         if filters:

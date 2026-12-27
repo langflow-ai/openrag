@@ -622,8 +622,11 @@ class OpenSearchVectorStoreComponentMultimodalMultiEmbedding(LCVectorStoreCompon
             # First, optimistically try to parse as JSON DSL
             try:
                 query_body = json.loads(s)
-            except json.JSONDecodeError:
-                # Fallback: treat as a basic text query over common fields
+            except ValueError:  # invalid JSON, or an integer too long to convert
+                query_body = None
+            if not isinstance(query_body, dict):
+                # Fallback: treat as a basic text query over common fields. Only a JSON
+                # object is DSL; plain text such as "916562" or "true" is valid JSON too.
                 query_body = {
                     "query": {
                         "multi_match": {

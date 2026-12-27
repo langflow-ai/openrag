@@ -679,3 +679,39 @@ def test_unreadable_mapping_keeps_the_native_knn_clause(monkeypatch: pytest.Monk
     assert "script_score" not in clause
     (knn,) = clause["knn"].values()
     assert knn["filter"] == {"bool": {"filter": [_RANGE]}}
+
+
+@pytest.mark.parametrize("filter_expression", ["", json.dumps({"filter": [_PDF], "limit": 5})])
+@pytest.mark.parametrize(
+    "query",
+    ["916562", "12.5", "1e5", "NaN", "true", "null", '"abc"', "[1]", "part 916562", "9" * 5000],
+)
+def test_raw_search_treats_anything_but_a_json_object_as_text(
+    monkeypatch: pytest.MonkeyPatch, query: str, filter_expression: str
+) -> None:
+    module = _load_opensearch_module(monkeypatch)
+    client = _SearchClient({}, {})
+    component = _component(module, client, embedding=None)
+    component.filter_expression = filter_expression
+
+    component.raw_search(f" {query} ")
+
+    text_query = client.query["query"]
+    if filter_expression:
+        assert text_query["bool"]["filter"] == [_PDF]
+        assert client.query["size"] == 5
+        (text_query,) = text_query["bool"]["must"]
+    assert text_query["multi_match"]["query"] == query
+
+
+@pytest.mark.parametrize("dsl", [{"query": {"term": {"filename": "a.pdf"}}, "size": 3}, {}])
+def test_raw_search_still_runs_a_json_object_as_dsl(
+    monkeypatch: pytest.MonkeyPatch, dsl: dict
+) -> None:
+    module = _load_opensearch_module(monkeypatch)
+    client = _SearchClient({}, {})
+    component = _component(module, client, embedding=None)
+
+    for query in (dsl, json.dumps(dsl)):
+        component.raw_search(query)
+        assert client.query == dsl
