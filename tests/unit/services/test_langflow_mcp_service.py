@@ -127,3 +127,73 @@ async def test_patch_mcp_server_url_preserves_auth_settings(monkeypatch):
             "idempotent": True,
         }
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_headers", [None, {"x-api-key": "********"}])
+async def test_patch_mcp_server_url_does_not_copy_masked_args_into_headers(
+    monkeypatch, stored_headers
+):
+    """Langflow masks header values, and rejects a mask for a header it has not stored."""
+    service = LangflowMCPService()
+    monkeypatch.setenv("LANGFLOW_URL", "http://langflow:7860")
+
+    async def fake_get_mcp_server(server_name: str):
+        return {
+            "command": "uvx",
+            "args": [
+                "mcp-proxy",
+                "--transport",
+                "streamablehttp",
+                "--headers",
+                "x-api-key",
+                "********",
+                "http://localhost:7860/api/v1/mcp/project/project-id/streamable",
+            ],
+            "headers": stored_headers,
+        }
+
+    payloads = []
+
+    async def fake_langflow_request(**kwargs):
+        payloads.append(kwargs["json"])
+        for key, value in kwargs["json"]["headers"].items():
+            if value == "********" and key not in (stored_headers or {}):
+                return _Response(
+                    422, "A redacted MCP credential can only preserve an existing value."
+                )
+        return _Response(200, "ok")
+
+    monkeypatch.setattr(service, "get_mcp_server", fake_get_mcp_server)
+    monkeypatch.setattr(mcp_module.clients, "langflow_request", fake_langflow_request)
+
+    assert await service.patch_mcp_server_url("lf-starter_project") == "patched"
+    assert payloads == [
+        {
+            "url": "http://langflow:7860/api/v1/mcp/project/project-id/streamable",
+            "headers": {**(stored_headers or {}), **mcp_module.REQUIRED_MCP_HEADERS},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_patch_mcp_server_url_still_copies_unmasked_args_into_headers(monkeypatch):
+    service = LangflowMCPService()
+
+    async def fake_get_mcp_server(server_name: str):
+        return {
+            "command": "uvx",
+            "args": ["mcp-proxy", "--headers", "x-api-key", "plain-key", "http://remote/mcp"],
+        }
+
+    payloads = []
+
+    async def fake_langflow_request(**kwargs):
+        payloads.append(kwargs["json"])
+        return _Response(200, "ok")
+
+    monkeypatch.setattr(service, "get_mcp_server", fake_get_mcp_server)
+    monkeypatch.setattr(mcp_module.clients, "langflow_request", fake_langflow_request)
+
+    assert await service.patch_mcp_server_url("custom") == "patched"
+    assert payloads[0]["headers"] == {"x-api-key": "plain-key"}
