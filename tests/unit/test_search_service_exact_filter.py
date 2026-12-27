@@ -8,7 +8,7 @@ verbatim.
 
 import pytest
 
-from services.search_service import _apply_exact_match_file_filter
+from services.search_service import _apply_exact_match_file_filter, _is_exact_token_query
 
 
 def _chunk(filename: str, text: str, **extra) -> dict:
@@ -98,3 +98,71 @@ def test_wildcard_and_short_queries_are_untouched():
         )
         assert filtered == chunks
         assert aggs == BASE_AGGS
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "résumé trimestriel",
+        "Größe der Anlage",
+        "квартальный отчёт",
+        "quarterly summary?",
+        "customer's feedback",
+        "revenue, costs and margin",
+    ],
+)
+def test_accented_or_punctuated_prose_is_not_narrowed(query):
+    """Accents and sentence punctuation do not make a prose query token-like."""
+    chunks = [
+        _chunk("guide.pdf", f"Introduction: {query}"),
+        _chunk("other.pdf", "Another relevant passage ranked by hybrid search."),
+    ]
+
+    filtered, aggs = _apply_exact_match_file_filter(
+        query, chunks, BASE_AGGS, is_wildcard_match_all=False
+    )
+
+    assert filtered == chunks
+    assert aggs == BASE_AGGS
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["_" * 200_000 + " prose", "-" * 200_000, "a-" * 100_000 + " prose", "." * 200_000 + "é"],
+)
+def test_long_punctuated_query_is_classified_without_backtracking(query):
+    """Queries have no length limit: a backtracking pattern would hang here."""
+    assert _is_exact_token_query(query) is False
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "chunk_overlap",
+        "config-guide",
+        "src/main.py",
+        "user@example.com",
+        "01.118.83",
+        "réf-é12",
+        "SKU 1234",
+        "chunk_overlap?",
+        "__init__",
+        "_private",
+        "cafe\u0301-config",
+        "cafe\u0301_config",
+        "हिन्दी-पाठ",
+        "हिन्दी_पाठ",
+    ],
+)
+def test_token_like_queries_are_still_narrowed(query):
+    """Identifiers, paths, versions and SKUs keep the exact-file narrowing."""
+    chunks = [
+        _chunk("match.pdf", f"Details about {query} are listed here."),
+        _chunk("unrelated.pdf", "Quarterly financial summary."),
+    ]
+
+    filtered, _ = _apply_exact_match_file_filter(
+        query, chunks, BASE_AGGS, is_wildcard_match_all=False
+    )
+
+    assert [c["filename"] for c in filtered] == ["match.pdf"]

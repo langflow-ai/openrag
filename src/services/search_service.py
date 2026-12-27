@@ -3,7 +3,9 @@ import copy
 import json
 import os
 import re
+import unicodedata
 from collections import Counter
+from itertools import pairwise
 from typing import Any
 
 from auth_context import get_auth_context
@@ -157,17 +159,38 @@ def _add_result_mode_filter(
     ]
 
 
+def _is_word_char(char: str) -> bool:
+    """Return True for letters, digits and the combining marks that belong to them."""
+    return char.isalnum() or unicodedata.category(char).startswith("M")
+
+
 def _is_exact_token_query(query: str) -> bool:
     """Return True for code/token-like queries (identifiers, versions, SKUs)
-    that warrant exact-file narrowing; ordinary prose returns False."""
+    that warrant exact-file narrowing; ordinary prose returns False.
+
+    Accented or non-Latin letters and sentence punctuation are prose, so they
+    do not count as a token signal on their own.
+    """
     query = query.strip()
     if not query or len(query) < 3:
         return False
 
-    if re.search(r"[^a-zA-Z0-9\s]", query):
+    if any(char.isalpha() for char in query) and re.search(r"\d", query):
         return True
 
-    return bool(re.search(r"[a-zA-Z]", query) and re.search(r"\d", query))
+    if len(query.split()) > 1:
+        return False
+
+    # A single word with an underscore, or joined by identifier punctuation:
+    # chunk_overlap, src/main.py, 01.118.83. Queries have no length limit, so this
+    # splits instead of matching one pattern that could backtrack.
+    if "_" in query:
+        return True
+    segments = re.split(r"[\-./:#@+\\]+", query)
+    return any(
+        left and right and _is_word_char(left[-1]) and _is_word_char(right[0])
+        for left, right in pairwise(segments)
+    )
 
 
 def _build_file_facet_aggregations(size_overrides: dict[str, int] | None = None) -> dict[str, Any]:
