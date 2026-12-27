@@ -26,6 +26,10 @@ REQUIRED_MCP_HEADERS: dict[str, str] = {
 }
 
 
+# Langflow returns this placeholder instead of stored header values.
+MCP_CREDENTIAL_MASK = "********"
+
+
 class MCPServerURLUpdateError(Exception):
     def __init__(self, message: str, summary: dict[str, Any]):
         super().__init__(message)
@@ -208,6 +212,11 @@ class LangflowMCPService:
                 url, stdio_headers = self._parse_stdio_args(args)
                 if stdio_headers:
                     for k, v in stdio_headers.items():
+                        # Langflow rejects a mask for a header it has not stored under
+                        # "headers" (422). The value itself stays in the server's args,
+                        # which this merge PATCH does not touch.
+                        if v == MCP_CREDENTIAL_MASK:
+                            continue
                         if headers.get(k) != v:
                             headers[k] = v
                             headers_updated = True
