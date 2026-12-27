@@ -159,15 +159,20 @@ def _add_result_mode_filter(
 
 def _is_exact_token_query(query: str) -> bool:
     """Return True for code/token-like queries (identifiers, versions, SKUs)
-    that warrant exact-file narrowing; ordinary prose returns False."""
+    that warrant exact-file narrowing; ordinary prose returns False.
+
+    Accented or non-Latin letters and sentence punctuation are prose, so they
+    do not count as a token signal on their own.
+    """
     query = query.strip()
     if not query or len(query) < 3:
         return False
 
-    if re.search(r"[^a-zA-Z0-9\s]", query):
+    if any(char.isalpha() for char in query) and re.search(r"\d", query):
         return True
 
-    return bool(re.search(r"[a-zA-Z]", query) and re.search(r"\d", query))
+    # A single word joined by identifier punctuation: chunk_overlap, src/main.py, 01.118.83
+    return bool(re.fullmatch(r"\S*\w[_\-./:#@+\\]+\w\S*", query))
 
 
 def _build_file_facet_aggregations(size_overrides: dict[str, int] | None = None) -> dict[str, Any]:
