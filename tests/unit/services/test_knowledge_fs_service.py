@@ -200,6 +200,19 @@ def test_overlap_from_character_windows_is_removed():
     assert "\n".join(fs.build_indexed_text(hits, "d").lines) == original
 
 
+@pytest.mark.parametrize("size", range(20, 32))
+def test_crlf_split_between_windows_is_one_line_break(size):
+    from utils.document_processing import resplit_chunks_character_windows
+
+    original = "\r\n".join(f"Clause {i}" for i in range(30))
+    windows = resplit_chunks_character_windows([{"text": original, "page": 1}], size, 5)
+    hits = [
+        chunk("f", "d", str(i), w["text"], chunk_size=size, chunk_overlap=5)
+        for i, w in enumerate(windows)
+    ]
+    assert fs.build_indexed_text(hits, "d").lines == original.split("\r\n")
+
+
 def test_overlap_from_the_langflow_splitter_is_removed():
     from langchain_text_splitters import RecursiveCharacterTextSplitter
 

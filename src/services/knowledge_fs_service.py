@@ -302,7 +302,10 @@ def build_indexed_text(hits: list[dict[str, Any]], document_id: str) -> IndexedT
             if result.lines and ordered and page == previous_page
             else 0
         )
-        new_lines = text[repeated:].replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        rest = text[repeated:]
+        if repeated and previous_text.endswith("\r"):
+            rest = rest.removeprefix("\n")  # the cut fell inside a CRLF pair
+        new_lines = rest.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         if repeated:
             result.lines[-1] += new_lines.pop(0)
         result.lines.extend(new_lines)
