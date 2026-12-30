@@ -379,6 +379,14 @@ async def test_grep_rejects_bad_requests(options):
 
 
 @pytest.mark.asyncio
+async def test_grep_time_limit_covers_all_lines_of_a_file(monkeypatch):
+    monkeypatch.setattr(fs, "REGEX_TIMEOUT_SECONDS", 0)
+    service = make([chunk("f.txt", "d", "0", "miss\n" * 10)])
+    with pytest.raises(KnowledgeFsError, match="too long to match"):
+        await service.grep(**USER, pattern="hit", is_regex=True)
+
+
+@pytest.mark.asyncio
 async def test_grep_clips_long_lines_around_the_match():
     service = make([chunk("f.txt", "d", "0", "x" * 3000 + " needle " + "y" * 3000)])
     match = (await service.grep(**USER, pattern="needle"))["matches"][0]

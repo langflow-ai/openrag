@@ -314,10 +314,11 @@ def _find_matches(
     matches: list[dict[str, Any]] = []
     for index in range(after_line, len(text.lines)):
         line = text.lines[index]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
         # ``concurrent`` releases the GIL, so a slow pattern cannot stall the server.
-        found = pattern.search(
-            line, timeout=max(deadline - time.monotonic(), 0.001), concurrent=True
-        )
+        found = pattern.search(line, timeout=remaining, concurrent=True)
         if not found:
             continue
         match: dict[str, Any] = {
@@ -537,7 +538,7 @@ class KnowledgeFsService:
         try:
             return await asyncio.to_thread(_find_matches, text, pattern, **options)
         except TimeoutError as e:
-            raise KnowledgeFsError("Pattern takes too long to match; simplify it") from e
+            raise KnowledgeFsError("Pattern takes too long to match; simplify it or narrow path") from e
 
     @staticmethod
     async def _search(client: Any, body: dict[str, Any]) -> dict[str, Any]:
