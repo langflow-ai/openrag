@@ -78,6 +78,20 @@ def test_grep_passes_identity_and_merged_filters(client, service):
     assert kwargs["filters"] == {"data_sources": ["b.md"], "labels": ["c"]}
 
 
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ({}, {"data_sources": ["a.md"], "labels": ["c"]}),
+        ({"filters": {}}, {}),
+        ({"filters": None}, {}),
+    ],
+)
+def test_explicit_empty_filters_clear_the_saved_ones(client, service, extra, expected):
+    service.find.return_value = {"files": []}
+    client.post("/v1/files/find", json={"pattern": "*", "filter_id": "f1", **extra})
+    assert service.find.await_args.kwargs["filters"] == expected
+
+
 def test_unknown_filter_is_404(client, filter_service):
     filter_service.get_knowledge_filter.return_value = {"success": False}
     response = client.post("/v1/files/find", json={"pattern": "*", "filter_id": "nope"})

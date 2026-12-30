@@ -96,7 +96,9 @@ async def _resolve_filters(
             user_id=user.user_id,
             jwt_token=user.jwt_token,
         )
-        filters = {**resolved["filters"], **filters}
+        # As in /v1/search, an explicit empty value clears the saved filters.
+        if filters or "filters" not in body.model_fields_set:
+            filters = {**resolved["filters"], **filters}
     validate_date_filter_bounds(filters)
     return filters
 
