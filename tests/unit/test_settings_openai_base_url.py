@@ -53,9 +53,6 @@ def _patch_update_settings_deps(monkeypatch, config):
     fake_task = _FakeTask()
     saved_configs = []
 
-    async def _noop_refresh():
-        return None
-
     def _fake_create_task(coro):
         # We only care about the config write in these tests, not the
         # background Langflow sync that provider changes normally schedule.
@@ -69,7 +66,6 @@ def _patch_update_settings_deps(monkeypatch, config):
         lambda updated_config: saved_configs.append(updated_config) or True,
         raising=True,
     )
-    monkeypatch.setattr(settings_api.clients, "refresh_patched_client", _noop_refresh, raising=True)
     monkeypatch.setattr(settings_api.TelemetryClient, "send_event", AsyncMock(), raising=True)
     monkeypatch.setattr(settings_api.asyncio, "create_task", _fake_create_task, raising=True)
     # These tests exercise the persistence path, not provider validation, which
@@ -153,9 +149,6 @@ async def test_onboarding_persists_openai_base_url(monkeypatch):
     # onboarding() mutates a deep copy, so assert on what it hands to save_config_file.
     saved = []
 
-    async def _noop_refresh():
-        return None
-
     monkeypatch.setattr(settings_api, "get_openrag_config", lambda: config, raising=True)
     monkeypatch.setattr(
         settings_api.config_manager,
@@ -163,7 +156,6 @@ async def test_onboarding_persists_openai_base_url(monkeypatch):
         lambda updated_config: saved.append(updated_config) or True,
         raising=True,
     )
-    monkeypatch.setattr(settings_api.clients, "refresh_patched_client", _noop_refresh, raising=True)
     monkeypatch.setattr(settings_api.TelemetryClient, "send_event", AsyncMock(), raising=True)
     monkeypatch.setattr(settings_api, "wait_for_langflow", AsyncMock(), raising=True)
     # This test exercises the persistence path, not provider validation, which

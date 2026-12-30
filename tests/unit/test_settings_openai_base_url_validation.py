@@ -53,9 +53,6 @@ def _make_config(*, edited: bool = True, openai: OpenAIConfig | None = None) -> 
 def _patch_update_settings_deps(monkeypatch, config, validate_mock):
     saved_configs = []
 
-    async def _noop_refresh():
-        return None
-
     def _fake_create_task(coro):
         coro.close()
         return _FakeTask()
@@ -68,7 +65,6 @@ def _patch_update_settings_deps(monkeypatch, config, validate_mock):
         lambda updated_config: saved_configs.append(updated_config) or True,
         raising=True,
     )
-    monkeypatch.setattr(settings_api.clients, "refresh_patched_client", _noop_refresh, raising=True)
     monkeypatch.setattr(settings_api.TelemetryClient, "send_event", AsyncMock(), raising=True)
     monkeypatch.setattr(settings_api.asyncio, "create_task", _fake_create_task, raising=True)
     return saved_configs
@@ -185,15 +181,11 @@ async def test_onboarding_validates_against_configured_base_url(monkeypatch):
     config = _make_config(edited=False)
     validate_mock = AsyncMock()
 
-    async def _noop_refresh():
-        return None
-
     monkeypatch.setattr(settings_api, "get_openrag_config", lambda: config, raising=True)
     monkeypatch.setattr(settings_api, "validate_provider_setup", validate_mock, raising=True)
     monkeypatch.setattr(
         settings_api.config_manager, "save_config_file", lambda updated_config: True, raising=True
     )
-    monkeypatch.setattr(settings_api.clients, "refresh_patched_client", _noop_refresh, raising=True)
     monkeypatch.setattr(settings_api.TelemetryClient, "send_event", AsyncMock(), raising=True)
     monkeypatch.setattr(settings_api, "wait_for_langflow", AsyncMock(), raising=True)
 
