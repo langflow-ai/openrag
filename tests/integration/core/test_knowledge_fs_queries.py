@@ -20,6 +20,8 @@ FILES = {
     "regulations/Records-Retention.md": "Scope\nThe retention period is seven years.",
     "regulations/eu/gdpr.md": "Data isn't kept beyond v3.14 of the policy.",
     "a+b (v1.0) #1 & ~x.txt": "Nothing relevant.",
+    # The analyzer cuts this word at 255 characters, in the middle of "needle".
+    "z-long-word.txt": "a" * 254 + "needle",
 }
 
 
@@ -72,7 +74,7 @@ async def test_find_grep_and_read_on_real_opensearch(monkeypatch):
         result = await service.grep(**user, pattern=pattern, **options)
         return [(match["filename"], match["line"]) for match in result["matches"]]
 
-    records, gdpr, odd = FILES
+    records, gdpr, odd, long_word = FILES
     try:
         await client.indices.create(
             index=index_name, body=await create_index_body("text-embedding-3-small", 1536)
@@ -102,6 +104,7 @@ async def test_find_grep_and_read_on_real_opensearch(monkeypatch):
         assert await grep("tention per") == [(records, 2)]
         assert await grep("isn't kept") == [(gdpr, 1)]
         assert await grep("3.14") == [(gdpr, 1)]
+        assert await grep("needle") == [(long_word, 1)]
         assert await grep("is seven years") == [(records, 2)]
         assert await grep("SEVEN", ignore_case=True, path="regulations/") == [(records, 2)]
         assert await grep(r"seven|v\d", is_regex=True) == [(records, 2), (gdpr, 1)]

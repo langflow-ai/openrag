@@ -50,11 +50,14 @@ class FakeOpenSearch:
         name, spec = next(iter(body.items()))
         value = spec["value"] if isinstance(spec, dict) else spec
         if name == "text":
-            tokens = re.findall(r"[a-z0-9]+(?:['._][a-z0-9]+)*", source["text"].lower())
+            words = re.findall(r"[a-z0-9]+(?:['._][a-z0-9]+)*", source["text"].lower())
+            # The standard analyzer cuts tokens longer than 255 characters.
+            tokens = [word[i : i + 255] for word in words for i in range(0, len(word), 255)]
             test = {
                 "term": lambda t: t == value,
                 "prefix": lambda t: t.startswith(value),
                 "wildcard": lambda t: value.strip("*") in t,
+                "regexp": lambda t: re.fullmatch(value, t) is not None,
             }[kind]
             return any(test(token) for token in tokens)
         actual = source.get(name)
@@ -362,7 +365,6 @@ async def test_grep_clips_long_lines_around_the_match():
     [
         ("for seven years", {"term": {"text": {"value": "seven"}}}),
         ("Retention Period", {"prefix": {"text": {"value": "period"}}}),
-        ("retention", {"wildcard": {"text": {"value": "*retention*"}}}),
         ("§ 12", None),
         ("日本語", None),
         ("naïve", None),
@@ -379,6 +381,23 @@ async def test_prefilter_never_hides_a_match(literal):
         [chunk("f.txt", "d", "0", "retention period don't 3.14 v1.2 release foo_bar a, b")]
     )
     assert len((await service.grep(**USER, pattern=literal))["matches"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [249, 254, 255, 600])
+@pytest.mark.parametrize("literal", ["needle", "needle here"])
+async def test_prefilter_allows_for_tokens_the_analyzer_splits(padding, literal):
+    service = make(
+        [
+            chunk("f.txt", "d", "0", "a" * padding + "needle here"),
+            chunk("other.txt", "d2", "0", "unrelated"),
+        ]
+    )
+    by_literal = await service.grep(**USER, pattern=literal)
+    by_regex = await service.grep(**USER, pattern=literal, is_regex=True)
+    assert len(by_literal["matches"]) == 1
+    assert by_literal["files_scanned"] == 1  # unrelated files are still ruled out
+    assert by_literal["matches"] == by_regex["matches"]
 
 
 # --- read -------------------------------------------------------------------

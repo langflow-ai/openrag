@@ -66,6 +66,10 @@ _FILE_SOURCE_FIELDS = [
 ]
 _LUCENE_SPECIAL = set('.?+*|{}[]()"\\#@&<>~^$-')
 _CHUNK_SCOPE_RE = re.compile(r"^([0-9a-f]{24})_")
+# The standard analyzer cuts tokens at 255 UTF-16 units, possibly in the middle of
+# the searched word. That is at least 127 characters, so files with a token this
+# long are always scanned.
+_SPLIT_TOKEN_REGEX = ".{127,}"
 _ASCII_WORD_RE = re.compile(r"[A-Za-z0-9]{3,200}")
 
 
@@ -161,7 +165,15 @@ def literal_prefilter(literal: str) -> dict[str, Any] | None:
         return {"term": {"text": {"value": value}}}
     if left:
         return {"prefix": {"text": {"value": value}}}
-    return {"wildcard": {"text": {"value": f"*{value}*"}}}
+    return {
+        "bool": {
+            "should": [
+                {"wildcard": {"text": {"value": f"*{value}*"}}},
+                {"regexp": {"text": {"value": _SPLIT_TOKEN_REGEX}}},
+            ],
+            "minimum_should_match": 1,
+        }
+    }
 
 
 def _encode_cursor(after: dict[str, str] | None, line: int = 0) -> str:
