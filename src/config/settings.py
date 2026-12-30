@@ -751,6 +751,32 @@ ACL_PRINCIPAL_LABELS_MAPPING = {
     },
 }
 
+# Chunk `metadata` holds whatever keys a connector or upload sends, so its
+# sub-fields are mapped dynamically. Without these templates OpenSearch guesses
+# each key's type from the first value it sees: strings become analyzed text
+# (exact matches only work on `.keyword`), and a later value of another type,
+# such as free text after a date, fails to index. Mapping every scalar as a
+# keyword makes `metadata.<key>` exact-match and aggregatable, and lets sources
+# disagree on a key's type. A key that is an object in one source and a scalar
+# in another still clashes. Long values stay in _source but are not indexed,
+# because a keyword term over Lucene's 32766-byte limit fails the document.
+#
+# These are dynamic templates rather than `flat_object`: an existing index can
+# take them with put_mapping (only keys it hasn't seen yet are affected), and
+# `flat_object` cannot aggregate on sub-fields, which listing the keys and
+# values in use needs.
+METADATA_KEYWORD_IGNORE_ABOVE = 1024
+METADATA_DYNAMIC_TEMPLATES: list[dict[str, Any]] = [
+    {
+        f"metadata_{mapping_type}_as_keyword": {
+            "path_match": "metadata.*",
+            "match_mapping_type": mapping_type,
+            "mapping": {"type": "keyword", "ignore_above": METADATA_KEYWORD_IGNORE_ABOVE},
+        }
+    }
+    for mapping_type in ("string", "long", "double", "boolean", "date")
+]
+
 # TTL (seconds) for the in-process JWT claims cache. A cached entry is also
 # checked against the token's own `exp` claim on every hit, so a revoked token
 # can linger at most min(this value, token_remaining_lifetime) seconds.
@@ -1067,6 +1093,7 @@ INDEX_BODY = {
         "number_of_replicas": OPENSEARCH_NUMBER_OF_REPLICAS,
     },
     "mappings": {
+        "dynamic_templates": METADATA_DYNAMIC_TEMPLATES,
         "properties": {
             "document_id": {"type": "keyword"},
             "filename": {"type": "keyword"},
@@ -1106,7 +1133,7 @@ INDEX_BODY = {
             "modified_time": {"type": "date"},
             "indexed_time": {"type": "date"},
             "metadata": {"type": "object"},
-        }
+        },
     },
 }
 

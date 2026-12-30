@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1.4
 
-FROM langflowai/langflow:base-1.13.4
+FROM langflowai/langflow:base-1.14.1
 
 # Install uv, then pre-create the Langflow data directory as root.
-# Langflow 1.13's base image runs as uid=1000, but /app itself is not writable.
-# The base image already ships pip 26.2.1, which patches CVE-2026-8643.
+# Langflow 1.14's base image runs as uid=1000, but /app itself is not writable.
+# The base image already ships pip 26.2.2, which patches CVE-2026-8643.
 RUN pip install --no-cache-dir uv
 
 USER root
@@ -19,7 +19,6 @@ RUN pip install --no-cache-dir \
     --extra-index-url https://download.pytorch.org/whl/cpu \
     torch==2.13.0 \
     torchvision==0.28.0 \
-    "transformers>=5.10.1,<6.0.0" \
     "filelock>=4.3.0" \
     "docling-core<3.0.0" \
     openai \
