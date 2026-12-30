@@ -241,8 +241,17 @@ def _chunk_position(chunk_id: str, document_id: str) -> tuple[str, tuple[int, ..
     return scope, tuple(int(part) for part in parts)
 
 
-def _overlap_length(previous: str, current: str, configured: int) -> int:
-    """Length of the text *current* repeats from the end of *previous*."""
+def _overlap_length(previous: str, current: str, configured: int, window: int | None = None) -> int:
+    """Length of the text *current* repeats from the end of *previous*.
+
+    *window* is the chunk size of native ingestion. It cuts fixed windows, so
+    only a full one is followed by overlap, always of exactly the configured
+    length; other neighbours are separate blocks, such as a page and its table.
+    Langflow's splitter carries whole pieces over, up to the configured length.
+    """
+    if window is not None:
+        cut = 0 < configured < len(current) and len(previous) == window
+        return configured if cut and previous.endswith(current[:configured]) else 0
     longest = min(configured, len(previous), len(current))
     for length in range(longest, min(MIN_OVERLAP_CHARS, configured) - 1, -1):
         if length > 0 and previous.endswith(current[:length]):
@@ -278,17 +287,19 @@ def build_indexed_text(hits: list[dict[str, Any]], document_id: str) -> IndexedT
     result = IndexedText(ordered=ordered)
     previous_text = ""
     previous_page: int | None = None
-    for _, hit in chunks:
+    for position, hit in chunks:
         source = hit["_source"]
-        text = str(source.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
+        text = str(source.get("text") or "")
+        # Langflow chunk ids have a batch number as well, native ones do not.
+        window = int(source.get("chunk_size") or 0) if len(position or ()) == 1 else None
         page = source.get("page") or None
         # Splitters never carry overlap from one page to the next.
         repeated = (
-            _overlap_length(previous_text, text, int(source.get("chunk_overlap") or 0))
+            _overlap_length(previous_text, text, int(source.get("chunk_overlap") or 0), window)
             if result.lines and ordered and page == previous_page
             else 0
         )
-        new_lines = text[repeated:].split("\n")
+        new_lines = text[repeated:].replace("\r\n", "\n").replace("\r", "\n").split("\n")
         if repeated:
             result.lines[-1] += new_lines.pop(0)
         result.lines.extend(new_lines)
@@ -538,7 +549,9 @@ class KnowledgeFsService:
         try:
             return await asyncio.to_thread(_find_matches, text, pattern, **options)
         except TimeoutError as e:
-            raise KnowledgeFsError("Pattern takes too long to match; simplify it or narrow path") from e
+            raise KnowledgeFsError(
+                "Pattern takes too long to match; simplify it or narrow path"
+            ) from e
 
     @staticmethod
     async def _search(client: Any, body: dict[str, Any]) -> dict[str, Any]:
@@ -612,7 +625,7 @@ class KnowledgeFsService:
             {
                 "size": MAX_FILE_CHUNKS + 1,
                 "query": {"bool": {"filter": _add_result_mode_filter(clauses, "chunks")}},
-                "_source": ["text", "page", "chunk_overlap", "indexed_time"],
+                "_source": ["text", "page", "chunk_size", "chunk_overlap", "indexed_time"],
             },
         )
         hits = response.get("hits", {}).get("hits", [])

@@ -192,9 +192,32 @@ def test_overlap_from_character_windows_is_removed():
 
     original = "\n".join(f"Clause {i}: records are retained for {i} years." for i in range(60))
     windows = resplit_chunks_character_windows([{"text": original, "page": 1}], 200, 40)
-    hits = [chunk("f", "d", str(i), w["text"], chunk_overlap=40) for i, w in enumerate(windows)]
+    hits = [
+        chunk("f", "d", str(i), w["text"], chunk_size=200, chunk_overlap=40)
+        for i, w in enumerate(windows)
+    ]
     assert len(hits) > 10
     assert "\n".join(fs.build_indexed_text(hits, "d").lines) == original
+
+
+def test_overlap_from_the_langflow_splitter_is_removed():
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+    original = "\n".join(f"Clause {i}: records are retained for {i} years." for i in range(60))
+    splitter = RecursiveCharacterTextSplitter(chunk_size=200, chunk_overlap=60, separators=["\n"])
+    parts = splitter.split_text(original)
+    hits = [
+        chunk("f", "d", f"{i // 4}_{i % 4}", part, chunk_size=200, chunk_overlap=60)
+        for i, part in enumerate(parts)
+    ]
+    assert sum(map(len, parts)) > len(original)
+    assert "\n".join(fs.build_indexed_text(hits, "d").lines) == original
+
+
+def test_same_text_in_a_page_and_its_table_is_kept_twice():
+    notice = "Records must be kept for seven years."
+    hits = [chunk("f", "d", str(i), notice, chunk_size=1000, chunk_overlap=200) for i in range(2)]
+    assert fs.build_indexed_text(hits, "d").lines == [notice, notice]
 
 
 def test_repeated_text_is_kept_when_it_is_not_overlap():
