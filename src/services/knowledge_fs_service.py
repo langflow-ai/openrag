@@ -16,6 +16,7 @@ import asyncio
 import base64
 import binascii
 import json
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -35,6 +36,8 @@ CONTENT_SOURCE = "indexed_text"
 MAX_GLOB_LENGTH = 256
 MAX_GLOB_WILDCARDS = 10
 MAX_PATTERN_LENGTH = 512
+# Pattern length times its repeat counts, which the regex compiler expands.
+MAX_REGEX_SIZE = 500_000
 MAX_FIND_RESULTS = 200
 MAX_GREP_FILES = 200
 MAX_GREP_MATCHES = 500
@@ -70,6 +73,7 @@ _CHUNK_SCOPE_RE = re.compile(r"^([0-9a-f]{24})_")
 # the searched word. That is at least 127 characters, so files with a token this
 # long are always scanned.
 _SPLIT_TOKEN_REGEX = ".{127,}"
+_REPEAT_COUNT_RE = re.compile(r"\{\s*(\d+)")
 _ASCII_WORD_RE = re.compile(r"[A-Za-z0-9]{3,200}")
 
 
@@ -131,6 +135,16 @@ def _glob_clause(pattern: str) -> dict[str, Any]:
     return {
         "regexp": {"filename": {"value": glob_to_lucene_regex(pattern), "case_insensitive": True}}
     }
+
+
+def _regex_size(pattern: str) -> int:
+    """Upper bound on what compiling *pattern* expands to.
+
+    Multiplies every repeat count as if all were nested. Working out the real
+    nesting would need a full parser, and a mistake there would lift the limit.
+    """
+    counts = (int(count) for count in _REPEAT_COUNT_RE.findall(pattern))
+    return len(pattern) * math.prod(max(count, 1) for count in counts)
 
 
 def literal_prefilter(literal: str) -> dict[str, Any] | None:
@@ -376,7 +390,7 @@ class KnowledgeFsService:
         silently.
         """
         after, skip_lines = _decode_cursor(cursor)
-        compiled = self._compile(pattern, is_regex, ignore_case)
+        compiled = await asyncio.to_thread(self._compile, pattern, is_regex, ignore_case)
         clauses = _build_search_filter_clauses(filters)
         if path:
             clauses.append(_glob_clause(path))
@@ -510,6 +524,8 @@ class KnowledgeFsService:
             raise KnowledgeFsError(f"Pattern is longer than {MAX_PATTERN_LENGTH} characters")
         if "\n" in pattern or "\r" in pattern:
             raise KnowledgeFsError("Pattern must fit on one line; grep matches line by line")
+        if is_regex and _regex_size(pattern) > MAX_REGEX_SIZE:
+            raise KnowledgeFsError("Regular expression repeats too much; lower its {n} counts")
         flags = regex.IGNORECASE if ignore_case else 0
         try:
             return regex.compile(pattern if is_regex else regex.escape(pattern), flags)

@@ -334,6 +334,32 @@ async def test_grep_stops_a_catastrophic_regex(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "pattern",
+    [
+        "(?:ab){1000000}",
+        "a{1000000,}",
+        "(?:(?:(?:ab){100}){100}){100}",
+        "(?x)(?:ab){ 1000000 }",
+        "(?#[)a{1000000}",
+    ],
+)
+@pytest.mark.asyncio
+async def test_grep_rejects_regexes_that_expand_too_far(pattern, monkeypatch):
+    monkeypatch.setattr(fs.regex, "compile", lambda *_: pytest.fail("compiled"))
+    with pytest.raises(KnowledgeFsError, match="repeats too much"):
+        await make([]).grep(**USER, pattern=pattern, is_regex=True)
+
+
+@pytest.mark.asyncio
+async def test_ordinary_repeats_and_literal_braces_are_accepted():
+    uuid = "123e4567-e89b-12d3-a456-426614174000"
+    service = make([chunk("f.txt", "d", "0", uuid + " x{1000000}")])
+    pattern = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    assert len((await service.grep(**USER, pattern=pattern, is_regex=True))["matches"]) == 1
+    assert len((await service.grep(**USER, pattern="x{1000000}"))["matches"]) == 1
+
+
+@pytest.mark.parametrize(
     "options",
     [
         {"pattern": ""},
