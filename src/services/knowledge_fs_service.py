@@ -73,7 +73,7 @@ _CHUNK_SCOPE_RE = re.compile(r"^([0-9a-f]{24})_")
 # the searched word. That is at least 127 characters, so files with a token this
 # long are always scanned.
 _SPLIT_TOKEN_REGEX = ".{127,}"
-_REPEAT_COUNT_RE = re.compile(r"\{\s*(\d+)")
+_REPEAT_COUNT_RE = re.compile(r"\{(\d+)")
 _ASCII_WORD_RE = re.compile(r"[A-Za-z0-9]{3,200}")
 
 
@@ -142,8 +142,11 @@ def _regex_size(pattern: str) -> int:
 
     Multiplies every repeat count as if all were nested. Working out the real
     nesting would need a full parser, and a mistake there would lift the limit.
+    Upper bounds are left out because the compiler does not expand them.
     """
-    counts = (int(count) for count in _REPEAT_COUNT_RE.findall(pattern))
+    # Verbose mode ignores whitespace even inside a count: ``{1 000}`` is 1000.
+    compact = "".join(pattern.split())
+    counts = (int(count) for count in _REPEAT_COUNT_RE.findall(compact))
     return len(pattern) * math.prod(max(count, 1) for count in counts)
 
 

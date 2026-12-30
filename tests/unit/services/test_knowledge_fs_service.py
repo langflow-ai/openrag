@@ -363,6 +363,8 @@ async def test_grep_stops_a_catastrophic_regex(monkeypatch):
         "a{1000000,}",
         "(?:(?:(?:ab){100}){100}){100}",
         "(?x)(?:ab){ 1000000 }",
+        "(?x)(?:ab){1 000 000}",
+        "(?x:(?:ab){1\t000\u00a0000,})",
         "(?#[)a{1000000}",
     ],
 )
@@ -371,6 +373,11 @@ async def test_grep_rejects_regexes_that_expand_too_far(pattern, monkeypatch):
     monkeypatch.setattr(fs.regex, "compile", lambda *_: pytest.fail("compiled"))
     with pytest.raises(KnowledgeFsError, match="repeats too much"):
         await make([]).grep(**USER, pattern=pattern, is_regex=True)
+
+
+@pytest.mark.parametrize("repeat", ["{0,1000000}", "{,1000000}", "{ 2 , 1 000 000 }"])
+def test_upper_repeat_bounds_do_not_count_towards_regex_size(repeat):
+    assert fs._regex_size(f"(?x)a{repeat}") < 100
 
 
 @pytest.mark.asyncio
