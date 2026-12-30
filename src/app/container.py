@@ -29,6 +29,7 @@ from services.flows_service import FlowsService
 from services.group_acl_service import GroupACLService
 from services.ingest_preview_service import IngestPreviewService
 from services.knowledge_filter_service import KnowledgeFilterService
+from services.knowledge_fs_service import KnowledgeFsService
 from services.langflow_file_service import LangflowFileService
 from services.langflow_ingest_token_service import LangflowIngestTokenService
 from services.langflow_llm_token_service import LangflowLlmTokenService
@@ -235,6 +236,7 @@ async def initialize_services():
 
     file_service_v2 = FileServiceV2(session_manager=session_manager)
     file_service = FileService(session_manager=session_manager)
+    knowledge_fs_service = KnowledgeFsService(session_manager=session_manager)
 
     return {
         "document_service": document_service,
@@ -263,4 +265,5 @@ async def initialize_services():
         "workspace_config_service": workspace_config_service,
         "file_service_v2": file_service_v2,
         "file_service": file_service,
+        "knowledge_fs_service": knowledge_fs_service,
     }
