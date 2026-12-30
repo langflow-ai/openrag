@@ -68,6 +68,7 @@ __all__ = [
     "get_auth_service",
     "get_file_service",
     "get_file_service_v2",
+    "get_knowledge_fs_service",
     "get_chat_service",
     "get_connector_service",
     "get_current_user",
@@ -219,6 +220,10 @@ def get_file_service(services: dict = Depends(get_services)):
 
 def get_file_service_v2(services: dict = Depends(get_services)):
     return services["file_service_v2"]
+
+
+def get_knowledge_fs_service(services: dict = Depends(get_services)):
+    return services["knowledge_fs_service"]
 
 
 def get_flows_service(services: dict = Depends(get_services)):

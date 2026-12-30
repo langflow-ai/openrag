@@ -116,6 +116,9 @@ Tools are auto-exposed from the `/v1` API (and the `/v2/files` routes), and they
 | `openrag_get_all_files` | List ingested files (up to 500). |
 | `openrag_list_files_v2` | List ingested files with cursor pagination, filtering and sorting. |
 | `openrag_search_files_v2` | Search ingested files by file name. |
+| `openrag_find_files` | Find files whose name matches a glob, such as `regulations/**/*retention*`. |
+| `openrag_grep` | Find every line that contains exact text or matches a regular expression. |
+| `openrag_read_file` | Read a range of lines from one file's indexed text. |
 | `openrag_delete_document` | Delete documents by filename, or by knowledge filter. With a filter, it deletes every filename in the filter's `data_sources` and ignores all other filter criteria, such as owners, document types and dates. Filters without concrete filenames, or whose `data_sources` list contains `"*"` (even alongside filenames), are rejected and nothing is deleted. |
 | `openrag_get_settings` | Get current OpenRAG configuration (LLM, embeddings, chunk settings, system prompt). |
 | `openrag_update_settings` | Update OpenRAG configuration. All fields are optional. |

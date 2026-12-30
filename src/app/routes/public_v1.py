@@ -202,3 +202,8 @@ def register_public_v1_routes(app: FastAPI):
         methods=["GET"],
         tags=["public"],
     )
+
+    # Filesystem-style retrieval over the indexed text
+    app.add_api_route("/v1/files/find", v1_files.find_files, methods=["POST"], tags=["public"])
+    app.add_api_route("/v1/files/grep", v1_files.grep_files, methods=["POST"], tags=["public"])
+    app.add_api_route("/v1/files/read", v1_files.read_file, methods=["POST"], tags=["public"])

@@ -36,6 +36,9 @@ in the Python SDK, pass those headers with `extra_headers`.
 | Documents | `GET /v1/files/get_all` | List ingested files (up to 500) | `documents.get_all_files()` |
 | Documents | `GET /v2/files` | List ingested files with cursor pagination (`page_size`, `after_key`), filtering and sorting | `documents.list_files()` |
 | Documents | `GET /v2/files/search` | Search ingested files by file name | not in SDK |
+| Documents | `POST /v1/files/find` | Find files whose name matches a glob (`pattern`, `limit`, `cursor`, `filters`, `filter_id`) | not in SDK |
+| Documents | `POST /v1/files/grep` | Find every line that contains exact text or matches a regular expression. See [Find, grep and read](#find-grep-and-read) | not in SDK |
+| Documents | `POST /v1/files/read` | Read a range of lines from one file (`filename` and/or `document_id`, `start_line`, `end_line`) | not in SDK |
 | Tasks | `GET /v1/tasks/{task_id}` | Ingestion task status | `documents.get_task_status()`, `documents.wait_for_task()` |
 | Tasks | `GET /v1/tasks/{task_id}/enhanced` | Task status with per-file detail and errors | not in SDK |
 | Tasks | `GET /v1/tasks/enhanced` | All your tasks with per-file detail. Files that ingested normally are left out of each task's `files`; use `/v1/tasks/{task_id}/enhanced` for the full list | not in SDK |
@@ -47,6 +50,30 @@ in the Python SDK, pass those headers with `extra_headers`.
 | Models | `GET /v1/model-catalog`, `GET /v1/model-providers` | Model catalog and configured providers | not in SDK |
 | Status | `GET /v1/status`, `GET /v1/status/{component}/logs` | Service health and component logs (may be disabled in some deployments) | not in SDK |
 
+## Find, grep and read
+
+These read-only routes complement search when exact wording and its surroundings matter. They return only
+documents the caller can already search.
+
+```text
+POST /v1/files/find   {"pattern": "regulations/**/*retention*"}
+POST /v1/files/grep   {"pattern": "retention period", "path": "regulations/", "context": 2}
+POST /v1/files/read   {"filename": "regulations/records.md", "start_line": 120, "end_line": 190}
+```
+
+- **They read the indexed text, not the original file.** OpenRAG does not keep uploaded originals. A file's text is
+  rebuilt from its chunks, so layout can differ from the original, and a phrase that was split between two chunks
+  can be missed. Line numbers agree between `grep` and `read` until the file is ingested again. Responses say so
+  with `"content_source": "indexed_text"`.
+- **Globs match the file name.** `*` and `?` stay within one folder, `**` crosses folders, a trailing `/` means
+  everything below that folder, and a pattern without `/` matches in any folder. Case is ignored.
+- **`grep` matches one line at a time** and is case-sensitive unless `ignore_case` is `true`. Set `regex` to `true`
+  for a regular expression. Lines over 500 characters are shortened around the match.
+- **Every request is bounded.** `grep` scans up to `max_files` files (default 50, at most 200) and returns up to
+  `max_matches` matches (default 100, at most 500). If `next_cursor` is not null, the result is incomplete: send the
+  same request with it as `cursor` to continue. Files too large to scan are listed in `skipped_files`.
+- **`read` returns at most 1,000 lines.** Continue from `next_start_line` when it is not null.
+
 ## Status codes
 
 | Code | Meaning |
@@ -57,6 +84,8 @@ in the Python SDK, pass those headers with `extra_headers`.
 | `401` | Missing or invalid credentials |
 | `403` | Signed in, but your role does not allow this action |
 | `404` | Chat, task, filter or document not found |
+| `409` | `/v1/files/read` only: several files match. The response lists them in `candidates` |
+| `413` | `/v1/files/read` only: the file is too large to read by line |
 
 ## Try it with curl
 
