@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from types import ModuleType
 from typing import Any, Literal
 
+from enhancements.providers import xindu
 from enhancements.providers.azure import foundry
 from enhancements.providers.redhat import openshift_ai
 from enhancements.providers.watsonx import onprem
@@ -23,6 +24,7 @@ _ENHANCEMENTS: dict[str, ModuleType] = {
     onprem.PROVIDER_KEY: onprem,
     openshift_ai.PROVIDER_KEY: openshift_ai,
     foundry.PROVIDER_KEY: foundry,
+    xindu.PROVIDER_KEY: xindu,
 }
 
 

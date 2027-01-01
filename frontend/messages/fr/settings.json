@@ -1,4 +1,5 @@
 {
+  "providerLogo": "Logo {provider}",
   "nav": {
     "connectors": "Connecteurs",
     "providers": "Fournisseurs",
@@ -9,6 +10,7 @@
     "connectorAccess": "Paramètres des connecteurs"
   },
   "apiKeys": {
+    "getLinkLabel": "Obtenir une clé API",
     "never": "Jamais"
   }
 }
