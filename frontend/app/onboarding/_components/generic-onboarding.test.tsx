@@ -1472,3 +1472,43 @@ describe("GenericOnboarding RHOAI sections", () => {
     ).toBeInTheDocument();
   });
 });
+
+it("offers the Xindu homepage only for the selected chat provider", async () => {
+  const handlers = [
+    http.get("/api/models/providers", () =>
+      HttpResponse.json({
+        run_mode: "oss",
+        providers: [
+          { name: "xindu", display_name: "Xindu" },
+          { name: "openai_like", display_name: "Other provider" },
+        ],
+      }),
+    ),
+  ];
+  const { unmount } = renderOnboarding("xindu", false, undefined, handlers, {
+    providers: [
+      {
+        key: "xindu",
+        name: "Xindu",
+        credential_fields: [
+          {
+            key: "api_key",
+            label: "API key",
+            field_type: "password",
+            required: true,
+          },
+        ],
+        models: [{ model: "gpt-6.3-astra", mode: "chat" }],
+        embedding_models: [],
+      },
+    ],
+  });
+  expect(
+    await screen.findByRole("link", { name: "Get API key" }),
+  ).toHaveAttribute("href", "https://xindu.xyz");
+  expect(await screen.findByLabelText(/^API key/)).toHaveValue("");
+  unmount();
+  renderOnboarding("openai_like", false, undefined, handlers);
+  await screen.findByLabelText(/^API base/);
+  expect(screen.queryByRole("link", { name: "Get API key" })).toBeNull();
+});

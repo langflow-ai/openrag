@@ -26,6 +26,7 @@ import {
 import { TLS_VERIFY_FIELD_TYPE } from "@/components/models/tls-verification";
 import { TlsVerificationField } from "@/components/models/tls-verification-settings";
 import { WatsonxSpaceSelect } from "@/components/models/watsonx-space-select";
+import { XinduKeyLink } from "@/components/models/xindu-key-link";
 import type { OnboardingVariables } from "../../api/mutations/useOnboardingMutation";
 import { AdvancedOnboarding } from "./advanced";
 import {
@@ -316,6 +317,7 @@ export function GenericOnboarding({
           }
           renderField={renderField}
         />
+        {provider === "xindu" && !isEmbedding && <XinduKeyLink />}
         {discoveryStatus && (
           <p className="text-mmd text-muted-foreground" role="status">
             {discoveryStatus}

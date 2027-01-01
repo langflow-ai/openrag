@@ -16,6 +16,7 @@ from config.model_constants import (
 )
 from utils.container_utils import transform_localhost_url
 from utils.logging_config import get_logger
+from utils.model_listing import model_list_rows
 
 logger = get_logger(__name__)
 
@@ -344,8 +345,7 @@ class ModelsService:
             )
 
             if response.status_code == 200:
-                data = response.json()
-                models = data.get("data", [])
+                models = model_list_rows(response.json())
 
                 # Classify live inventory into embedding vs chat; drop non-chat junk.
                 language_models = []
@@ -437,8 +437,7 @@ class ModelsService:
             )
 
             if response.status_code == 200:
-                data = response.json()
-                models = data.get("data", [])
+                models = model_list_rows(response.json())
 
                 # Anthropic /v1/models is already chat-oriented; pass through live list.
                 language_models = []

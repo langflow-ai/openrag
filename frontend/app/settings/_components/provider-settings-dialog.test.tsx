@@ -800,3 +800,65 @@ describe("ProviderSettingsDialog Red Hat OpenShift AI", () => {
     expect(screen.queryByText(REENTRY_HINT)).not.toBeInTheDocument();
   });
 });
+
+it("keeps the Xindu key in its own provider form", async () => {
+  const settings = makeSettings();
+  let submitted: UpdateSettingsRequest | undefined;
+  renderWithProviders(
+    <ProviderSettingsDialog
+      provider="xindu"
+      displayName="Xindu"
+      open
+      setOpen={() => {}}
+    />,
+    {
+      providers: ["auth", "tooltip"],
+      handlers: [
+        http.get("/api/settings", () => HttpResponse.json(settings)),
+        http.get("/api/models/catalog", () =>
+          HttpResponse.json({
+            providers: [
+              {
+                key: "xindu",
+                name: "Xindu",
+                credential_fields: [
+                  {
+                    key: "api_key",
+                    label: "API key",
+                    required: true,
+                    field_type: "password",
+                  },
+                ],
+                models: [],
+                embedding_models: [],
+              },
+            ],
+          }),
+        ),
+        http.post("/api/settings", async ({ request }) => {
+          submitted = (await request.json()) as UpdateSettingsRequest;
+          return HttpResponse.json({ message: "saved", settings });
+        }),
+        http.post("/api/models/openai", () =>
+          HttpResponse.json({ models: [], embedding_models: [] }),
+        ),
+      ],
+    },
+  );
+  const link = await screen.findByRole("link", { name: "Get API key" });
+  expect(screen.getByTitle("Xindu logo")).toBeInTheDocument();
+  expect(link).toHaveAttribute("href", "https://xindu.xyz");
+  expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  const key = screen.getByLabelText(/^API key/);
+  expect(key).toHaveAttribute("type", "password");
+  expect(key).toHaveValue("");
+  const user = userEvent.setup();
+  const fixtureKey = "fixture-key";
+  await user.type(key, fixtureKey);
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(submitted).toEqual({
+      provider_credentials: { xindu: { api_key: fixtureKey } },
+    }),
+  );
+});

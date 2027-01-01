@@ -7,6 +7,7 @@ import IBMLogo from "@/components/icons/ibm-logo";
 import OllamaLogo from "@/components/icons/ollama-logo";
 import OpenAILogo from "@/components/icons/openai-logo";
 import OpenShiftAILogo from "@/components/icons/openshift-ai-logo";
+import XinduLogo from "@/components/icons/xindu-logo";
 
 /**
  * A provider key as the backend names it.
@@ -28,6 +29,7 @@ export const KNOWN_PROVIDERS = [
   "rhoai",
   "azure_ai",
   "azure",
+  "xindu",
   "local",
 ] as const;
 
@@ -200,6 +202,12 @@ const PROVIDER_CHROME: Record<string, ProviderChrome> = {
     logoColor: "text-[#0078D4]",
     logoBgColor: "bg-white",
   },
+  xindu: {
+    name: "Xindu",
+    logo: XinduLogo,
+    logoColor: "text-black",
+    logoBgColor: "bg-white",
+  },
   local: {
     name: "Local",
     logo: GenericProviderLogo,
@@ -245,6 +253,8 @@ export function getModelLogo(modelValue: string, provider?: string) {
     return <AzureOpenAILogo className="w-4 h-4" />;
   } else if (provider === "azure_ai") {
     return <AiFoundryLogo className="w-4 h-4" />;
+  } else if (provider === "xindu") {
+    return <XinduLogo className="w-4 h-4" />;
   } else if (provider === "local") {
     return (
       <svg

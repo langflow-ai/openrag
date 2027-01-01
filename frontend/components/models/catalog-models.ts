@@ -40,6 +40,7 @@ interface CatalogProvider {
   embedding_models?: CatalogModel[];
   credential_fields?: CatalogCredentialField[];
   discovers_models?: boolean;
+  discovers_embedding_models?: boolean;
 }
 
 interface ModelCatalogResponse {
@@ -330,11 +331,13 @@ export function withDiscoveredModels(
 export function providerDiscoversModels(
   catalog: ModelCatalogResponse | undefined,
   provider: string,
+  isEmbedding = false,
 ): boolean {
-  return (
-    catalog?.providers?.find((entry) => entry.key === provider)
-      ?.discovers_models === true
-  );
+  const entry = catalog?.providers?.find((item) => item.key === provider);
+  if (isEmbedding && entry?.discovers_embedding_models !== undefined) {
+    return entry.discovers_embedding_models;
+  }
+  return entry?.discovers_models === true;
 }
 
 /**

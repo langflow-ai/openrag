@@ -306,6 +306,7 @@ export interface CatalogProvider {
    * serves from credentials that are not saved yet (cluster-hosted providers).
    */
   discovers_models?: boolean;
+  discovers_embedding_models?: boolean;
 }
 
 export interface ModelCatalogResponse {

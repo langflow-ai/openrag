@@ -14,6 +14,7 @@ const providers: ModelProvidersResponse = {
   providers: [
     { name: "openai", display_name: "OpenAI" },
     { name: "anthropic", display_name: "Anthropic" },
+    { name: "xindu", display_name: "Xindu" },
     { name: "rhoai", display_name: "Red Hat OpenShift AI" },
   ],
 };
@@ -33,6 +34,15 @@ const catalog = {
       name: "Anthropic",
       credential_fields: [],
       models: [{ model: "claude-sonnet-5-5" }],
+      embedding_models: [],
+    },
+    {
+      key: "xindu",
+      name: "Xindu",
+      discovers_models: true,
+      discovers_embedding_models: false,
+      credential_fields: [],
+      models: [{ model: "gpt-6.3-astra" }],
       embedding_models: [],
     },
     {
@@ -67,15 +77,18 @@ const catalog = {
   ],
 };
 
-function renderEmbeddingStep() {
+function renderStep(isEmbedding = true) {
   const user = userEvent.setup();
-  renderWithProviders(<OnboardingCard onComplete={() => {}} isEmbedding />, {
-    providers: ["tooltip"],
-    handlers: [
-      http.get("/api/models/providers", () => HttpResponse.json(providers)),
-      http.get("/api/models/catalog", () => HttpResponse.json(catalog)),
-    ],
-  });
+  renderWithProviders(
+    <OnboardingCard onComplete={() => {}} isEmbedding={isEmbedding} />,
+    {
+      providers: ["tooltip"],
+      handlers: [
+        http.get("/api/models/providers", () => HttpResponse.json(providers)),
+        http.get("/api/models/catalog", () => HttpResponse.json(catalog)),
+      ],
+    },
+  );
   return { user };
 }
 
@@ -90,9 +103,27 @@ async function waitForCatalogueFilter() {
   );
 }
 
-describe("OnboardingCard embedding step", () => {
+describe("OnboardingCard provider tabs", () => {
+  it("hides chat-only discovery in the embedding step", async () => {
+    renderStep();
+
+    await waitForCatalogueFilter();
+
+    expect(
+      screen.queryByRole("tab", { name: /Xindu/ }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps chat-only discovery in the language model step", async () => {
+    renderStep(false);
+
+    expect(
+      await screen.findByRole("tab", { name: /Xindu/ }),
+    ).toBeInTheDocument();
+  });
+
   it("drops a provider that serves no embedding models", async () => {
-    renderEmbeddingStep();
+    renderStep();
 
     await waitForCatalogueFilter();
 
@@ -100,7 +131,7 @@ describe("OnboardingCard embedding step", () => {
   });
 
   it("keeps a provider that discovers its models before any are listed", async () => {
-    renderEmbeddingStep();
+    renderStep();
 
     await waitForCatalogueFilter();
 
@@ -110,7 +141,7 @@ describe("OnboardingCard embedding step", () => {
   });
 
   it("lets the operator reach the credentials that discovery needs", async () => {
-    const { user } = renderEmbeddingStep();
+    const { user } = renderStep();
 
     await waitForCatalogueFilter();
     await user.click(screen.getByRole("tab", { name: /Red Hat OpenShift AI/ }));

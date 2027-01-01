@@ -69,7 +69,7 @@ const STEP_LIST = [
 // Providers whose model inventory is read live from the running service, so an
 // empty catalogue list says nothing about what they can serve. Provider
 // enhancements that list their models from typed credentials
-// (`discovers_models`) are in the same position until onboarding asks them.
+// are in the same position for the kinds of models they can discover.
 const LIVE_MODEL_PROVIDERS = new Set(["ollama", "watsonx"]);
 
 const EMBEDDING_STEP_LIST = [
@@ -133,7 +133,7 @@ const OnboardingCard = ({
     return providerKeys.filter((providerKey) => {
       if (
         LIVE_MODEL_PROVIDERS.has(providerKey) ||
-        providerDiscoversModels(catalog, providerKey)
+        providerDiscoversModels(catalog, providerKey, isEmbedding)
       ) {
         return true;
       }

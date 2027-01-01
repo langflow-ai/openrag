@@ -380,6 +380,7 @@ def _catalog(providers: tuple[ProviderEntry, ...]) -> dict[str, Any]:
         # the alternative is two lines that quietly contradict.
         chat = _picker_rows(chat, excluded=excluded, vision=vision, chat=True)
         embed = _picker_rows(embed, excluded=excluded, vision=vision, chat=False)
+        discovery = model_discovery_for(key)
         entries.append(
             {
                 "key": key,
@@ -390,7 +391,9 @@ def _catalog(providers: tuple[ProviderEntry, ...]) -> dict[str, Any]:
                 "model_placeholder": (specs.get(key) or {}).get("default_model_placeholder"),
                 # Whether `POST /models/{provider}/discover` can list what this
                 # provider serves from credentials that are not saved yet.
-                "discovers_models": model_discovery_for(key) is not None,
+                "discovers_models": discovery is not None,
+                "discovers_embedding_models": discovery is not None
+                and getattr(discovery, "DISCOVERS_EMBEDDINGS", True),
                 "models": sorted(chat, key=lambda entry: entry["model"]),
                 "embedding_models": sorted(embed, key=lambda entry: entry["model"]),
             }

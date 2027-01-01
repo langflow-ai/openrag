@@ -200,6 +200,17 @@ providers:
     # embedding_models:
     #   - prod-embed-3-large
 
+  - name: xindu
+    display_name: Xindu
+    modes:
+      oss: true
+      on_prem: false
+      saas: false
+    models:
+      - gpt-6.3-astra
+      - claude-opus-5-6
+      - gemini-4-argon
+
   # A self-hosted OpenAI-compatible endpoint (vLLM, LM Studio, an internal
   # gateway). Use one of LiteLLM's passthrough provider keys — `openai_like`,
   # `hosted_vllm`, `lm_studio`, `llamafile`, `custom_openai` — rather than

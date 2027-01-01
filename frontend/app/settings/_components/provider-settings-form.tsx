@@ -12,6 +12,7 @@ import { RhoaiCredentialSections } from "@/components/models/rhoai-credential-se
 import { TLS_VERIFY_FIELD_TYPE } from "@/components/models/tls-verification";
 import { TlsVerificationField } from "@/components/models/tls-verification-settings";
 import { WatsonxSpaceSelect } from "@/components/models/watsonx-space-select";
+import { XinduKeyLink } from "@/components/models/xindu-key-link";
 import {
   Accordion,
   AccordionContent,
@@ -154,6 +155,7 @@ export function ProviderSettingsForm({
             />
           )}
         </LabelWrapper>
+        {provider === "xindu" && field.key === "api_key" && <XinduKeyLink />}
         {hasSaved && (
           <p className="text-sm text-muted-foreground">
             A value is already saved. Leave this blank to keep it.
