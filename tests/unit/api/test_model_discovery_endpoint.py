@@ -452,4 +452,5 @@ def test_the_catalogue_says_which_providers_can_discover(tmp_path, monkeypatch):
     entries = {entry["key"]: entry for entry in model_catalog.catalog()["providers"]}
 
     assert entries["rhoai"]["discovers_models"] is True
+    assert entries["rhoai"]["discovers_embedding_models"] is True
     assert entries["openai"]["discovers_models"] is False

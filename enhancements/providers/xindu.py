@@ -9,6 +9,7 @@ from utils.model_listing import model_list_rows
 from utils.run_mode_utils import is_run_mode_oss
 
 PROVIDER_KEY = "xindu"
+DISCOVERS_EMBEDDINGS = False
 LITELLM_PROVIDER = "hosted_vllm"
 API_BASE = "https://xindu.xyz/v1"
 CREDENTIAL_FIELDS = [

@@ -21,6 +21,7 @@ def test_xindu_is_an_oss_chat_provider_with_an_independent_key(monkeypatch):
         assert "xindu" not in visible_provider_keys(mode)
     entry = next(item for item in catalog()["providers"] if item["key"] == "xindu")
     assert entry["discovers_models"] and not entry["embedding_models"]
+    assert entry["discovers_embedding_models"] is False
     assert secret_field_keys("xindu") == {"api_key"}
 
     config = OpenRAGConfig.from_dict({})

@@ -68,7 +68,7 @@ export function useOnboardingModelDiscovery({
   savedSecrets: Set<string>;
   authMethod?: string;
 }): OnboardingModelDiscovery {
-  const discovers = providerDiscoversModels(catalog, provider);
+  const discovers = providerDiscoversModels(catalog, provider, isEmbedding);
   const typedCredentials: Record<string, string> = {};
   for (const [key, value] of Object.entries(credentials)) {
     const trimmed = (value ?? "").trim();
